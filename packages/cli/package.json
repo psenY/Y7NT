@@ -1,6 +1,6 @@
 {
   "name": "@y7nt/cli",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "description": "Diagnostics, doctor, and plugin management CLI for Y7NT",
   "license": "MIT",
   "type": "module",
@@ -12,9 +12,9 @@
   },
   "files": ["dist", "LICENSE"],
   "dependencies": {
-    "@y7nt/sdk": "0.8.0",
-    "@y7nt/core": "0.8.0",
-    "@y7nt/daemon": "0.8.0"
+    "@y7nt/sdk": "0.9.0",
+    "@y7nt/core": "0.9.0",
+    "@y7nt/daemon": "0.9.0"
   },
   "exports": {
     ".": {

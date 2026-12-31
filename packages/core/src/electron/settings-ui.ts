@@ -37,7 +37,7 @@ import {
 } from "./settings-ui-styles";
 import { compactSettingsUiSource } from "./settings-ui-compact";
 
-export const Y7NT_UI_VERSION = "0.8.0";
+export const Y7NT_UI_VERSION = "0.9.0";
 
 export const SETTING_ELEMENT_TAGS = [
   "setting-section",
@@ -62,7 +62,7 @@ let _cachedSettingsUiSource: string | null = null;
  * Returns a self-contained ES2020 IIFE script safe for execution in the
  * Electron renderer main world. Registers all 12 `setting-*` custom elements,
  * installs `globalThis.__y7ntRendererRegistry` + the leak-free Vue component
- * hook proxy, and mounts the 2-page Y7NT v0.8.0 Settings UI (`Y7NT 信息` and
+ * hook proxy, and mounts the 2-page Y7NT v0.9.0 Settings UI (`Y7NT 信息` and
  * `插件管理`) on both `#/setting` and `/setting/settings/*` routes.
  */
 export function serializeSettingsUiSource(): string {
@@ -896,7 +896,7 @@ export function serializeSettingsUiSource(): string {
   }
 
   // -------------------------------------------------------------------------
-  // 3. Y7NT v0.8.0 Settings UI (2-page: Y7NT 信息 + 插件管理)
+  // 3. Y7NT v0.9.0 Settings UI (2-page: Y7NT 信息 + 插件管理)
   // -------------------------------------------------------------------------
 
   function injectPanelStyles() {

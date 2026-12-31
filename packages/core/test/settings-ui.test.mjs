@@ -844,8 +844,8 @@ describe("settings-ui/injector-and-hooks", () => {
     });
   }
 
-  it("uses Y7NT_UI_VERSION = 0.8.0 and reads dynamic bootMeta.version", async () => {
-    assert.equal(Y7NT_UI_VERSION, "0.8.0");
+  it("uses Y7NT_UI_VERSION = 0.9.0 and reads dynamic bootMeta.version", async () => {
+    assert.equal(Y7NT_UI_VERSION, "0.9.0");
 
     const env = createMockDomEnv({
       hash: "",
@@ -1637,7 +1637,7 @@ describe("preload-bundle/v061-blank-pool-and-pending-registry", () => {
     const env = createMockDomEnv({
       hash: "#/setting/settings/common",
       pathname: "/renderer/index.html",
-      bootMeta: { version: "0.8.0", installVueHelper: false },
+      bootMeta: { version: "0.9.0", installVueHelper: false },
     });
     const dom = env.buildSettingsDom();
 

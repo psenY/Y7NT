@@ -1,6 +1,6 @@
 # Compatibility Matrix
 
-> Reflects Y7NT **`v0.8.0+`** (including Wave 2–5 hardening), live `wrapper.node` support, split-process daemon, official 89-plugin registry audit, 3 runnable `examples/`, and automated test coverage (`199+` tests: `189` workspace + `10` examples as of Wave 4).
+> Reflects Y7NT **`v0.9.0`**, live `wrapper.node` support, split-process daemon, official 89-plugin registry audit, 3 runnable `examples/`, **4-job Node 22+24 × Ubuntu+Windows CI**, and automated test coverage (**`210` tests**: `200` workspace + `10` examples).
 
 ## Runtime & Platform Support
 
@@ -18,7 +18,7 @@
 | Package | License | External Runtime Deps | Key Coverage |
 | --- | --- | --- | --- |
 | `@y7nt/sdk` | MIT | `0` | Manifest vNext schema, `SseConnection`/`SseRouteOptions`/optional `sse?`, daemon wire types, mock harness tests |
-| `@y7nt/core` | MIT | `0` | Boot, `safe`/`bot` profiles, Native Kernel Hook (`onSessionOffline`, `raw-protocol`), zero-wildcard IPC + `IpcPacketPredicate`, HTTP/SSE/WS router (`timingSafeEqual` SHA-256, `413` streaming limit, WS ping/pong), prototype-pollution schema guards, slimmed preload (`9,870 B` empty / `20,229 B` 7-plugin), compacted 2-page Settings UI, resilient thin daemon bridge |
+| `@y7nt/core` | MIT | `0` | Boot, `safe`/`bot` profiles, Native Kernel Hook (`onSessionOffline`, `raw-protocol`), zero-wildcard IPC + `IpcPacketPredicate`, HTTP/SSE/WS router (`timingSafeEqual` SHA-256, `413` streaming limit, WS ping/pong), prototype-pollution schema guards, slimmed preload (`9,870 B` empty / `32,390 B` live 7-plugin), compacted 2-page Settings UI (`82,306 B` raw / `22,181 B` gz), resilient thin daemon bridge |
 | `@y7nt/compat-liteloader-v4` | MIT | `0` | Manifest v4, `isSafePluginSlug`, `compareSemver` dedup, topology warnings, `Range`/`HEAD`/extended MIME `local://`, `ipc_interceptor`, `ShadowRoot` `vue-hook` |
 | `@y7nt/bot-milky` | MIT | `0` | **42 actions** across 5 categories, 10 segments, **12 deduplicated events**, **SSE `/event`**, WS ping/pong/backpressure, UIN→`uid` resolution, hardened Webhooks, unload ref-count |
 | `@y7nt/daemon` | MIT | `0` | Named-Pipe/UDS (`0o700`/`0o600`), `timingSafeEqual` auth, `maxMetaBytes`/`maxConnections`, `FRAME_BINARY`/`FRAME_FILE_REF`, multi-QQ routing, HMR |
@@ -80,7 +80,7 @@ Latest verified result (15 local plugins, `readOnly=true`, **`0` `BLOCKED_BY_Y7N
 | **Milky** | `v1.3.0` | Reference plugin (`@y7nt/bot-milky`) | **42 actions** across 5 categories; 10 segments; **12 deduplicated events**; **SSE `/event`** + hardened WS ping/pong/backpressure; Bearer auth; hardened Webhooks |
 | **Custom Protocols** | Any | Supported via `@y7nt/sdk` | Build directly on `ctx.native.hub` + `ctx.router` |
 
-## Known Limitations (`v0.8.0+`)
+## Known Limitations (`v0.9.0`)
 
 - Native `wrapper.node` method signatures may vary across QQNT builds; `@y7nt/bot-milky` returns typed `MilkyError(-501, 501)` when an underlying service method is absent rather than crashing the host.
 - `y7nt launch --zero-disk` is **experimental**: it sets child-scoped `NODE_OPTIONS` only and never modifies global environment variables or `app_launcher/index.js`.

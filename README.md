@@ -4,14 +4,14 @@
 
 Y7NT replaces brittle monkey-patching and competing plugin loaders with a single, zero-runtime-dependency host architecture that runs **GUI desktop extensions**, **legacy LiteLoaderQQNT manifest v4 plugins**, and **protocol-native Bots (Milky v1.3.0 and custom SDK plugins)** side by side without clobbering preloads, leaking IPC listeners, or racing native `wrapper.node` singletons.
 
-> **Status:** `v0.8.0` (`[Unreleased]` Wave 2–4 hardening — see [CHANGELOG.md](CHANGELOG.md)) — Default strict **`safe` security profile** (zero `wrapper.node` hook, zero local TCP port, zero protocol touch on GUI profiles), zero-wildcard O(1) IPC fast path (`1.40 ms / 10k` unmatched, `6.00 ms / 10k` 50-plugin/100-`cmdName`), slimmed **`9,870 B`** empty lazy preload bundle (`20,229 B` 7-plugin synthetic), compacted 2-page Settings UI (**`101.8 KB` raw / `25.7 KB` gz**), official 89-plugin registry audit parity, full CLI (`init|doctor|status|config|logs|plugin|link|unlink|migrate|launch|daemon`), 3 runnable **`examples/`** (`npm run test:examples`), and opt-in `bot` mode with `wrapper.node` Shadow-Target Proxy, **Milky v1.3.0** (42 actions, 12 events, SSE `/event`, hardened WS), and hardened split-process daemon (`@y7nt/daemon`).
+> **Status:** `v0.9.0` (see [CHANGELOG.md](CHANGELOG.md)) — Default strict **`safe` security profile** (zero `wrapper.node` hook, zero local TCP port, zero protocol touch on GUI profiles), zero-wildcard O(1) IPC fast path (`1.40 ms / 10k` unmatched Wave 2 baseline, `6.00 ms / 10k` 50-plugin/100-`cmdName`), slimmed **`9,870 B`** empty lazy preload bundle (**`32,390 B`** live 7-plugin), compacted 2-page Settings UI (**`82,306 B` raw / `22,181 B` gz**), official 89-plugin registry audit parity, full CLI (`init|doctor|status|config|logs|plugin|link|unlink|migrate|launch|daemon`), 3 runnable **`examples/`** (`npm run test:examples`), **4-job Node 22+24 × Ubuntu+Windows CI**, and opt-in `bot` mode with `wrapper.node` Shadow-Target Proxy, **Milky v1.3.0** (42 actions, 12 events, SSE `/event`, hardened WS), and hardened split-process daemon (`@y7nt/daemon`).
 
 ---
 
 ## Why Y7NT?
 
 - **Safe-by-Default GUI Mode:** GUI profiles default to `securityProfile: "safe"` — `process.dlopen`/`wrapper.node` is untouched, zero TCP ports open on `127.0.0.1`, and no permanent wildcard IPC observer is installed. Bot features are strictly opt-in (`securityProfile: "bot"`, `headless` mode, `enableMilky: true`, or `Y7NT_SECURITY_PROFILE=bot`).
-- **Zero-Wildcard O(1) IPC & Lazy Preload:** Targeted per-channel `compat-ipc` listeners and zero-allocation `IpcPacketPredicate` yield **`1.40 ms / 10k`** unmatched `wc.send` and **`6.00 ms / 10k`** across 50 plugins / 100 `cmdName` handlers. Slimmed empty lazy preload bundle is **`9,870 B`** (**`20,229 B`** for 7 synthetic plugins); the redesigned 2-page Settings UI is served lazily via `y7nt://internal/settings-ui.js` (**`101,844 B` raw / `25,694 B` gz** compacted with zero runtime dependencies). See [docs/security-and-performance.md](docs/security-and-performance.md).
+- **Zero-Wildcard O(1) IPC & Lazy Preload:** Targeted per-channel `compat-ipc` listeners and zero-allocation `IpcPacketPredicate` yield **`1.40 ms / 10k`** unmatched `wc.send` and **`6.00 ms / 10k`** across 50 plugins / 100 `cmdName` handlers (Wave 2 baseline). Slimmed empty lazy preload bundle is **`9,870 B`** (**`32,390 B`** live 7-plugin); the redesigned 2-page Settings UI is served lazily via `y7nt://internal/settings-ui.js` (**`82,306 B` raw / `22,181 B` gz** compacted with a zero-dependency ES2020 tokenizer). See [docs/security-and-performance.md](docs/security-and-performance.md).
 - **Electron 40+ Native:** Built around `registerPreloadScript` / `getPreloadScripts` arbitration, merged pre-ready `registerSchemesAsPrivileged` (with `corsEnabled: true` on `local://` and `y7nt://`), and sandbox-safe generated preloads with **zero synchronous XHR** and **zero `sendSync`**.
 - **Direct NTQQ Kernel Access + Multicast Hub:** Pure-JS `process.dlopen` interception for `wrapper.node` with a ref-counted `NodeIKernel*Listener` multicast hub, zero-copy `Buffer` / `Uint8Array` passthrough, duplicate-init guards, `onSessionOffline` cache teardown, and `AsyncLocalStorage` origin tagging to eliminate self-echo loops.
 - **First-Class Bot SDK:** Reference **Milky v1.3.0** Bot plugin (`@y7nt/bot-milky`) with **42 actions** across 5 categories, 10 message segment types, **12 deduplicated event types**, UIN→`uid` resolution, bounded webhook retry/concurrency queue, **SSE `/event`** stream (`/api/plugins/bot-milky/event`), hardened **WS ping/pong/backpressure**, and SHA-256 `timingSafeEqual` Bearer-authenticated local HTTP/SSE/WS routing (`/api/plugins/bot-milky/api/:action`, `/api/plugins/bot-milky/event`, and `/ws/plugins/bot-milky/event`).
@@ -63,13 +63,13 @@ npm run test:examples
 npm run audit:compliance
 ```
 
-(`199+` automated tests as of Wave 4: `189` workspace + `10` examples.)
+(`210` automated tests in `v0.9.0`: `200` workspace + `10` examples.)
 
 ### CLI Commands
 
 ```bash
-y7nt --version                                      # Print installed Y7NT version (0.8.0)
-y7nt init [dir] [--bot | --ui]                      # Scaffold a plugin targeting >=0.8.0
+y7nt --version                                      # Print installed Y7NT version (0.9.0)
+y7nt init [dir] [--bot | --ui]                      # Scaffold a plugin targeting >=0.9.0
 y7nt doctor [--qq-dir <dir>] [--profile <dir>]      # Read-only diagnostics (configs/ & logs/ aware)
 y7nt status [--qq-dir <dir>] [--profile <dir>]      # Unified host, profile, daemon, router & plugin status
 y7nt config list|get|set|reset [--profile <dir>]    # Manage configs/y7nt-config.json (strict validation)
@@ -107,7 +107,7 @@ See [SECURITY.md](SECURITY.md) for supported versions, security model, and vulne
 
 - [Changelog](CHANGELOG.md)
 - [Security & Compliance Policy](SECURITY.md)
-- [Security Profiles & Performance Architecture (v0.8.0+)](docs/security-and-performance.md)
+- [Security Profiles & Performance Architecture (v0.9.0)](docs/security-and-performance.md)
 - [Architecture Overview](docs/architecture.md)
 - [Plugin Development Guide](docs/plugin-development.md)
 - [Bot SDK & Milky v1.3.0 Reference](docs/bot-sdk.md)

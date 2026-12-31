@@ -1,6 +1,6 @@
 {
   "name": "@y7nt/sdk",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "description": "Zero-dependency public contracts, Manifest vNext schema, and test mocks for Y7NT plugins",
   "license": "MIT",
   "type": "module",

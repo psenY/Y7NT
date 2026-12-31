@@ -21,7 +21,7 @@ import type {
   RuntimeMode,
 } from "@y7nt/sdk";
 
-export const Y7NT_VERSION = "0.8.0";
+export const Y7NT_VERSION = "0.9.0";
 export const AUTO_BOOT_SYMBOL = Symbol.for("y7nt.launcher.booted");
 export const TESTING_SYMBOL = Symbol.for("y7nt.launcher.testing");
 export const PRELOAD_GUARD_SYMBOL_KEY = "y7nt.preload.bundle.loaded";

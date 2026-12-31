@@ -1,4 +1,4 @@
-# Security Profiles & Performance Architecture (Y7NT v0.8.0+)
+# Security Profiles & Performance Architecture (Y7NT v0.9.0)
 
 Y7NT enforces a strict default **`safe` security profile**, a zero-wildcard O(1) IPC fast path with `IpcPacketPredicate`, lazy virtualized Settings UI loading (`settings-ui-compact.ts`), dynamic window throttling, bounded memory structures, and live per-plugin performance monitoring.
 
@@ -68,7 +68,7 @@ All four options can be toggled live from the **性能与安全策略** card in 
 
 ## 3. Performance Engineering & Measured Benchmarks
 
-All benchmarks below were measured on the `v0.8.0` / Wave 2–4 test suite (`packages/core/test/perf-benchmark.test.mjs`, `packages/core/test/settings-ui.test.mjs`, `packages/core/test/launcher.test.mjs`):
+All benchmarks below were measured on the `v0.9.0` test suite (`packages/core/test/perf-benchmark.test.mjs`, `packages/core/test/settings-ui.test.mjs`, `packages/core/test/launcher.test.mjs`, `scripts/bundle-size-summary.mjs`):
 
 ### IPC Hot Path & Zero-Wildcard Predicate
 
@@ -77,8 +77,8 @@ All benchmarks below were measured on the `v0.8.0` / Wave 2–4 test suite (`pac
 | Unmatched fast path (`10,000` `wc.send`, `auditPassThrough: false`) | **`1.40 ms`** (`0.14 µs/packet`) | Budget `< 50 ms`, 0 audit allocations |
 | 50-plugin / 100-`cmdName` stress (`10,000` mixed packets, 1,000 hits) | **`6.00 ms`** (`0.60 µs/packet`) | Budget `< 150 ms`, down from `11.70 ms` in v0.6.0, 0 dropped/corrupted |
 | Empty lazy preload bundle (`y7nt://internal/settings-ui.js`) | **`9,870 B`** (`9.6 KB`) | Slimmed `-806 B` (`-7.6%`) from `10,676 B` (`10,384 B` in Wave 2; `< 15 KB` budget) |
-| 7-plugin synthetic preload bundle | **`20,229 B`** (`19.8 KB`) | Slimmed `-3,378 B` (`-14.3%`) from `23,607 B` (lossless hydration, full `__rendererEntries` preserved) |
-| Compacted 2-page Settings UI (`settings-ui-compact.ts`) | **`101,844 B` raw / `25,694 B` gz** | Down `-11,971 B` (`-10.5%`) from `113,815 B` uncompacted baseline while adding 5 new UI features |
+| 7-plugin preload bundle (live) | **`32,390 B`** (`31.6 KB`) | Lossless hydration, full `__rendererEntries` preserved (synthetic 7-plugin test `< 20,000 B`) |
+| Compacted 2-page Settings UI (`settings-ui-compact.ts`) | **`82,306 B` raw / `22,181 B` gz** | Down `-31,509 B` (`-27.7%`) from `113,815 B` uncompacted baseline via ES2020 tokenizer compactor |
 
 Key IPC optimizations:
 - **Zero-wildcard `compat-ipc`:** attaches targeted per-channel listeners when `anyList` and `cmdMap` are empty (zero `"*"` observer on `ipcBus`; auto-promotes/downgrades as listeners change).
@@ -89,7 +89,7 @@ Key IPC optimizations:
 ### Preload Bundle, Lazy Settings UI & Window Throttling
 
 - **Lazy `y7nt://internal/settings-ui.js`:** Served via `lazyVirtualAssets` async `readFile` only when a settings route opens, dropping the permanent ~114 KB `virtualAssets` heap pin.
-- **Zero-dependency ES2020 compaction (`settings-ui-compact.ts`):** Memoized O(n) chunked emitter strips comments, blank lines, and redundant whitespace while preserving ASI safety (`101,844 B` raw / `25,694 B` gz; `firstMs = 10.62`, `cachedMs = 0.0031`).
+- **Zero-dependency ES2020 tokenizer compaction (`settings-ui-compact.ts`):** Memoized O(n) tokenizer strips comments, blank lines, and redundant whitespace while preserving regex/template/ASI safety (**`82,306 B` raw / `22,181 B` gz**; cached `~0.004 ms`).
 - **Skip-write & slimming optimizations:** Default/empty field omission (`_D.plugins`, `_PP`), tuple-derived `_RU`, prefix codec for non-`__rendererEntries` fields, template compaction, byte-equals skip-write for `y7nt-preload-bundle.js`, and SHA-256 skip-write (`skippedWrite`) in `preload-bundler.ts`.
 - **Expanded lightweight window guards:** `location.search`, `document.title`, `devtools://`, `image-viewer`, and `media-viewer` skip heavy injection; initial batch is deferred while `document.visibilityState === "hidden"` (`visibilitychange` fallback + `pagehide` cleanup); settled renderer promise chains are cleared.
 - **Real `setBackgroundThrottling` role evaluation:** Evaluates `setBackgroundThrottling(role !== "main" && role !== "chat")` dynamically on `dom-ready`/`did-navigate` (and on creation only when URL/title is non-empty), self-detaching navigation listeners once notified.

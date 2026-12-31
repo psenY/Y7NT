@@ -17,8 +17,8 @@ This repository strictly prohibits:
 
 | Version | Supported |
 | ------- | --------- |
-| `0.8.x` (current line) | Yes |
-| `< 0.8.0` | No — upgrade to `0.8.x` |
+| `0.9.x` (current line) | Yes |
+| `< 0.9.0` | No — upgrade to `0.9.x` |
 
 ## Security Model: `safe` vs `bot` Profiles
 

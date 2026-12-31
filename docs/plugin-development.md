@@ -2,7 +2,7 @@
 
 This guide covers building native Y7NT plugins against **Manifest vNext** and **`@y7nt/sdk`**.
 
-To scaffold a starter plugin targeting `>=0.8.0` and `typescript: "^7.1.2"`, run:
+To scaffold a starter plugin targeting `>=0.9.0` and `typescript: "^7.1.2"`, run:
 
 ```bash
 y7nt init my-hello-plugin --ui   # or --bot
@@ -20,7 +20,7 @@ Every Y7NT plugin declares a Manifest vNext descriptor (`manifestVersion: 2`):
   "version": "1.0.0",
   "description": "Minimal Y7NT plugin example",
   "engines": {
-    "y7nt": ">=0.8.0",
+    "y7nt": ">=0.9.0",
     "node": ">=22.0.0"
   },
   "mode": ["gui", "headless"],
