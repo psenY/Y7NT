@@ -8,6 +8,7 @@ import {
   ELEVATED_PERMISSIONS,
   KERNEL_PERMISSIONS,
   MANIFEST_VNEXT_JSON_SCHEMA,
+  PERMISSION_TIER_LABELS,
   SAFE_PERMISSIONS,
   classifyManifestTier,
   classifyPermissionTier,
@@ -264,6 +265,10 @@ describe("@y7nt/sdk schema and testing mocks", () => {
     assert.equal(classifyPermissionTier("custom:unknown"), "elevated");
     assert.equal(classifyPermissionTier("__proto__"), "elevated");
     assert.equal(classifyPermissionTier("constructor"), "elevated");
+
+    // Localized Chinese tier labels (Tier 0 avoids vague "安全" wording)
+    assert.equal(PERMISSION_TIER_LABELS.safe, "标准权限（无需额外授权）");
+    assert.equal(indexEntry.PERMISSION_TIER_LABELS.safe, "标准权限（无需额外授权）");
 
     // Localized Chinese descriptions
     const safeDesc = getPermissionDescription("ipc:observe");

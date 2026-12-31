@@ -277,7 +277,10 @@ interface MarketModuleExports {
   createMarketService?: (options: {
     profileDir: string;
     getInstalledPlugins?: () => MarketInstalledPluginInfo[];
-  }) => MarketIpcBridge & { dispose?: () => void };
+  }) => MarketIpcBridge & {
+    scheduleDailyCheck?: () => void;
+    dispose?: () => void;
+  };
 }
 
 export function startLiveLauncher(
@@ -483,10 +486,14 @@ export function startLiveLauncher(
   let offSessionInit: (() => unknown) | undefined;
   let liteLoaderGlobal: Record<string, unknown> | undefined;
   let daemonBridge: DaemonBridge | undefined;
-  let marketServiceCache: (MarketIpcBridge & { dispose?: () => void }) | null | undefined;
+  let marketServiceCache:
+    | (MarketIpcBridge & { scheduleDailyCheck?: () => void; dispose?: () => void })
+    | null
+    | undefined;
   const vnextById = new Map<string, DiscoveredVNextPlugin>(
     discoveredVNext.map((entry) => [entry.manifest.id, entry]),
   );
+  const bundledVNextIds = new Set<string>();
   let compatPluginsRef: readonly CompatPluginRecord[] = [];
 
   const resolveMarketBridge = (): MarketIpcBridge | undefined => {
@@ -938,8 +945,14 @@ export function startLiveLauncher(
         const grantsKernel = permissions.some(
           (p) => classifyPermissionTier(p) === "kernel",
         );
-        const requiresRestart = !activateKernel && grantsKernel;
-        if (!requiresRestart && entry && host.runtime?.plugins) {
+        const needsBundleRebuild = Boolean(
+          entry &&
+            (entry.manifest.entry.preload || entry.manifest.entry.renderer) &&
+            !bundledVNextIds.has(id),
+        );
+        const canActivateMain = activateKernel || !grantsKernel;
+        const requiresRestart = !canActivateMain || needsBundleRebuild;
+        if (canActivateMain && entry && host.runtime?.plugins) {
           const disabledSlugs = compatBridge.getDisabledSlugs();
           if (!disabledSlugs.has(id)) {
             const evalRes = permissionManager.evaluate(entry.manifest);
@@ -949,6 +962,7 @@ export function startLiveLauncher(
                 if (!loadedVNextPlugins.includes(id)) {
                   loadedVNextPlugins.push(id);
                 }
+                await host.runtime.plugins.restoreSuspendedDependents(id);
               } catch (err) {
                 logBoot(
                   "ERROR",
@@ -1012,6 +1026,7 @@ export function startLiveLauncher(
             : {};
         base[key] = value;
         await atomicWriteFileAsync(configPath, JSON.stringify(base, null, 2));
+        host.runtime?.plugins.notifyConfigChange(id, base);
         return { ok: true, id, key, value, config: base };
       },
       getMarketBridge: resolveMarketBridge,
@@ -1069,6 +1084,7 @@ export function startLiveLauncher(
           }
         }
         if (preloadSource !== undefined || rendererUrl !== undefined) {
+          bundledVNextIds.add(manifest.id);
           let thumbUrl: string | undefined;
           if (manifest.icon) {
             const candidateThumb = resolve(pluginDir, manifest.icon);
@@ -1307,10 +1323,14 @@ export function startLiveLauncher(
             const snap = host.runtime.plugins.getStatus(id);
             if (snap?.state === "active") {
               loadedVNextPlugins.push(id);
-            } else if (snap?.state === "pending-approval" || snap?.state === "pending-reapproval") {
+            }
+          }
+          for (const entry of discoveredVNext) {
+            const snap = host.runtime.plugins.getStatus(entry.manifest.id);
+            if (snap?.state === "pending-approval" || snap?.state === "pending-reapproval") {
               logBoot(
                 "INFO",
-                `vNext plugin "${id}" skipped (${snap.state}); awaiting user permission approval`,
+                `vNext plugin "${entry.manifest.id}" skipped (${snap.state}); awaiting user permission approval`,
               );
             }
           }
@@ -1321,6 +1341,22 @@ export function startLiveLauncher(
               `Failed to load vNext plugin "${id}": ${snap?.error ?? "unknown error"}`,
             );
           }
+        }
+      }
+
+      if (!isSafeMode && !daemonModeActive && host.mode === "gui") {
+        try {
+          const marketSvc = resolveMarketBridge() as
+            | (MarketIpcBridge & { scheduleDailyCheck?: () => void })
+            | undefined;
+          if (typeof marketSvc?.scheduleDailyCheck === "function") {
+            marketSvc.scheduleDailyCheck();
+          }
+        } catch (err) {
+          logBoot(
+            "WARN",
+            `Failed to schedule market daily update check: ${formatErrorDetail(err)}`,
+          );
         }
       }
 

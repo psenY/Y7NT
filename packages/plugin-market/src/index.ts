@@ -32,23 +32,32 @@ import {
   DEFAULT_COMMUNITY_REGISTRY_URL,
   DEFAULT_FETCH_TIMEOUT_MS,
   DEFAULT_OFFICIAL_REGISTRY_URL,
+  HttpStatusError,
   MARKET_CACHE_FILENAME,
+  MAX_REGISTRY_JSON_BYTES,
   MAX_REGISTRY_REDIRECTS,
+  MIRROR_PRESETS,
+  MIRROR_PRESET_ORDER,
   applyMirrorPrefix,
   atomicWriteJson,
+  buildMirrorCandidates,
   checkReplacesConflicts,
+  detectMirrorPreset,
   fetchDualRegistry,
   fetchRegistrySource,
   filterRegistryEntries,
   getCacheFilePath,
+  isFallbackEligibleError,
   isLoopbackHostname,
   mergeRegistryEntries,
   normalizeRegistryEntry,
   parseRegistryPayload,
   readJsonFile,
+  resolveMirrorPrefix,
   validateHttpUrl,
   type FetchDualRegistryOptions,
   type FetchRegistrySourceOptions,
+  type MirrorCandidate,
 } from "./registry";
 import {
   DAILY_CHECK_INTERVAL_MS,
@@ -86,7 +95,15 @@ export {
   DEFAULT_CACHE_TTL_MS,
   DEFAULT_FETCH_TIMEOUT_MS,
   MAX_REGISTRY_REDIRECTS,
+  MAX_REGISTRY_JSON_BYTES,
   MARKET_CACHE_FILENAME,
+  MIRROR_PRESETS,
+  MIRROR_PRESET_ORDER,
+  HttpStatusError,
+  resolveMirrorPrefix,
+  detectMirrorPreset,
+  buildMirrorCandidates,
+  isFallbackEligibleError,
   applyMirrorPrefix,
   atomicWriteJson,
   checkReplacesConflicts,
@@ -129,6 +146,7 @@ export {
 export type {
   FetchRegistrySourceOptions,
   FetchDualRegistryOptions,
+  MirrorCandidate,
   MarketUpdaterOptions,
   CheckUpdatesOptions,
   ScheduleDailyCheckOptions,
@@ -153,6 +171,8 @@ export interface MarketInstallOptions {
   installedPlugins?: InstalledPluginInfo[];
   allowReplaceConflicts?: boolean;
   mirrorPrefix?: string;
+  autoFallbackMirror?: boolean;
+  fallbackMirrors?: readonly string[];
   maxZipBytes?: number;
   maxEntries?: number;
   maxUncompressedBytes?: number;
@@ -166,6 +186,10 @@ export interface MarketService {
   refresh(filter?: Omit<MarketListFilter, "force">): Promise<MarketListResult>;
   install(
     entryOrId: string | MarketRegistryEntry,
+    options?: MarketInstallOptions,
+  ): Promise<MarketInstallResult>;
+  installById(
+    id: string,
     options?: MarketInstallOptions,
   ): Promise<MarketInstallResult>;
   checkUpdates(options?: CheckUpdatesOptions): Promise<MarketCheckUpdatesResult>;
@@ -226,23 +250,31 @@ export function createMarketService(options: MarketServiceOptions): MarketServic
     return checkReplacesConflicts(entry, installed);
   }
 
-  async function install(
-    entryOrId: string | MarketRegistryEntry,
+  async function resolveOfficialRegistry(
+    installOptions?: MarketInstallOptions,
+  ): Promise<{ entries: MarketRegistryEntry[]; error?: string }> {
+    const settings = updater.getSettings();
+    const res = await fetchRegistrySource({
+      profileDir: options.profileDir,
+      source: "official",
+      url: settings.officialRegistryUrl,
+      mirrorPrefix: installOptions?.mirrorPrefix ?? settings.mirrorPrefix,
+      autoFallbackMirror:
+        installOptions?.autoFallbackMirror ?? settings.autoFallbackMirror,
+      fallbackMirrors: installOptions?.fallbackMirrors,
+      ttlMs: settings.cacheTtlMs,
+      timeoutMs: options.timeoutMs,
+      allowInsecureHttp: options.allowInsecureHttp,
+      now: options.now,
+      fetchImpl: options.fetchImpl,
+    });
+    return { entries: res.entries, error: res.error };
+  }
+
+  async function installResolved(
+    entry: MarketRegistryEntry,
     installOptions?: MarketInstallOptions,
   ): Promise<MarketInstallResult> {
-    let entry: MarketRegistryEntry | undefined;
-    if (typeof entryOrId === "string") {
-      const catalog = await list();
-      entry = catalog.entries.find(
-        (item) => item.id.toLowerCase() === entryOrId.trim().toLowerCase(),
-      );
-      if (!entry) {
-        throw new Error(`Plugin "${entryOrId}" was not found in market registries.`);
-      }
-    } else {
-      entry = entryOrId;
-    }
-
     const installed =
       installOptions?.installedPlugins ??
       (options.getInstalledPlugins ? await options.getInstalledPlugins() : []);
@@ -262,6 +294,9 @@ export function createMarketService(options: MarketServiceOptions): MarketServic
       profileDir: options.profileDir,
       entry,
       mirrorPrefix: installOptions?.mirrorPrefix ?? settings.mirrorPrefix,
+      autoFallbackMirror:
+        installOptions?.autoFallbackMirror ?? settings.autoFallbackMirror,
+      fallbackMirrors: installOptions?.fallbackMirrors,
       maxZipBytes: installOptions?.maxZipBytes,
       maxEntries: installOptions?.maxEntries,
       maxUncompressedBytes: installOptions?.maxUncompressedBytes,
@@ -280,10 +315,106 @@ export function createMarketService(options: MarketServiceOptions): MarketServic
     return result;
   }
 
+  async function installById(
+    rawId: string,
+    installOptions?: MarketInstallOptions,
+  ): Promise<MarketInstallResult> {
+    const trimmed = rawId.trim();
+    if (!trimmed) {
+      throw new Error("Plugin id must be a non-empty string.");
+    }
+    const officialOnly = trimmed.toLowerCase().startsWith("official/");
+    const targetId = officialOnly ? trimmed.slice("official/".length).trim() : trimmed;
+    if (!targetId) {
+      throw new Error(`Invalid official plugin id "${rawId}".`);
+    }
+
+    if (officialOnly) {
+      const officialRes = await resolveOfficialRegistry(installOptions);
+      if (officialRes.error && officialRes.entries.length === 0) {
+        throw new Error(
+          `Unable to verify official plugin "${targetId}" against official registry: ${officialRes.error}`,
+        );
+      }
+      const match = officialRes.entries.find(
+        (item) => item.id.toLowerCase() === targetId.toLowerCase(),
+      );
+      if (!match) {
+        throw new Error(`Official plugin "${targetId}" was not found in official registry.`);
+      }
+      return installResolved(match, installOptions);
+    }
+
+    const catalog = await list();
+    const match = catalog.entries.find(
+      (item) => item.id.toLowerCase() === targetId.toLowerCase(),
+    );
+    if (!match) {
+      throw new Error(`Plugin "${targetId}" was not found in market registries.`);
+    }
+    return installResolved(match, installOptions);
+  }
+
+  async function install(
+    entryOrId: string | MarketRegistryEntry,
+    installOptions?: MarketInstallOptions,
+  ): Promise<MarketInstallResult> {
+    if (typeof entryOrId === "string") {
+      return installById(entryOrId, installOptions);
+    }
+
+    // Anti-spoofing: official entries are ALWAYS resolved from the authoritative
+    // official registry by ID so callers cannot supply a fake zipUrl/sha256.
+    const officialRes = await resolveOfficialRegistry(installOptions);
+    const officialMatch = officialRes.entries.find(
+      (item) => item.id.toLowerCase() === entryOrId.id.trim().toLowerCase(),
+    );
+
+    if (entryOrId.source === "official") {
+      if (!officialMatch) {
+        const reason =
+          officialRes.error && officialRes.entries.length === 0
+            ? `: ${officialRes.error}`
+            : ".";
+        throw new Error(
+          `Official plugin "${entryOrId.id}" could not be verified in the official registry${reason}`,
+        );
+      }
+      if (
+        entryOrId.zipUrl &&
+        entryOrId.zipUrl.trim() !== (officialMatch.zipUrl ?? "").trim()
+      ) {
+        throw new Error(
+          `Refusing to install official plugin "${entryOrId.id}": zipUrl does not match official registry.`,
+        );
+      }
+      if (
+        entryOrId.sha256 &&
+        entryOrId.sha256.trim().toLowerCase() !==
+          (officialMatch.sha256 ?? "").trim().toLowerCase()
+      ) {
+        throw new Error(
+          `Refusing to install official plugin "${entryOrId.id}": sha256 does not match official registry.`,
+        );
+      }
+      return installResolved(officialMatch, installOptions);
+    }
+
+    // Prevent downgrading an official plugin ID by spoofing source: "community-v4".
+    if (officialMatch) {
+      throw new Error(
+        `Refusing to install "${entryOrId.id}" as "${entryOrId.source}": plugin ID belongs to the official registry.`,
+      );
+    }
+
+    return installResolved(entryOrId, installOptions);
+  }
+
   return {
     list,
     refresh,
     install,
+    installById,
     checkUpdates: (opts) => updater.checkUpdates(opts),
     scheduleDailyCheck: (opts) => updater.scheduleDailyCheck(opts),
     getSettings: () => updater.getSettings(),
@@ -297,7 +428,7 @@ export const manifest: ManifestVNext = {
   manifestVersion: 2,
   id: "y7nt.plugin-market",
   name: "Y7NT Plugin Market",
-  version: "0.10.0",
+  version: "0.10.1",
   description:
     "Dual-source plugin market with ETag caching, mirror proxy support, daily official update checks, and safe ZIP installation.",
   license: "MIT",
@@ -324,7 +455,8 @@ export const manifest: ManifestVNext = {
     mirrorPrefix: {
       type: "string",
       title: "Mirror Prefix",
-      description: "Optional HTTPS proxy prefix prepended to GitHub registry and archive URLs.",
+      description:
+        "Optional mirror preset (direct, gh-proxy, ghfast, ghproxy-net) or HTTPS proxy prefix prepended to GitHub URLs.",
       default: "",
     },
     officialRegistryUrl: {

@@ -1557,4 +1557,28 @@ describe("native/wave2-hardening", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("canonicalizes msg / msgService / NodeIKernelMsgService to MsgService without double-slot mismatch", () => {
+    const { normalizeServiceName, NativeMulticastHub } = nativeMod;
+    assert.equal(normalizeServiceName("msg"), "MsgService");
+    assert.equal(normalizeServiceName("msgService"), "MsgService");
+    assert.equal(normalizeServiceName("NodeIKernelMsgService"), "MsgService");
+    assert.equal(normalizeServiceName("getMsgService"), "MsgService");
+
+    const hub = new NativeMulticastHub();
+    let count = 0;
+    const off1 = hub.subscribe("msg", "onRecvMsg", () => {
+      count += 1;
+    });
+    const off2 = hub.subscribe("NodeIKernelMsgService", "onRecvMsg", () => {
+      count += 1;
+    });
+    assert.equal(hub.getSubscriberCount("msg"), 2);
+    assert.equal(hub.getSubscriberCount("NodeIKernelMsgService"), 2);
+    hub.dispatch("msg", "onRecvMsg", ["hello"]);
+    assert.equal(count, 2);
+    off1();
+    off2();
+    hub.dispose();
+  });
 });

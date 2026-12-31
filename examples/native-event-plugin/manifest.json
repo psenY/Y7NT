@@ -1,9 +1,9 @@
 {
   "manifestVersion": 2,
   "id": "native-event-plugin",
-  "name": "Native Event Stats Plugin",
+  "name": "Native Event 统计示例插件",
   "version": "0.1.0",
-  "description": "Demonstrates ctx.native.hub.subscribeService, AccountIsolateStore, and authenticated ctx.router HTTP routes. Requires securityProfile: \"bot\" for native kernel & router access; degrades safely in \"safe\" mode.",
+  "description": "演示 ctx.native.hub.subscribeService、AccountIsolateStore 与鉴权 ctx.router HTTP 路由。需要内核权限与扩展权限（securityProfile: \"bot\"），在默认 \"safe\" 模式下自动安全降级。",
   "license": "MIT",
   "engines": {
     "y7nt": ">=0.8.0",
@@ -23,8 +23,8 @@
   "configSchema": {
     "maxRecentEvents": {
       "type": "integer",
-      "title": "Max Recent Events",
-      "description": "Maximum number of sanitized event summaries stored per account isolate.",
+      "title": "最近事件保留上限",
+      "description": "每个账号隔离存储中保留的脱敏事件摘要最大条数。",
       "default": 20,
       "minimum": 1,
       "maximum": 200

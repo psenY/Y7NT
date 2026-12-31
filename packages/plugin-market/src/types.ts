@@ -4,7 +4,13 @@
 
 export type MarketSource = "official" | "community-v4";
 
-export type MarketSecurityProfile = "safe" | "elevated" | "kernel";
+export type MarketPermissionTier = "safe" | "elevated" | "kernel";
+
+export type MarketSecurityProfile = "safe" | "bot" | "elevated" | "kernel";
+
+export type MirrorPresetKey = "direct" | "gh-proxy" | "ghfast" | "ghproxy-net";
+
+export type MarketMirrorPreset = MirrorPresetKey | "custom";
 
 export interface MarketRegistryEntry {
   source: MarketSource;
@@ -14,7 +20,7 @@ export interface MarketRegistryEntry {
   description?: string;
   category?: string;
   securityProfile?: MarketSecurityProfile;
-  tier?: string;
+  tier?: MarketPermissionTier;
   permissions?: string[];
   replaces?: string[];
   zipUrl?: string;
@@ -32,6 +38,8 @@ export interface MarketRegistryEntry {
 export interface MarketSettings {
   autoCheckUpdates: boolean;
   mirrorPrefix: string;
+  mirrorPreset?: MarketMirrorPreset;
+  autoFallbackMirror: boolean;
   officialRegistryUrl: string;
   communityRegistryUrl: string;
   cacheTtlMs?: number;
@@ -63,6 +71,7 @@ export interface MarketInstallResult {
   replacedPlugins?: string[];
   previousVersion?: string;
   rolledBack?: boolean;
+  usedMirror?: string;
 }
 
 export interface InstalledPluginInfo {
@@ -90,6 +99,7 @@ export interface MarketSourceFetchResult {
   fromCache: boolean;
   notModified: boolean;
   offlineFallback: boolean;
+  usedMirror?: string;
   error?: string;
 }
 
@@ -115,6 +125,7 @@ export interface MarketCheckUpdatesResult {
   updates: MarketUpdateInfo[];
   lastCheckedAt?: number;
   offlineFallback?: boolean;
+  usedMirror?: string;
   error?: string;
 }
 
@@ -127,7 +138,9 @@ export interface MarketStateFile {
 
 export interface MarketCacheSourceRecord {
   url: string;
+  canonicalUrl?: string;
   etag?: string;
+  etags?: Record<string, string>;
   fetchedAt: number;
   payload: unknown;
 }

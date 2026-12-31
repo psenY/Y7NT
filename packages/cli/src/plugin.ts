@@ -50,10 +50,47 @@ const MAX_ZIP_UNCOMPRESSED_BYTES = 256 * 1024 * 1024; // 256 MiB
 const UNZIP_ZL_ENTRY_RE =
   /^([dlrwxstST-]{10})\s+\S+\s+\S+\s+(\d+)\s+\S+\s+\S+\s+\S+\s+\S+\s+(.*)$/;
 
+export const MIRROR_PRESETS = {
+  direct: "",
+  "gh-proxy": "https://gh-proxy.com/",
+  ghfast: "https://ghfast.top/",
+  "ghproxy-net": "https://ghproxy.net/",
+} as const;
+
+export type CliMirrorPresetKey = keyof typeof MIRROR_PRESETS;
+
+export const MIRROR_PRESET_ORDER: readonly CliMirrorPresetKey[] = [
+  "direct",
+  "gh-proxy",
+  "ghfast",
+  "ghproxy-net",
+];
+
+const MIRRORABLE_GITHUB_HOSTS = new Set([
+  "github.com",
+  "raw.githubusercontent.com",
+  "codeload.github.com",
+  "objects.githubusercontent.com",
+]);
+
+class CliHttpStatusError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = "CliHttpStatusError";
+    this.status = status;
+  }
+}
+
 export interface LiteLoaderConfigShape {
   enable_plugins?: boolean;
   disabled_plugins?: string[];
-  deleting_plugins?: Record<string, { remove_data?: boolean; remove?: boolean } | boolean>;
+  deleting_plugins?: Record<
+    string,
+    | { delete_self?: boolean; delete_data?: boolean; remove_data?: boolean; remove?: boolean }
+    | boolean
+  >;
   [key: string]: unknown;
 }
 
@@ -109,6 +146,7 @@ export interface PluginInstallResult {
   restartRequired: true;
   source?: "local" | "official";
   sha256?: string;
+  usedMirror?: string;
   pluginFormat?: "vnext" | "v4" | "unknown";
   permissionTier?: PermissionTier;
   requiredPermissions?: string[];
@@ -119,6 +157,8 @@ export interface OfficialInstallOptions {
   profile?: string;
   env?: Readonly<Record<string, string | undefined>>;
   mirror?: string;
+  autoFallbackMirror?: boolean;
+  fallbackMirrors?: readonly string[];
   registry?: string;
   allowInsecureHttp?: boolean;
 }
@@ -711,8 +751,74 @@ function findManifestRootDir(extractedRoot: string, maxDepth = 2): string | unde
 }
 
 function isLoopbackHost(hostname: string): boolean {
-  const h = hostname.toLowerCase();
-  return h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]";
+  const h = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  return h === "127.0.0.1" || h === "localhost" || h === "::1";
+}
+
+export function resolveMirrorPrefix(input?: string): string {
+  const trimmed = typeof input === "string" ? input.trim() : "";
+  if (!trimmed) return "";
+  const lower = trimmed.toLowerCase();
+  if (Object.prototype.hasOwnProperty.call(MIRROR_PRESETS, lower)) {
+    return MIRROR_PRESETS[lower as CliMirrorPresetKey];
+  }
+  const parsed = new URL(trimmed);
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    throw new Error(`Unsupported mirror prefix scheme: ${parsed.protocol}`);
+  }
+  if (parsed.protocol === "http:" && !isLoopbackHost(parsed.hostname)) {
+    throw new Error(
+      `Insecure http:// mirror prefix rejected for non-loopback host "${parsed.hostname}". Use https://.`,
+    );
+  }
+  return `${parsed.toString().replace(/\/+$/, "")}/`;
+}
+
+function detectMirrorLabel(resolvedPrefix: string): string {
+  if (!resolvedPrefix) return "direct";
+  const normalized = `${resolvedPrefix.replace(/\/+$/, "")}/`.toLowerCase();
+  for (const key of MIRROR_PRESET_ORDER) {
+    if (key === "direct") continue;
+    if (MIRROR_PRESETS[key].toLowerCase() === normalized) {
+      return key;
+    }
+  }
+  return resolvedPrefix;
+}
+
+function buildMirrorCandidates(
+  primaryInput: string | undefined,
+  autoFallback: boolean,
+  fallbackMirrors?: readonly string[],
+): Array<{ label: string; prefix: string }> {
+  const primaryPrefix = resolveMirrorPrefix(primaryInput);
+  const candidates = [{ label: detectMirrorLabel(primaryPrefix), prefix: primaryPrefix }];
+  const seen = new Set<string>([primaryPrefix.toLowerCase()]);
+  if (!autoFallback) return candidates;
+  const list = fallbackMirrors ?? MIRROR_PRESET_ORDER;
+  for (const raw of list) {
+    const prefix = resolveMirrorPrefix(raw);
+    const key = prefix.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    candidates.push({ label: detectMirrorLabel(prefix), prefix });
+  }
+  return candidates;
+}
+
+function isFallbackEligible(err: unknown): boolean {
+  if (err instanceof CliHttpStatusError) {
+    return err.status >= 500 || err.status === 408 || err.status === 429;
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  if (
+    /SHA-256|Unsupported URL scheme|Refusing insecure HTTP|Exceeded maximum redirects|exceeds size cap/i.test(
+      msg,
+    )
+  ) {
+    return false;
+  }
+  return true;
 }
 
 export function applyMirrorPrefix(rawUrl: string, mirrorPrefix?: string): string {
@@ -721,20 +827,20 @@ export function applyMirrorPrefix(rawUrl: string, mirrorPrefix?: string): string
   if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
     throw new Error(`Unsupported URL scheme: ${parsed.protocol}`);
   }
-  const prefix = typeof mirrorPrefix === "string" ? mirrorPrefix.trim() : "";
-  if (!prefix || isLoopbackHost(parsed.hostname)) {
+  const resolvedPrefix = resolveMirrorPrefix(mirrorPrefix);
+  if (!resolvedPrefix || isLoopbackHost(parsed.hostname)) {
     return url;
   }
-  const parsedPrefix = new URL(prefix);
-  if (parsedPrefix.protocol !== "https:" && parsedPrefix.protocol !== "http:") {
-    throw new Error(`Unsupported mirror prefix scheme: ${parsedPrefix.protocol}`);
-  }
+  const prefixUrl = new URL(resolvedPrefix);
+  const normalizedPrefix = resolvedPrefix.replace(/\/+$/, "");
   if (
-    parsed.hostname === "github.com" ||
-    parsed.hostname === "raw.githubusercontent.com"
+    url.startsWith(`${normalizedPrefix}/`) ||
+    (parsed.origin === prefixUrl.origin && /^\/https?:\/\//i.test(parsed.pathname))
   ) {
-    const cleanPrefix = prefix.endsWith("/") ? prefix : `${prefix}/`;
-    return `${cleanPrefix}${url}`;
+    return url;
+  }
+  if (MIRRORABLE_GITHUB_HOSTS.has(parsed.hostname.toLowerCase())) {
+    return `${normalizedPrefix}/${url}`;
   }
   return url;
 }
@@ -778,7 +884,10 @@ async function fetchWithSafety(
     }
 
     if (!res.ok) {
-      throw new Error(`HTTP ${res.status} downloading ${currentUrl}`);
+      throw new CliHttpStatusError(
+        res.status,
+        `HTTP ${res.status} downloading ${currentUrl}`,
+      );
     }
 
     const contentLength = Number(res.headers.get("content-length") ?? "0");
@@ -850,6 +959,47 @@ function buildPermissionReminder(
   };
 }
 
+async function fetchWithMirrorFallback(
+  rawUrl: string,
+  options: {
+    mirror?: string;
+    autoFallbackMirror?: boolean;
+    fallbackMirrors?: readonly string[];
+    allowInsecureHttp?: boolean;
+    maxBytes: number;
+    timeoutMs?: number;
+  },
+): Promise<{ buffer: Buffer; usedMirror: string }> {
+  const parsed = new URL(rawUrl.trim());
+  const candidates = buildMirrorCandidates(
+    options.mirror,
+    options.autoFallbackMirror ?? true,
+    options.fallbackMirrors,
+  );
+  const primary = candidates[0] ?? { label: "direct", prefix: "" };
+  const effectiveCandidates =
+    isLoopbackHost(parsed.hostname) && !options.fallbackMirrors ? [primary] : candidates;
+
+  let lastErr: unknown;
+  for (const candidate of effectiveCandidates) {
+    try {
+      const targetUrl = applyMirrorPrefix(rawUrl, candidate.prefix);
+      const buffer = await fetchWithSafety(targetUrl, {
+        allowInsecureHttp: options.allowInsecureHttp,
+        maxBytes: options.maxBytes,
+        timeoutMs: options.timeoutMs,
+      });
+      return { buffer, usedMirror: candidate.label };
+    } catch (err) {
+      lastErr = err;
+      if (!isFallbackEligible(err)) {
+        throw err;
+      }
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
+}
+
 export async function installOfficialPlugin(
   spec: string,
   options: OfficialInstallOptions = {},
@@ -865,13 +1015,13 @@ export async function installOfficialPlugin(
     overrideRoot: options.profile,
   });
 
-  const registryUrl = applyMirrorPrefix(
-    options.registry?.trim() || DEFAULT_OFFICIAL_REGISTRY_URL,
-    options.mirror,
-  );
-  const registryBuf = await fetchWithSafety(registryUrl, {
+  const baseRegistryUrl = options.registry?.trim() || DEFAULT_OFFICIAL_REGISTRY_URL;
+  const { buffer: registryBuf } = await fetchWithMirrorFallback(baseRegistryUrl, {
+    mirror: options.mirror,
+    autoFallbackMirror: options.autoFallbackMirror,
+    fallbackMirrors: options.fallbackMirrors,
     allowInsecureHttp: options.allowInsecureHttp,
-    maxBytes: 8 * 1024 * 1024,
+    maxBytes: 10 * 1024 * 1024,
   });
   let registryObj: { plugins?: unknown };
   try {
@@ -885,7 +1035,7 @@ export async function installOfficialPlugin(
       Boolean(item && typeof item === "object" && (item as { id?: unknown }).id === id),
   );
   if (!entry) {
-    throw new Error(`Official plugin "${id}" not found in registry ${registryUrl}`);
+    throw new Error(`Official plugin "${id}" not found in registry ${baseRegistryUrl}`);
   }
   const expectedSha256 =
     typeof entry.sha256 === "string" ? entry.sha256.trim().toLowerCase() : "";
@@ -896,11 +1046,14 @@ export async function installOfficialPlugin(
   if (!rawZipUrl) {
     throw new Error(`Official plugin "${id}" is missing zipUrl in registry`);
   }
-  const zipUrl = applyMirrorPrefix(rawZipUrl, options.mirror);
-  const zipBuf = await fetchWithSafety(zipUrl, {
+  const { buffer: zipBuf, usedMirror } = await fetchWithMirrorFallback(rawZipUrl, {
+    mirror: options.mirror,
+    autoFallbackMirror: options.autoFallbackMirror,
+    fallbackMirrors: options.fallbackMirrors,
     allowInsecureHttp: options.allowInsecureHttp,
     maxBytes: MAX_DOWNLOAD_BYTES,
   });
+  // Strict SHA-256 verification happens outside mirror fallback: fail closed immediately.
   const actualSha256 = createHash("sha256").update(zipBuf).digest("hex");
   if (actualSha256 !== expectedSha256) {
     throw new Error(
@@ -924,6 +1077,7 @@ export async function installOfficialPlugin(
       ...localRes,
       source: "official",
       sha256: actualSha256,
+      usedMirror,
     };
   } finally {
     if (tempZipPath && existsSync(tempZipPath)) {
@@ -1099,7 +1253,11 @@ export function removePlugin(
 
   const cfg = readLiteLoaderConfig(configPath);
   const deleting = { ...(cfg.deleting_plugins ?? {}) };
-  deleting[safeSlug] = { remove_data: deleteData };
+  deleting[safeSlug] = {
+    delete_self: true,
+    delete_data: deleteData,
+    remove_data: deleteData,
+  };
   cfg.deleting_plugins = deleting;
   atomicWriteJson(configPath, cfg);
 

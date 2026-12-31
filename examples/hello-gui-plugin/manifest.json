@@ -1,9 +1,9 @@
 {
   "manifestVersion": 2,
   "id": "hello-gui-plugin",
-  "name": "Hello GUI Plugin",
+  "name": "Hello GUI 示例插件",
   "version": "0.1.0",
-  "description": "Minimal safe-mode GUI plugin demonstrating Manifest vNext, LIFO ctx.effect cleanup, async-only preload bridging, and QQNT adaptive CSS variables.",
+  "description": "最小 safe 模式 GUI 示例插件（标准权限，无需额外授权），演示 Manifest vNext、LIFO ctx.effect 清理、纯异步预加载桥与 QQNT 自适应 CSS 变量。",
   "license": "MIT",
   "engines": {
     "y7nt": ">=0.8.0",
@@ -31,14 +31,14 @@
   "configSchema": {
     "greeting": {
       "type": "string",
-      "title": "Greeting Prefix",
-      "description": "Message shown in the plugin status panel.",
+      "title": "问候前缀",
+      "description": "在插件状态面板中显示的提示文本。",
       "default": "Hello from Y7NT"
     },
     "showBadge": {
       "type": "boolean",
-      "title": "Show Mode Badge",
-      "description": "Display the active runtime mode pill inside the status panel.",
+      "title": "显示模式徽标",
+      "description": "在状态面板中显示当前运行模式标签。",
       "default": true
     }
   }

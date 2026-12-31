@@ -18,6 +18,7 @@ import { deflateRawSync } from "node:zlib";
 import {
   DAILY_CHECK_INTERVAL_MS,
   MAX_REDIRECTS,
+  MIRROR_PRESETS,
   activate,
   applyMirrorPrefix,
   checkReplacesConflicts,
@@ -25,8 +26,11 @@ import {
   createMarketService,
   downloadZipBuffer,
   extractZipSafely,
+  fetchRegistrySource,
   installPluginPackage,
   manifest,
+  parseRegistryPayload,
+  resolveMirrorPrefix,
   validateHttpUrl,
 } from "../dist/index.mjs";
 
@@ -377,18 +381,23 @@ describe("@y7nt/plugin-market", () => {
       assert.ok(alpha);
       assert.equal(alpha.source, "official");
       assert.equal(alpha.version, "1.1.0");
+      assert.equal(alpha.tier, "elevated");
       assert.ok(alpha.badges.includes("official"));
-      assert.ok(alpha.badges.includes("safe"));
+      assert.ok(alpha.badges.includes("elevated"));
+      assert.equal(alpha.badges.includes("safe"), false);
 
       const kernel = result.entries.find((e) => e.id === "sample.kernel");
       assert.ok(kernel);
+      assert.equal(kernel.tier, "kernel");
       assert.ok(kernel.badges.includes("kernel"));
       assert.ok(kernel.badges.includes("sendSync"));
       assert.ok(kernel.badges.includes("setInterval"));
+      assert.equal(kernel.badges.includes("safe"), false);
 
       const community = result.entries.find((e) => e.id === "someorg-cool-plugin");
       assert.ok(community);
       assert.equal(community.source, "community-v4");
+      assert.equal(community.tier, undefined);
       assert.equal(community.archived, true);
       assert.equal(
         community.zipUrl,
@@ -399,6 +408,7 @@ describe("@y7nt/plugin-market", () => {
       assert.ok(community.badges.includes("elevated"));
       assert.ok(community.badges.includes(".wasm"));
       assert.ok(community.badges.includes("sendSync"));
+      assert.equal(community.badges.includes("safe"), false);
 
       const activeOnly = await market.list({ includeArchived: false });
       assert.equal(activeOnly.entries.length, 2);
@@ -779,6 +789,10 @@ describe("@y7nt/plugin-market", () => {
         profileDir,
         getInstalledPlugins: () => installed,
       });
+      market.setSettings({
+        officialRegistryUrl: `${baseUrl}/official.json`,
+        communityRegistryUrl: `${baseUrl}/community.json`,
+      });
 
       await assert.rejects(() => market.install(entry), /replaces currently installed plugin/);
 
@@ -790,10 +804,336 @@ describe("@y7nt/plugin-market", () => {
     }
   });
 
+  it("supports mirror presets, GitHub host rewriting without double-prefixing, and autoFallbackMirror (never on SHA-256 mismatch)", async () => {
+    assert.deepEqual(MIRROR_PRESETS, {
+      direct: "",
+      "gh-proxy": "https://gh-proxy.com/",
+      ghfast: "https://ghfast.top/",
+      "ghproxy-net": "https://ghproxy.net/",
+    });
+    assert.equal(resolveMirrorPrefix("direct"), "");
+    assert.equal(resolveMirrorPrefix("gh-proxy"), "https://gh-proxy.com/");
+    assert.equal(resolveMirrorPrefix("ghfast"), "https://ghfast.top/");
+    assert.equal(resolveMirrorPrefix("ghproxy-net"), "https://ghproxy.net/");
+    assert.equal(resolveMirrorPrefix("https://custom.mirror.example"), "https://custom.mirror.example/");
+    assert.equal(resolveMirrorPrefix("http://127.0.0.1:9000"), "http://127.0.0.1:9000/");
+    assert.throws(() => resolveMirrorPrefix("javascript:alert(1)"));
+    assert.throws(() => resolveMirrorPrefix("file:///etc/passwd"));
+    assert.throws(() => resolveMirrorPrefix("http://public-mirror.example/"));
+
+    // All 4 GitHub hosts rewrite cleanly and do NOT double-prefix
+    for (const hostUrl of [
+      "https://github.com/a/b/archive/main.zip",
+      "https://raw.githubusercontent.com/a/b/main/registry.json",
+      "https://codeload.github.com/a/b/zip/refs/heads/main",
+      "https://objects.githubusercontent.com/release/asset.zip",
+    ]) {
+      const once = applyMirrorPrefix(hostUrl, "gh-proxy");
+      assert.equal(once, `https://gh-proxy.com/${hostUrl}`);
+      assert.equal(applyMirrorPrefix(once, "gh-proxy"), once);
+    }
+    assert.equal(
+      applyMirrorPrefix("https://evil-github.com/a.zip", "gh-proxy"),
+      "https://evil-github.com/a.zip",
+    );
+
+    // Fallback on network error / 5xx / 429 / 408
+    const profileDir = makeTempProfile();
+    try {
+      const seenUrls = [];
+      const mockFetch = async (url) => {
+        seenUrls.push(String(url));
+        if (String(url).startsWith("https://raw.githubusercontent.com/")) {
+          throw new TypeError("fetch failed");
+        }
+        if (String(url).startsWith("https://gh-proxy.com/")) {
+          return new Response("bad gateway", { status: 502 });
+        }
+        if (String(url).startsWith("https://ghfast.top/")) {
+          return new Response(JSON.stringify({ plugins: [] }), {
+            status: 200,
+            headers: { "Content-Type": "application/json", ETag: '"fast-1"' },
+          });
+        }
+        return new Response("unexpected", { status: 500 });
+      };
+
+      const res = await fetchRegistrySource({
+        profileDir,
+        source: "official",
+        url: "https://raw.githubusercontent.com/psenY/Y7NT-Plugins/main/registry.json",
+        mirrorPrefix: "direct",
+        autoFallbackMirror: true,
+        fetchImpl: mockFetch,
+      });
+      assert.equal(res.error, undefined);
+      assert.equal(res.usedMirror, "ghfast");
+      assert.equal(seenUrls.length, 3);
+      assert.ok(seenUrls[0].startsWith("https://raw.githubusercontent.com/"));
+      assert.ok(seenUrls[1].startsWith("https://gh-proxy.com/"));
+      assert.ok(seenUrls[2].startsWith("https://ghfast.top/"));
+
+      // 404 must NOT trigger fallback
+      const seen404 = [];
+      const res404 = await fetchRegistrySource({
+        profileDir,
+        source: "official",
+        url: "https://raw.githubusercontent.com/psenY/Y7NT-Plugins/main/missing.json",
+        mirrorPrefix: "direct",
+        autoFallbackMirror: true,
+        force: true,
+        fetchImpl: async (url) => {
+          seen404.push(String(url));
+          return new Response("not found", { status: 404 });
+        },
+      });
+      assert.equal(seen404.length, 1);
+      assert.match(res404.error, /HTTP 404/);
+
+      // SHA-256 mismatch during install must NEVER fall back to another mirror
+      const shaAttempts = [];
+      await assert.rejects(
+        () =>
+          installPluginPackage({
+            profileDir,
+            entry: {
+              source: "official",
+              id: "sample.tamper",
+              name: "Tamper",
+              version: "1.0.0",
+              zipUrl: "https://github.com/psenY/Y7NT-Plugins/releases/download/v1/tamper.zip",
+              sha256: "f".repeat(64),
+            },
+            mirrorPrefix: "direct",
+            autoFallbackMirror: true,
+            fetchImpl: async (url) => {
+              shaAttempts.push(String(url));
+              return new Response(goodZip, { status: 200 });
+            },
+          }),
+        /SHA-256 mismatch/,
+      );
+      assert.equal(shaAttempts.length, 1);
+    } finally {
+      rmSync(profileDir, { recursive: true, force: true });
+    }
+  });
+
+  it("handles securityProfile 'bot', strict tier separation, metadata preservation, offline cache across mirrors, and non-advancing lastCheckedAt", async () => {
+    const parsedOfficial = parseRegistryPayload(
+      {
+        plugins: [
+          {
+            id: "y7nt-bot-onebot11",
+            name: "OneBot 11",
+            version: "0.1.0",
+            tier: "kernel",
+            securityProfile: "bot",
+            author: "psenY",
+            license: "MIT",
+            homepage: "https://github.com/psenY/Y7NT-Plugins",
+          },
+          {
+            id: "y7nt-anti-recall",
+            name: "Anti-Recall",
+            version: "0.1.0",
+            tier: "elevated",
+            securityProfile: "safe",
+          },
+          {
+            id: "y7nt-devtools",
+            name: "DevTools",
+            version: "0.1.0",
+            tier: "safe",
+            securityProfile: "safe",
+          },
+        ],
+      },
+      "official",
+    );
+    const bot = parsedOfficial.find((e) => e.id === "y7nt-bot-onebot11");
+    assert.equal(bot.securityProfile, "bot");
+    assert.equal(bot.tier, "kernel");
+    assert.deepEqual(bot.badges, ["official", "kernel"]);
+    assert.equal(bot.author, "psenY");
+    assert.equal(bot.license, "MIT");
+    assert.equal(bot.homepage, "https://github.com/psenY/Y7NT-Plugins");
+
+    const antiRecall = parsedOfficial.find((e) => e.id === "y7nt-anti-recall");
+    assert.equal(antiRecall.tier, "elevated");
+    assert.deepEqual(antiRecall.badges, ["official", "elevated"]);
+
+    const devtools = parsedOfficial.find((e) => e.id === "y7nt-devtools");
+    assert.equal(devtools.tier, "safe");
+    assert.deepEqual(devtools.badges, ["official"]);
+
+    const parsedCommunity = parseRegistryPayload(
+      [{ repo: "Org/SomeV4", name: "Some V4", securityProfile: "safe" }],
+      "community-v4",
+    );
+    assert.equal(parsedCommunity[0].tier, undefined);
+    assert.equal(parsedCommunity[0].badges.includes("safe"), false);
+
+    // Offline fallback across mirror switches + non-advancing lastCheckedAt + invalid payload not cached
+    const profileDir = makeTempProfile();
+    try {
+      const seenIfNoneMatch = [];
+      let mode = "ok";
+      let fakeNow = 1_900_000_000_000;
+      const mockFetch = async (url, init) => {
+        const hdrs = init?.headers ?? {};
+        seenIfNoneMatch.push({ url: String(url), inm: hdrs["If-None-Match"] ?? null });
+        if (mode === "ok") {
+          return new Response(
+            JSON.stringify({ plugins: [{ id: "ok.one", version: "1.0.0", tier: "safe" }] }),
+            { status: 200, headers: { "Content-Type": "application/json", ETag: '"direct-etag"' } },
+          );
+        }
+        if (mode === "redirect") {
+          if (String(url).includes("registry.json")) {
+            return new Response(null, {
+              status: 302,
+              headers: { Location: "https://objects.githubusercontent.com/redirected.json" },
+            });
+          }
+          return new Response(
+            JSON.stringify({ plugins: [{ id: "ok.one", version: "1.1.0", tier: "safe" }] }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (mode === "bad-payload") {
+          return new Response(JSON.stringify({ error: "rate limited" }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        throw new TypeError("offline");
+      };
+
+      const market = createMarketService({
+        profileDir,
+        now: () => fakeNow,
+        fetchImpl: mockFetch,
+        getInstalledPlugins: () => [{ id: "ok.one", version: "0.9.0", source: "official" }],
+      });
+      const firstCheck = await market.checkUpdates({ force: true });
+      assert.equal(firstCheck.checked, true);
+      const savedLastCheckedAt = firstCheck.lastCheckedAt;
+      assert.equal(savedLastCheckedAt, fakeNow);
+
+      // Invalid HTTP 200 payload rejected and cache preserved
+      mode = "bad-payload";
+      fakeNow += 5000;
+      const badRes = await fetchRegistrySource({
+        profileDir,
+        source: "official",
+        url: "https://raw.githubusercontent.com/psenY/Y7NT-Plugins/main/registry.json",
+        mirrorPrefix: "direct",
+        autoFallbackMirror: false,
+        force: true,
+        now: () => fakeNow,
+        fetchImpl: mockFetch,
+      });
+      assert.equal(badRes.offlineFallback, true);
+      assert.match(badRes.error, /Invalid registry payload/);
+      assert.equal(badRes.entries[0].id, "ok.one");
+
+      // Switch mirror while offline -> STILL finds canonical cache fallback & does NOT advance lastCheckedAt!
+      mode = "offline";
+      market.setSettings({ mirrorPreset: "gh-proxy", autoFallbackMirror: false });
+      assert.equal(market.getSettings().mirrorPrefix, "https://gh-proxy.com/");
+      fakeNow += DAILY_CHECK_INTERVAL_MS + 10_000;
+      const offlineCheck = await market.checkUpdates();
+      assert.equal(offlineCheck.checked, false);
+      assert.equal(offlineCheck.offlineFallback, true);
+      assert.equal(offlineCheck.lastCheckedAt, savedLastCheckedAt);
+
+      // Redirect hop strips If-None-Match
+      mode = "redirect";
+      seenIfNoneMatch.length = 0;
+      const redirRes = await fetchRegistrySource({
+        profileDir,
+        source: "official",
+        url: "https://raw.githubusercontent.com/psenY/Y7NT-Plugins/main/registry.json",
+        mirrorPrefix: "direct",
+        autoFallbackMirror: false,
+        force: true,
+        now: () => fakeNow,
+        fetchImpl: mockFetch,
+      });
+      assert.equal(redirRes.entries[0].version, "1.1.0");
+      assert.equal(seenIfNoneMatch[0].inm, '"direct-etag"');
+      assert.equal(seenIfNoneMatch[1].inm, null);
+    } finally {
+      rmSync(profileDir, { recursive: true, force: true });
+    }
+  });
+
+  it("blocks spoofed install entries and enforces official registry verification in install/installById", async () => {
+    const profileDir = makeTempProfile();
+    try {
+      const market = createMarketService({ profileDir });
+      market.setSettings({
+        officialRegistryUrl: `${baseUrl}/official.json`,
+        communityRegistryUrl: `${baseUrl}/community.json`,
+      });
+
+      // Spoofed zipUrl on official entry rejected
+      await assert.rejects(
+        () =>
+          market.install({
+            source: "official",
+            id: "sample.alpha",
+            name: "Spoofed Alpha",
+            version: "1.1.0",
+            zipUrl: `${baseUrl}/zips/sample-alpha-1.0.0.zip`,
+            sha256: goodZipSha,
+          }),
+        /zipUrl does not match official registry/,
+      );
+
+      // Spoofed sha256 on official entry rejected
+      await assert.rejects(
+        () =>
+          market.install({
+            source: "official",
+            id: "sample.alpha",
+            name: "Spoofed Alpha",
+            version: "1.1.0",
+            zipUrl: `${baseUrl}/zips/sample-alpha-1.1.0.zip`,
+            sha256: "0".repeat(64),
+          }),
+        /sha256 does not match official registry/,
+      );
+
+      // Spoofed source: "community-v4" for an official plugin ID rejected
+      await assert.rejects(
+        () =>
+          market.install({
+            source: "community-v4",
+            id: "sample.alpha",
+            name: "Downgraded Alpha",
+            version: "1.1.0",
+            zipUrl: `${baseUrl}/zips/sample-alpha-1.0.0.zip`,
+          }),
+        /belongs to the official registry/,
+      );
+
+      // installById with official/<id> verifies and installs cleanly
+      const installed = await market.installById("official/sample.alpha");
+      assert.equal(installed.ok, true);
+      assert.equal(installed.source, "official");
+      assert.equal(installed.verified, true);
+      assert.equal(installed.sha256, upgradedZipSha);
+    } finally {
+      rmSync(profileDir, { recursive: true, force: true });
+    }
+  });
+
   it("exports valid Manifest vNext and activates cleanly without forbidden APIs", () => {
     assert.equal(manifest.manifestVersion, 2);
     assert.equal(manifest.id, "y7nt.plugin-market");
-    assert.equal(manifest.version, "0.10.0");
+    assert.equal(manifest.version, "0.10.1");
     assert.ok(manifest.services?.provides?.includes("y7nt.market"));
 
     const profileDir = makeTempProfile();

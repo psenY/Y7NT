@@ -7,17 +7,22 @@ import { join } from "node:path";
 import {
   DEFAULT_COMMUNITY_REGISTRY_URL,
   DEFAULT_OFFICIAL_REGISTRY_URL,
+  MIRROR_PRESETS,
   atomicWriteJson,
+  detectMirrorPreset,
   fetchRegistrySource,
   readJsonFile,
+  resolveMirrorPrefix,
 } from "./registry";
 import type {
   InstalledPluginInfo,
   MarketCheckUpdatesResult,
+  MarketMirrorPreset,
   MarketRegistryEntry,
   MarketSettings,
   MarketStateFile,
   MarketUpdateInfo,
+  MirrorPresetKey,
 } from "./types";
 
 export const DAILY_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
@@ -107,6 +112,8 @@ export function getDefaultMarketSettings(): MarketSettings {
   return {
     autoCheckUpdates: true,
     mirrorPrefix: "",
+    mirrorPreset: "direct",
+    autoFallbackMirror: true,
     officialRegistryUrl: DEFAULT_OFFICIAL_REGISTRY_URL,
     communityRegistryUrl: DEFAULT_COMMUNITY_REGISTRY_URL,
   };
@@ -116,17 +123,50 @@ export function getStateFilePath(profileDir: string): string {
   return join(profileDir, "configs", MARKET_CONFIG_FILENAME);
 }
 
-function normalizeSettings(raw?: Partial<MarketSettings>): MarketSettings {
+function isPresetKey(value: unknown): value is MirrorPresetKey {
+  return (
+    typeof value === "string" &&
+    Object.prototype.hasOwnProperty.call(MIRROR_PRESETS, value)
+  );
+}
+
+function normalizeSettings(
+  raw?: Partial<MarketSettings>,
+  options?: { strict?: boolean },
+): MarketSettings {
   const defaults = getDefaultMarketSettings();
+  const strict = Boolean(options?.strict);
+
+  let mirrorPrefix = defaults.mirrorPrefix;
+  let mirrorPreset: MarketMirrorPreset = defaults.mirrorPreset ?? "direct";
+
+  if (typeof raw?.mirrorPrefix === "string") {
+    try {
+      mirrorPrefix = resolveMirrorPrefix(raw.mirrorPrefix);
+      mirrorPreset = detectMirrorPreset(mirrorPrefix);
+    } catch (err) {
+      if (strict) throw err;
+      mirrorPrefix = defaults.mirrorPrefix;
+      mirrorPreset = "direct";
+    }
+  } else if (isPresetKey(raw?.mirrorPreset)) {
+    mirrorPreset = raw.mirrorPreset;
+    mirrorPrefix = MIRROR_PRESETS[mirrorPreset];
+  } else if (raw?.mirrorPreset === "custom") {
+    mirrorPreset = "custom";
+  }
+
   return {
     autoCheckUpdates:
       typeof raw?.autoCheckUpdates === "boolean"
         ? raw.autoCheckUpdates
         : defaults.autoCheckUpdates,
-    mirrorPrefix:
-      typeof raw?.mirrorPrefix === "string"
-        ? raw.mirrorPrefix.trim()
-        : defaults.mirrorPrefix,
+    mirrorPrefix,
+    mirrorPreset,
+    autoFallbackMirror:
+      typeof raw?.autoFallbackMirror === "boolean"
+        ? raw.autoFallbackMirror
+        : defaults.autoFallbackMirror,
     officialRegistryUrl:
       typeof raw?.officialRegistryUrl === "string" && raw.officialRegistryUrl.trim().length > 0
         ? raw.officialRegistryUrl.trim()
@@ -238,7 +278,15 @@ export function createMarketUpdater(options: MarketUpdaterOptions): MarketUpdate
 
   function setSettings(patch: Partial<MarketSettings>): MarketSettings {
     const state = readMarketState(options.profileDir);
-    const nextSettings = normalizeSettings({ ...state.settings, ...patch });
+    const merged: Partial<MarketSettings> = { ...state.settings, ...patch };
+    if (patch.mirrorPreset !== undefined && patch.mirrorPrefix === undefined) {
+      if (isPresetKey(patch.mirrorPreset)) {
+        merged.mirrorPrefix = MIRROR_PRESETS[patch.mirrorPreset];
+      }
+    } else if (patch.mirrorPrefix !== undefined && patch.mirrorPreset === undefined) {
+      delete merged.mirrorPreset;
+    }
+    const nextSettings = normalizeSettings(merged, { strict: true });
     writeMarketState(options.profileDir, {
       ...state,
       settings: nextSettings,
@@ -289,6 +337,7 @@ export function createMarketUpdater(options: MarketUpdaterOptions): MarketUpdate
       source: "official",
       url: state.settings.officialRegistryUrl,
       mirrorPrefix: state.settings.mirrorPrefix,
+      autoFallbackMirror: state.settings.autoFallbackMirror,
       ttlMs: force ? 0 : state.settings.cacheTtlMs,
       force,
       timeoutMs: options.timeoutMs,
@@ -297,12 +346,24 @@ export function createMarketUpdater(options: MarketUpdaterOptions): MarketUpdate
       fetchImpl: options.fetchImpl,
     });
 
-    if (official.error && !official.offlineFallback && official.entries.length === 0) {
+    if (official.offlineFallback) {
+      return {
+        checked: false,
+        updates: state.cachedUpdates,
+        lastCheckedAt: state.lastCheckedAt,
+        offlineFallback: true,
+        usedMirror: official.usedMirror,
+        error: official.error,
+      };
+    }
+
+    if (official.error && official.entries.length === 0) {
       return {
         checked: false,
         updates: state.cachedUpdates,
         lastCheckedAt: state.lastCheckedAt,
         offlineFallback: false,
+        usedMirror: official.usedMirror,
         error: official.error,
       };
     }
@@ -323,7 +384,8 @@ export function createMarketUpdater(options: MarketUpdaterOptions): MarketUpdate
       checked: true,
       updates,
       lastCheckedAt: now,
-      offlineFallback: official.offlineFallback,
+      offlineFallback: false,
+      usedMirror: official.usedMirror,
       error: official.error,
     };
   }
@@ -347,7 +409,7 @@ export function createMarketUpdater(options: MarketUpdaterOptions): MarketUpdate
         void checkUpdates({ installedPlugins: scheduleOptions?.installedPlugins })
           .then((result) => {
             if (disposed) return;
-            if (result.checked) {
+            if (result.checked && !result.offlineFallback) {
               scheduleOptions?.onUpdates?.(result);
             }
             const refreshed = readMarketState(options.profileDir);

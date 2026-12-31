@@ -1127,4 +1127,55 @@ describe("runtime/permission-manager & PluginManager gating", () => {
       rmSync(tempRoot, { recursive: true, force: true });
     }
   });
+
+  it("notifyConfigChange updates in-memory config and fires ctx.config.onChange, and reloadPlugin respects disabled state", async () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), "y7nt-cfg-sync-"));
+    try {
+      const profile = makeProfile(tempRoot);
+      const pluginDir = join(profile.plugins, "cfg-sync");
+      mkdirSync(pluginDir, { recursive: true });
+      writeFileSync(
+        join(pluginDir, "manifest.json"),
+        JSON.stringify({
+          manifestVersion: 2,
+          id: "cfg-sync",
+          name: "Config Sync",
+          version: "1.0.0",
+          engines: { y7nt: ">=0.1.0" },
+          mode: ["gui"],
+          platforms: ["win32", "linux", "darwin"],
+          entry: { main: "./main.cjs" },
+          configSchema: { greeting: { type: "string", default: "hi" } },
+        }),
+      );
+      writeFileSync(
+        join(pluginDir, "main.cjs"),
+        `module.exports = {
+          activate(ctx) {
+            globalThis.__cfgSyncEvents = [];
+            globalThis.__cfgSyncGet = () => ctx.config.get();
+            ctx.config.onChange((next, prev) => globalThis.__cfgSyncEvents.push({ next, prev }));
+          }
+        };`,
+      );
+      const pm = new PluginManager({ profile, mode: "gui" });
+      pm.discover();
+      await pm.loadAll();
+      assert.equal(pm.notifyConfigChange("cfg-sync", { greeting: "hello" }), true);
+      assert.equal(globalThis.__cfgSyncGet().greeting, "hello");
+      assert.equal(globalThis.__cfgSyncEvents.length, 1);
+      assert.equal(globalThis.__cfgSyncEvents[0].prev.greeting, "hi");
+      assert.equal(globalThis.__cfgSyncEvents[0].next.greeting, "hello");
+
+      await pm.disablePlugin("cfg-sync");
+      const reloadRes = await pm.reloadPlugin("cfg-sync");
+      assert.equal(reloadRes.state, "disabled");
+      assert.equal(pm.getStatus("cfg-sync").state, "disabled");
+      await pm.unloadAll();
+    } finally {
+      delete globalThis.__cfgSyncEvents;
+      delete globalThis.__cfgSyncGet;
+      rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
 });

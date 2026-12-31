@@ -19,11 +19,12 @@ import { resolveProfile } from "@y7nt/core/boot";
 
 export const Y7NT_PERMISSIONS_FILENAME = "y7nt-permissions.json";
 
-export type PermissionTier = "safe" | "elevated" | "kernel";
+export type PermissionTier = "safe" | "elevated" | "kernel" | "v4-legacy";
 export type PermissionApprovalStatus =
   | "approved"
   | "pending-approval"
-  | "pending-reapproval";
+  | "pending-reapproval"
+  | "not-applicable";
 
 export const SAFE_PERMISSIONS = [
   "fs:plugin-data",
@@ -364,8 +365,8 @@ export function evaluateManifestPermissions(
       addedSinceGrant: [],
     };
   }
-  const hadPriorGrant = Boolean(rec && (rec.granted.length > 0 || rec.grantedAt));
-  if (hadPriorGrant && !rec?.revokedAt) {
+  const hasRemainingGrant = Boolean(rec && rec.granted.length > 0);
+  if (hasRemainingGrant) {
     return {
       tier,
       status: "pending-reapproval",
@@ -428,8 +429,8 @@ export function getPluginPermissions(
     pluginFormat === "vnext"
       ? evaluateManifestPermissions(safeId, m, store)
       : {
-          tier: "safe" as PermissionTier,
-          status: "approved" as PermissionApprovalStatus,
+          tier: "v4-legacy" as PermissionTier,
+          status: "not-applicable" as PermissionApprovalStatus,
           required: [],
           granted: store.grants[safeId]?.granted ?? [],
           missing: [],
@@ -479,11 +480,11 @@ export function grantPluginPermissions(
   const storePath = getPermissionsFilePath(profile.root);
   const store = readPermissionsStore(profile.root);
   const found = findInstalledManifest(profile.plugins, safeId);
-  if (!found && !options.perm) {
+  if (!found) {
     throw new Error(`Plugin "${safeId}" not found in ${profile.plugins}`);
   }
-  const m = found?.manifest ?? {};
-  const required = found ? getRequiredApprovalPermissions(m) : [];
+  const m = found.manifest;
+  const required = getRequiredApprovalPermissions(m);
   const version =
     typeof m.version === "string" && m.version.trim() ? m.version.trim() : "0.0.0";
 
@@ -495,6 +496,29 @@ export function grantPluginPermissions(
   }
 
   const prev = store.grants[safeId];
+  if (toGrant.length === 0) {
+    const existing = prev?.granted ?? [];
+    let currentTier: PermissionTier = "safe";
+    for (const p of existing) {
+      const pt = classifyPermissionTier(p);
+      if (pt === "kernel") {
+        currentTier = "kernel";
+        break;
+      }
+      if (pt === "elevated") currentTier = "elevated";
+    }
+    return {
+      ok: true,
+      action: "granted",
+      id: safeId,
+      tier: currentTier,
+      changedPermissions: [],
+      granted: existing,
+      storePath,
+      requiresRestart: false,
+    };
+  }
+
   const merged = [...new Set([...(prev?.granted ?? []), ...toGrant])];
   const now = new Date().toISOString();
   store.grants[safeId] = {
@@ -550,14 +574,23 @@ export function revokePluginPermissions(
   const storePath = getPermissionsFilePath(profile.root);
   const store = readPermissionsStore(profile.root);
   const prev = store.grants[safeId];
+  const found = findInstalledManifest(profile.plugins, safeId);
   const now = new Date().toISOString();
 
   if (!prev) {
+    if (!found) {
+      throw new Error(
+        `Plugin "${safeId}" not found in ${profile.plugins} and has no stored permission grants.`,
+      );
+    }
     return {
       ok: true,
       action: "revoked",
       id: safeId,
-      tier: "safe",
+      tier:
+        found.manifest.manifestVersion === 2
+          ? classifyManifestTier(found.manifest)
+          : "v4-legacy",
       changedPermissions: [],
       granted: [],
       storePath,
@@ -648,12 +681,18 @@ export function formatPluginPermissionsReport(report: PluginPermissionsReport): 
       ? "kernel (Tier 2)"
       : report.tier === "elevated"
         ? "elevated (Tier 1)"
-        : "safe (Tier 0)";
+        : report.tier === "v4-legacy"
+          ? "v4-legacy（不使用 Y7NT Manifest vNext 权限门控，不代表安全审计结论）"
+          : "标准权限（无需额外授权）";
+  const statusLabel =
+    report.status === "not-applicable"
+      ? "not-applicable（v4 插件不使用 Manifest vNext 权限审批门控）"
+      : report.status;
   const lines = [
     `Permissions: ${report.id} (${report.name} v${report.version})`,
     `Format     : ${report.pluginFormat === "vnext" ? "vNext (manifestVersion: 2)" : report.pluginFormat === "v4" ? "LLQQNT v4" : "unknown"}`,
     `Tier       : ${tierLabel}`,
-    `Status     : ${report.status}`,
+    `Status     : ${statusLabel}`,
     `Store      : ${report.storePath}`,
   ];
   if (report.granted.length > 0) {

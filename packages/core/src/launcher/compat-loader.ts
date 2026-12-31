@@ -466,13 +466,17 @@ function executePendingPluginDeletions(options: {
         ? Boolean(rec.delete_self)
         : rec.self !== undefined
           ? Boolean(rec.self)
-          : Boolean(rec.plugin_path);
+          : rec.plugin_path !== undefined
+            ? Boolean(rec.plugin_path)
+            : rec.remove_data !== undefined;
     const deleteData =
       rec.delete_data !== undefined
         ? Boolean(rec.delete_data)
-        : rec.data !== undefined
-          ? Boolean(rec.data)
-          : Boolean(rec.data_path);
+        : rec.remove_data !== undefined
+          ? Boolean(rec.remove_data)
+          : rec.data !== undefined
+            ? Boolean(rec.data)
+            : Boolean(rec.data_path);
 
     let failed = false;
     if (deleteSelf) {
@@ -1910,8 +1914,6 @@ export function installCompatLoaderBridge(
         ),
         pluginPath: rec.path.plugin,
         pluginFormat: "v4" as const,
-        permissionTier: "safe" as const,
-        permissionStatus: "approved" as const,
         ...(conflictList && conflictList.size > 0 ? { conflicts: [...conflictList] } : {}),
         ...(rec.manifest.authors ? { authors: rec.manifest.authors } : {}),
         ...(rec.manifest.repository ? { repository: rec.manifest.repository } : {}),
@@ -1942,8 +1944,6 @@ export function installCompatLoaderBridge(
         pendingDelete: false,
         pluginPath: profile.root,
         pluginFormat: "v4" as const,
-        permissionTier: "safe" as const,
-        permissionStatus: "approved" as const,
       });
     }
 
@@ -2425,8 +2425,22 @@ export function installCompatLoaderBridge(
     addHandle("y7nt:market:refresh", (_ev, opts) =>
       callMarket((m) => m.refresh(opts)),
     );
-    addHandle("y7nt:market:install", (_ev, id, opts) =>
-      callMarket((m) => m.install(id, opts)),
+    addHandle("y7nt:market:install", (_ev, idOrEntry, opts) =>
+      callMarket((m) => {
+        const canonicalId =
+          typeof idOrEntry === "string"
+            ? idOrEntry.trim()
+            : idOrEntry &&
+                typeof idOrEntry === "object" &&
+                !Array.isArray(idOrEntry) &&
+                typeof (idOrEntry as { id?: unknown }).id === "string"
+              ? (idOrEntry as { id: string }).id.trim()
+              : "";
+        if (!canonicalId || !isSafePluginSlug(canonicalId)) {
+          return { ok: false, error: "Invalid plugin id" };
+        }
+        return m.install(canonicalId, opts);
+      }),
     );
     addHandle("y7nt:market:checkUpdates", (_ev, opts) =>
       callMarket((m) => m.checkUpdates(opts)),

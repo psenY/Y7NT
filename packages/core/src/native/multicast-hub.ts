@@ -108,9 +108,12 @@ export function normalizeServiceName(name: string): string {
     ? trimmed.slice(3)
     : trimmed;
   const withoutPrefix = withoutGetter.replace(/^NodeIKernel/, "");
-  return withoutPrefix.endsWith("Service")
+  const withSuffix = withoutPrefix.endsWith("Service")
     ? withoutPrefix
     : `${withoutPrefix}Service`;
+  return withSuffix.length > 0
+    ? `${withSuffix[0]!.toUpperCase()}${withSuffix.slice(1)}`
+    : withSuffix;
 }
 
 export function getServiceBaseName(serviceName: string): string {

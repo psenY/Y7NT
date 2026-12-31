@@ -13,17 +13,21 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
+import { classifyPermissionTier } from "@y7nt/sdk";
 import type {
   InstalledPluginInfo,
   MarketCacheFile,
   MarketCacheSourceRecord,
   MarketListFilter,
   MarketListResult,
+  MarketMirrorPreset,
+  MarketPermissionTier,
   MarketRegistryEntry,
   MarketSecurityProfile,
   MarketSettings,
   MarketSource,
   MarketSourceFetchResult,
+  MirrorPresetKey,
   ReplacesConflict,
 } from "./types";
 
@@ -36,16 +40,58 @@ export const DEFAULT_COMMUNITY_REGISTRY_URL =
 export const DEFAULT_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 export const DEFAULT_FETCH_TIMEOUT_MS = 15_000;
 export const MAX_REGISTRY_REDIRECTS = 5;
+export const MAX_REGISTRY_JSON_BYTES = 10 * 1024 * 1024;
 export const MARKET_CACHE_FILENAME = "y7nt-market-cache.json";
 
+export const MIRROR_PRESETS: Readonly<Record<MirrorPresetKey, string>> = {
+  direct: "",
+  "gh-proxy": "https://gh-proxy.com/",
+  ghfast: "https://ghfast.top/",
+  "ghproxy-net": "https://ghproxy.net/",
+};
+
+export const MIRROR_PRESET_ORDER: readonly MirrorPresetKey[] = [
+  "direct",
+  "gh-proxy",
+  "ghfast",
+  "ghproxy-net",
+];
+
+const MIRRORABLE_GITHUB_HOSTS = new Set<string>([
+  "github.com",
+  "raw.githubusercontent.com",
+  "codeload.github.com",
+  "objects.githubusercontent.com",
+]);
+
 const VALID_SECURITY_PROFILES = new Set<MarketSecurityProfile>([
+  "safe",
+  "bot",
+  "elevated",
+  "kernel",
+]);
+
+const VALID_PERMISSION_TIERS = new Set<MarketPermissionTier>([
   "safe",
   "elevated",
   "kernel",
 ]);
 
-const GITHUB_RAW_PREFIX = "https://raw.githubusercontent.com/";
-const GITHUB_WEB_PREFIX = "https://github.com/";
+const TIER_RANK: Readonly<Record<MarketPermissionTier, number>> = {
+  safe: 0,
+  elevated: 1,
+  kernel: 2,
+};
+
+export class HttpStatusError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = "HttpStatusError";
+    this.status = status;
+  }
+}
 
 export function isLoopbackHostname(hostname: string): boolean {
   const normalized = hostname.toLowerCase().replace(/^\[|\]$/g, "");
@@ -84,42 +130,140 @@ export function validateHttpUrl(
 }
 
 /**
- * Applies a mirror/proxy prefix to GitHub / raw.githubusercontent URLs while
- * leaving localhost test URLs untouched and rejecting non-http/https schemes.
+ * Resolves a mirror preset key (`direct`, `gh-proxy`, `ghfast`, `ghproxy-net`)
+ * or validates a custom mirror URL (`https://`, or loopback `http://` for tests).
+ */
+export function resolveMirrorPrefix(input: string): string {
+  const trimmed = typeof input === "string" ? input.trim() : "";
+  if (trimmed.length === 0) {
+    return "";
+  }
+  const lower = trimmed.toLowerCase();
+  if (Object.prototype.hasOwnProperty.call(MIRROR_PRESETS, lower)) {
+    return MIRROR_PRESETS[lower as MirrorPresetKey];
+  }
+  const parsed = validateHttpUrl(trimmed, false);
+  const clean = parsed.toString().replace(/\/+$/, "");
+  return `${clean}/`;
+}
+
+export function detectMirrorPreset(mirrorPrefix: string): MarketMirrorPreset {
+  const trimmed = mirrorPrefix.trim();
+  if (trimmed.length === 0) {
+    return "direct";
+  }
+  const normalized = `${trimmed.replace(/\/+$/, "")}/`;
+  for (const key of MIRROR_PRESET_ORDER) {
+    if (key === "direct") continue;
+    if (MIRROR_PRESETS[key].toLowerCase() === normalized.toLowerCase()) {
+      return key;
+    }
+  }
+  return "custom";
+}
+
+export interface MirrorCandidate {
+  label: string;
+  prefix: string;
+}
+
+/**
+ * Builds the ordered list of mirror candidates starting with the primary mirror.
+ * When `autoFallback` is enabled, remaining presets (or custom `fallbackMirrors`) follow.
+ */
+export function buildMirrorCandidates(
+  primaryInput: string,
+  autoFallback: boolean,
+  fallbackMirrors?: readonly string[],
+): MirrorCandidate[] {
+  const primaryPrefix = resolveMirrorPrefix(primaryInput);
+  const primaryPreset = detectMirrorPreset(primaryPrefix);
+  const candidates: MirrorCandidate[] = [
+    {
+      label: primaryPreset === "custom" ? primaryPrefix : primaryPreset,
+      prefix: primaryPrefix,
+    },
+  ];
+  const seen = new Set<string>([primaryPrefix.toLowerCase()]);
+
+  if (!autoFallback) {
+    return candidates;
+  }
+
+  const extras = fallbackMirrors ?? MIRROR_PRESET_ORDER;
+  for (const raw of extras) {
+    const prefix = resolveMirrorPrefix(raw);
+    const key = prefix.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const preset = detectMirrorPreset(prefix);
+    candidates.push({
+      label: preset === "custom" ? prefix : preset,
+      prefix,
+    });
+  }
+
+  return candidates;
+}
+
+/**
+ * Determines whether an error should trigger fallback to the next mirror candidate.
+ * Never falls back on SHA-256 mismatch, URL/security validation failures, or 4xx
+ * responses other than 408 (Request Timeout) and 429 (Too Many Requests).
+ */
+export function isFallbackEligibleError(err: unknown): boolean {
+  if (err instanceof HttpStatusError) {
+    return err.status >= 500 || err.status === 408 || err.status === 429;
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  if (
+    /SHA-256|Unsupported URL scheme|Insecure http:\/\/|Too many redirects|exceeds maximum|Invalid registry payload|Invalid JSON|Zip-Slip|symlink|Invalid plugin id/i.test(
+      msg,
+    )
+  ) {
+    return false;
+  }
+  const httpMatch = /^HTTP (\d{3})\b/.exec(msg);
+  if (httpMatch) {
+    const status = Number(httpMatch[1]);
+    return status >= 500 || status === 408 || status === 429;
+  }
+  return true;
+}
+
+/**
+ * Applies a mirror/proxy preset or custom URL prefix to GitHub download/raw URLs
+ * (`github.com`, `raw.githubusercontent.com`, `codeload.github.com`,
+ * `objects.githubusercontent.com`), preventing double-prefixing, leaving loopback
+ * URLs untouched, and rejecting invalid schemes or public `http://` prefixes.
  */
 export function applyMirrorPrefix(rawUrl: string, mirrorPrefix = ""): string {
-  const parsed = new URL(rawUrl.trim());
+  const normalizedUrl = rawUrl.trim();
+  const parsed = new URL(normalizedUrl);
   if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
     throw new Error(`Unsupported URL scheme "${parsed.protocol}" in applyMirrorPrefix.`);
   }
 
-  const trimmedPrefix = mirrorPrefix.trim();
-  if (trimmedPrefix.length === 0) {
-    return rawUrl.trim();
-  }
-
-  const prefixUrl = new URL(trimmedPrefix);
-  if (prefixUrl.protocol !== "https:" && prefixUrl.protocol !== "http:") {
-    throw new Error(
-      `Unsupported mirror prefix scheme "${prefixUrl.protocol}" (expected http: or https:).`,
-    );
-  }
-
-  if (isLoopbackHostname(parsed.hostname)) {
-    return rawUrl.trim();
-  }
-
-  const normalizedPrefix = trimmedPrefix.replace(/\/+$/, "");
-  const normalizedUrl = rawUrl.trim();
-
-  if (normalizedUrl.startsWith(`${normalizedPrefix}/`)) {
+  const resolvedPrefix = resolveMirrorPrefix(mirrorPrefix);
+  if (resolvedPrefix.length === 0) {
     return normalizedUrl;
   }
 
+  if (isLoopbackHostname(parsed.hostname)) {
+    return normalizedUrl;
+  }
+
+  const prefixUrl = new URL(resolvedPrefix);
+  const normalizedPrefix = resolvedPrefix.replace(/\/+$/, "");
+
   if (
-    normalizedUrl.startsWith(GITHUB_RAW_PREFIX) ||
-    normalizedUrl.startsWith(GITHUB_WEB_PREFIX)
+    normalizedUrl.startsWith(`${normalizedPrefix}/`) ||
+    (parsed.origin === prefixUrl.origin && /^\/https?:\/\//i.test(parsed.pathname))
   ) {
+    return normalizedUrl;
+  }
+
+  if (MIRRORABLE_GITHUB_HOSTS.has(parsed.hostname.toLowerCase())) {
     return `${normalizedPrefix}/${normalizedUrl}`;
   }
 
@@ -210,9 +354,49 @@ function parseSecurityProfile(value: unknown): MarketSecurityProfile | undefined
   return VALID_SECURITY_PROFILES.has(lower) ? lower : undefined;
 }
 
+function parsePermissionTier(value: unknown): MarketPermissionTier | undefined {
+  if (typeof value !== "string") return undefined;
+  const lower = value.trim().toLowerCase() as MarketPermissionTier;
+  return VALID_PERMISSION_TIERS.has(lower) ? lower : undefined;
+}
+
+function maxTier(
+  a: MarketPermissionTier | undefined,
+  b: MarketPermissionTier | undefined,
+): MarketPermissionTier | undefined {
+  if (!a) return b;
+  if (!b) return a;
+  return TIER_RANK[a] >= TIER_RANK[b] ? a : b;
+}
+
+function deriveOfficialTier(
+  rawTier: unknown,
+  securityProfile: MarketSecurityProfile | undefined,
+  permissions: string[] | undefined,
+): MarketPermissionTier | undefined {
+  let tier = parsePermissionTier(rawTier);
+
+  if (securityProfile === "bot" || securityProfile === "kernel") {
+    tier = maxTier(tier, "kernel");
+  } else if (securityProfile === "elevated") {
+    tier = maxTier(tier, "elevated");
+  } else if (securityProfile === "safe") {
+    tier = maxTier(tier, "safe");
+  }
+
+  if (permissions && permissions.length > 0) {
+    for (const perm of permissions) {
+      tier = maxTier(tier, classifyPermissionTier(perm));
+    }
+  }
+
+  return tier;
+}
+
 function buildBadges(entry: {
   source: MarketSource;
   archived?: boolean;
+  tier?: MarketPermissionTier;
   securityProfile?: MarketSecurityProfile;
   risks?: string[];
 }): string[] {
@@ -220,8 +404,21 @@ function buildBadges(entry: {
   if (entry.archived) {
     badges.push("archived");
   }
-  if (entry.securityProfile) {
-    badges.push(entry.securityProfile);
+  if (
+    entry.tier === "kernel" ||
+    entry.securityProfile === "kernel" ||
+    entry.securityProfile === "bot"
+  ) {
+    if (!badges.includes("kernel")) {
+      badges.push("kernel");
+    }
+  } else if (
+    entry.tier === "elevated" ||
+    entry.securityProfile === "elevated"
+  ) {
+    if (!badges.includes("elevated")) {
+      badges.push("elevated");
+    }
   }
   if (entry.risks) {
     for (const risk of entry.risks) {
@@ -286,9 +483,12 @@ export function normalizeRegistryEntry(
   const securityProfile = parseSecurityProfile(
     obj.securityProfile ?? obj.security_profile,
   );
-  const tier = asString(obj.tier) ?? (source === "official" ? "official" : "community");
   const permissions = asStringArray(obj.permissions);
   const replaces = asStringArray(obj.replaces);
+  const tier =
+    source === "official"
+      ? deriveOfficialTier(obj.tier, securityProfile, permissions)
+      : undefined;
 
   let zipUrl =
     asString(obj.zipUrl) ??
@@ -386,6 +586,8 @@ export interface FetchRegistrySourceOptions {
   source: MarketSource;
   url: string;
   mirrorPrefix?: string;
+  autoFallbackMirror?: boolean;
+  fallbackMirrors?: readonly string[];
   ttlMs?: number;
   force?: boolean;
   timeoutMs?: number;
@@ -398,6 +600,96 @@ function isRedirectStatus(status: number): boolean {
   return status === 301 || status === 302 || status === 303 || status === 307 || status === 308;
 }
 
+function isValidRegistryPayload(payload: unknown): boolean {
+  if (Array.isArray(payload)) {
+    return true;
+  }
+  if (payload && typeof payload === "object") {
+    const obj = payload as Record<string, unknown>;
+    return (
+      Array.isArray(obj.plugins) ||
+      Array.isArray(obj.entries) ||
+      Array.isArray(obj.items)
+    );
+  }
+  return false;
+}
+
+function stripIfNoneMatch(headers: Record<string, string>): Record<string, string> {
+  const next: Record<string, string> = {};
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === "if-none-match") continue;
+    next[k] = v;
+  }
+  return next;
+}
+
+async function readJsonResponseWithCap(
+  response: Response,
+  maxBytes: number,
+  source: MarketSource,
+): Promise<unknown> {
+  const contentLengthHeader = response.headers.get("content-length");
+  if (contentLengthHeader) {
+    const declared = Number(contentLengthHeader);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      throw new Error(
+        `Registry response exceeds maximum allowed size (${declared} > ${maxBytes} bytes).`,
+      );
+    }
+  }
+
+  let buf: Buffer;
+  if (!response.body) {
+    const ab = await response.arrayBuffer();
+    if (ab.byteLength > maxBytes) {
+      throw new Error(
+        `Registry response exceeds maximum allowed size (${ab.byteLength} > ${maxBytes} bytes).`,
+      );
+    }
+    buf = Buffer.from(ab);
+  } else {
+    const reader = response.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel("Registry response exceeded maximum size limit");
+          throw new Error(
+            `Registry response exceeds maximum allowed size (>${maxBytes} bytes).`,
+          );
+        }
+        chunks.push(value);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    buf = Buffer.concat(chunks, total);
+  }
+
+  let payload: unknown;
+  try {
+    payload = JSON.parse(buf.toString("utf8"));
+  } catch (err) {
+    throw new Error(
+      `Invalid JSON in ${source} registry response: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+
+  if (!isValidRegistryPayload(payload)) {
+    throw new Error(
+      `Invalid registry payload for ${source}: expected array or object with plugins/entries/items array.`,
+    );
+  }
+
+  return payload;
+}
+
 async function fetchJsonWithRedirects(
   initialUrl: string,
   headers: Record<string, string>,
@@ -405,15 +697,17 @@ async function fetchJsonWithRedirects(
     timeoutMs: number;
     allowInsecureHttp: boolean;
     fetchImpl: typeof fetch;
+    mirrorPrefix?: string;
   },
 ): Promise<Response> {
   let currentUrl = validateHttpUrl(initialUrl, options.allowInsecureHttp).toString();
+  let currentHeaders = headers;
   let redirects = 0;
 
   while (true) {
     const res = await options.fetchImpl(currentUrl, {
       method: "GET",
-      headers,
+      headers: currentHeaders,
       redirect: "manual",
       signal: AbortSignal.timeout(options.timeoutMs),
     });
@@ -430,8 +724,12 @@ async function fetchJsonWithRedirects(
     if (redirects > MAX_REGISTRY_REDIRECTS) {
       throw new Error(`Too many redirects (>${MAX_REGISTRY_REDIRECTS}) while fetching ${initialUrl}`);
     }
-    const nextUrl = new URL(location, currentUrl).toString();
-    currentUrl = validateHttpUrl(nextUrl, options.allowInsecureHttp).toString();
+    const resolvedNext = new URL(location, currentUrl).toString();
+    const rewrittenNext = options.mirrorPrefix
+      ? applyMirrorPrefix(resolvedNext, options.mirrorPrefix)
+      : resolvedNext;
+    currentUrl = validateHttpUrl(rewrittenNext, options.allowInsecureHttp).toString();
+    currentHeaders = stripIfNoneMatch(currentHeaders);
   }
 }
 
@@ -443,116 +741,185 @@ export async function fetchRegistrySource(
   const timeoutMs = options.timeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS;
   const allowInsecureHttp = Boolean(options.allowInsecureHttp);
   const fetchImpl = options.fetchImpl ?? globalThis.fetch;
+  const autoFallback = options.autoFallbackMirror ?? true;
 
-  const effectiveUrl = applyMirrorPrefix(options.url, options.mirrorPrefix ?? "");
-  validateHttpUrl(effectiveUrl, allowInsecureHttp);
+  const canonicalUrl = options.url.trim();
+  validateHttpUrl(canonicalUrl, allowInsecureHttp);
+
+  const candidates = buildMirrorCandidates(
+    options.mirrorPrefix ?? "",
+    autoFallback,
+    options.fallbackMirrors,
+  );
+  const primary = candidates[0] ?? { label: "direct", prefix: "" };
+  const primaryEffectiveUrl = applyMirrorPrefix(canonicalUrl, primary.prefix);
+  validateHttpUrl(primaryEffectiveUrl, allowInsecureHttp);
 
   const cache = readCacheFile(options.profileDir);
   const cached = cache.sources[options.source];
-  const cacheMatchesUrl = cached !== undefined && cached.url === effectiveUrl;
+  const cacheMatchesCanonical =
+    cached !== undefined &&
+    ((cached.canonicalUrl ?? cached.url) === canonicalUrl ||
+      cached.url === primaryEffectiveUrl);
 
   if (
     !options.force &&
-    cacheMatchesUrl &&
+    cacheMatchesCanonical &&
     now - cached.fetchedAt < ttlMs &&
     now >= cached.fetchedAt
   ) {
     return {
       source: options.source,
-      url: effectiveUrl,
+      url: primaryEffectiveUrl,
       entries: parseRegistryPayload(cached.payload, options.source),
-      etag: cached.etag,
+      etag:
+        cached.etags?.[primaryEffectiveUrl] ??
+        (cached.url === primaryEffectiveUrl ? cached.etag : undefined),
       fetchedAt: cached.fetchedAt,
       fromCache: true,
       notModified: false,
       offlineFallback: false,
+      usedMirror: primary.label,
     };
   }
 
-  const headers: Record<string, string> = {
-    Accept: "application/json",
-  };
-  if (cacheMatchesUrl && cached.etag) {
-    headers["If-None-Match"] = cached.etag;
-  }
+  let lastError: string | undefined;
+  let lastEffectiveUrl = primaryEffectiveUrl;
+  let lastMirrorLabel = primary.label;
 
-  try {
-    const response = await fetchJsonWithRedirects(effectiveUrl, headers, {
-      timeoutMs,
-      allowInsecureHttp,
-      fetchImpl,
-    });
+  const isTargetLoopback = isLoopbackHostname(new URL(canonicalUrl).hostname);
+  const effectiveCandidates =
+    isTargetLoopback && !options.fallbackMirrors ? [primary] : candidates;
 
-    if (response.status === 304 && cacheMatchesUrl) {
-      const refreshedRecord: MarketCacheSourceRecord = {
+  for (const candidate of effectiveCandidates) {
+    const effectiveUrl = applyMirrorPrefix(canonicalUrl, candidate.prefix);
+    validateHttpUrl(effectiveUrl, allowInsecureHttp);
+    lastEffectiveUrl = effectiveUrl;
+    lastMirrorLabel = candidate.label;
+
+    const cachedEtag = cacheMatchesCanonical
+      ? (cached.etags?.[effectiveUrl] ??
+        (cached.url === effectiveUrl ? cached.etag : undefined))
+      : undefined;
+
+    const headers: Record<string, string> = {
+      Accept: "application/json",
+    };
+    if (cachedEtag) {
+      headers["If-None-Match"] = cachedEtag;
+    }
+
+    try {
+      const response = await fetchJsonWithRedirects(effectiveUrl, headers, {
+        timeoutMs,
+        allowInsecureHttp,
+        fetchImpl,
+        mirrorPrefix: candidate.prefix,
+      });
+
+      if (response.status === 304 && cacheMatchesCanonical) {
+        const nextEtag = response.headers.get("etag") ?? cachedEtag;
+        const nextEtags: Record<string, string> = { ...(cached.etags ?? {}) };
+        if (nextEtag) {
+          nextEtags[effectiveUrl] = nextEtag;
+        }
+        const refreshedRecord: MarketCacheSourceRecord = {
+          url: effectiveUrl,
+          canonicalUrl,
+          etag: nextEtag,
+          etags: nextEtags,
+          fetchedAt: now,
+          payload: cached.payload,
+        };
+        writeCacheSource(options.profileDir, options.source, refreshedRecord);
+        return {
+          source: options.source,
+          url: effectiveUrl,
+          entries: parseRegistryPayload(cached.payload, options.source),
+          etag: nextEtag,
+          fetchedAt: now,
+          fromCache: true,
+          notModified: true,
+          offlineFallback: false,
+          usedMirror: candidate.label,
+        };
+      }
+
+      if (!response.ok) {
+        throw new HttpStatusError(
+          response.status,
+          `HTTP ${response.status} fetching ${options.source} registry`,
+        );
+      }
+
+      const payload = await readJsonResponseWithCap(
+        response,
+        MAX_REGISTRY_JSON_BYTES,
+        options.source,
+      );
+      const etag = response.headers.get("etag") ?? undefined;
+      const nextEtags: Record<string, string> = cacheMatchesCanonical
+        ? { ...(cached.etags ?? {}) }
+        : {};
+      if (etag) {
+        nextEtags[effectiveUrl] = etag;
+      }
+      const record: MarketCacheSourceRecord = {
         url: effectiveUrl,
-        etag: response.headers.get("etag") ?? cached.etag,
+        canonicalUrl,
+        etag,
+        etags: nextEtags,
         fetchedAt: now,
-        payload: cached.payload,
+        payload,
       };
-      writeCacheSource(options.profileDir, options.source, refreshedRecord);
+      writeCacheSource(options.profileDir, options.source, record);
+
       return {
         source: options.source,
         url: effectiveUrl,
-        entries: parseRegistryPayload(cached.payload, options.source),
-        etag: refreshedRecord.etag,
+        entries: parseRegistryPayload(payload, options.source),
+        etag,
         fetchedAt: now,
-        fromCache: true,
-        notModified: true,
-        offlineFallback: false,
-      };
-    }
-
-    if (!response.ok) {
-      throw new Error(`HTTP ${response.status} fetching ${options.source} registry`);
-    }
-
-    const payload: unknown = await response.json();
-    const etag = response.headers.get("etag") ?? undefined;
-    const record: MarketCacheSourceRecord = {
-      url: effectiveUrl,
-      etag,
-      fetchedAt: now,
-      payload,
-    };
-    writeCacheSource(options.profileDir, options.source, record);
-
-    return {
-      source: options.source,
-      url: effectiveUrl,
-      entries: parseRegistryPayload(payload, options.source),
-      etag,
-      fetchedAt: now,
-      fromCache: false,
-      notModified: false,
-      offlineFallback: false,
-    };
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    if (cacheMatchesUrl) {
-      return {
-        source: options.source,
-        url: effectiveUrl,
-        entries: parseRegistryPayload(cached.payload, options.source),
-        etag: cached.etag,
-        fetchedAt: cached.fetchedAt,
-        fromCache: true,
+        fromCache: false,
         notModified: false,
-        offlineFallback: true,
-        error: message,
+        offlineFallback: false,
+        usedMirror: candidate.label,
       };
+    } catch (err) {
+      lastError = err instanceof Error ? err.message : String(err);
+      if (!isFallbackEligibleError(err)) {
+        break;
+      }
     }
+  }
+
+  if (cacheMatchesCanonical) {
     return {
       source: options.source,
-      url: effectiveUrl,
-      entries: [],
-      fetchedAt: now,
-      fromCache: false,
+      url: lastEffectiveUrl,
+      entries: parseRegistryPayload(cached.payload, options.source),
+      etag:
+        cached.etags?.[primaryEffectiveUrl] ??
+        (cached.url === primaryEffectiveUrl ? cached.etag : undefined),
+      fetchedAt: cached.fetchedAt,
+      fromCache: true,
       notModified: false,
-      offlineFallback: false,
-      error: message,
+      offlineFallback: true,
+      usedMirror: lastMirrorLabel,
+      error: lastError,
     };
   }
+  return {
+    source: options.source,
+    url: lastEffectiveUrl,
+    entries: [],
+    fetchedAt: now,
+    fromCache: false,
+    notModified: false,
+    offlineFallback: false,
+    usedMirror: lastMirrorLabel,
+    error: lastError,
+  };
 }
 
 export interface FetchDualRegistryOptions {
@@ -561,6 +928,7 @@ export interface FetchDualRegistryOptions {
   force?: boolean;
   timeoutMs?: number;
   allowInsecureHttp?: boolean;
+  fallbackMirrors?: readonly string[];
   now?: () => number;
   fetchImpl?: typeof fetch;
 }
@@ -574,6 +942,8 @@ export async function fetchDualRegistry(
       source: "official",
       url: options.settings.officialRegistryUrl,
       mirrorPrefix: options.settings.mirrorPrefix,
+      autoFallbackMirror: options.settings.autoFallbackMirror,
+      fallbackMirrors: options.fallbackMirrors,
       ttlMs: options.settings.cacheTtlMs,
       force: options.force,
       timeoutMs: options.timeoutMs,
@@ -586,6 +956,8 @@ export async function fetchDualRegistry(
       source: "community-v4",
       url: options.settings.communityRegistryUrl,
       mirrorPrefix: options.settings.mirrorPrefix,
+      autoFallbackMirror: options.settings.autoFallbackMirror,
+      fallbackMirrors: options.fallbackMirrors,
       ttlMs: options.settings.cacheTtlMs,
       force: options.force,
       timeoutMs: options.timeoutMs,

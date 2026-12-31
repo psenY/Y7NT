@@ -1,56 +1,68 @@
-# Compatibility Matrix
+# 兼容性矩阵
 
-> Reflects Y7NT **`v0.10.0`**, **7 workspace packages** (incl. `@y7nt/plugin-market`), **3-tier Permission Manager**, **dual-track vNext+v4 loader**, **3-tab Settings UI (`107,797 B` raw / `29,128 B` gz)**, companion **`psenY/Y7NT-Plugins`** (**6 official Manifest vNext plugins**, led by **`y7nt-bot-onebot11`**), official 89-plugin registry audit, 3 runnable `examples/`, **4-job Node 22+24 × Ubuntu+Windows CI**, and automated test coverage (**`230` tests**: `220` workspace + `10` examples).
+> 对应 Y7NT **`v0.10.1`**：**7 个工作区包**（含 `@y7nt/plugin-market`）、**三级权限管理器**、**vNext + v4 双轨加载器**、**三标签页设置面板（`106,965 B` raw / `30,714 B` gz）**、配套官方插件仓库 **`psenY/Y7NT-Plugins`**（**6 个 Manifest vNext 插件**，以 **`y7nt-bot-onebot11`** 为主力首选）、89 款官方插件列表审计、3 个可运行 `examples/` 示例、**Node 22+24 × Ubuntu+Windows 四矩阵 CI** 与 **`237` 项自动化测试**（`227` 工作区 + `10` 示例）。
 
-## Runtime & Platform Support
+## 运行时与平台支持
 
-| Component | Version / Target | Status |
+| 组件 | 版本 / 目标 | 状态 |
 | --- | --- | --- |
-| **Node.js** | `>= 22.0.0` (Node 22 LTS & Node 24) | Supported |
-| **Electron** | `40+` (`registerPreloadScript` / `getPreloadScripts`) | Target & mocked (`MockElectron40Session`) |
-| **QQNT** | `9.9.33-51728` (baseline reference) | Target (version-resilient `dlopen` basename match) |
-| **Windows (`win32`)** | Windows 10 / 11 (x64) | Supported (Named Pipe daemon, `local:///` encoding, `ZipFile` install) |
-| **Linux (`linux`)** | x64 / arm64 | Supported (POSIX UDS `0o700`/`0o600`, `python3 zipfile` + 9-col `unzip -Z -l` fallback) |
-| **macOS (`darwin`)** | x64 / arm64 | Design supported (POSIX UDS & `resolveRealPathWithAncestors`) |
+| **Node.js** | `>= 22.0.0`（Node 22 LTS 与 Node 24） | 支持 |
+| **Electron** | `40+`（`registerPreloadScript` / `getPreloadScripts`） | 目标环境并已提供模拟测试（`MockElectron40Session`） |
+| **QQNT** | `9.9.33-51728`（基线参考） | 目标环境（按文件名匹配 `dlopen`，不依赖硬编码偏移） |
+| **Windows (`win32`)** | Windows 10 / 11 (x64) | 支持（Named Pipe 守护进程、`local:///` 编码、`ZipFile` 安装） |
+| **Linux (`linux`)** | x64 / arm64 | 支持（POSIX UDS `0o700`/`0o600`、`python3 zipfile` + 9 列 `unzip -Z -l` 回退） |
+| **macOS (`darwin`)** | x64 / arm64 | 设计支持（POSIX UDS 与 `resolveRealPathWithAncestors`） |
 
-## Packages & Feature Matrix (7 Workspace Packages)
+## 工作区包与特性矩阵（7 个包）
 
-| Package | License | External Runtime Deps | Key Coverage |
+| 包名 | 许可证 | 外部运行时依赖 | 核心能力 |
 | --- | --- | --- | --- |
-| `@y7nt/sdk` | MIT | `0` | Manifest vNext schema (`category`, `replaces`, `securityProfile`), 3-tier permission helpers, `SseConnection`/`SseRouteOptions`/optional `sse?`, daemon wire types, mock harness tests |
-| `@y7nt/core` | MIT | `0` | Boot, `safe`/`bot` profiles, 3-tier `PermissionManager`, dual-track vNext+v4 loader, selective kernel activation, `replaces` conflict checks, declarative `configSchema` UI, Native Kernel Hook, zero-wildcard IPC + `IpcPacketPredicate`, HTTP/SSE/WS router, compacted **3-tab Settings UI (`107,797 B` raw / `29,128 B` gz)**, resilient thin daemon bridge |
-| `@y7nt/plugin-market` | MIT | `0` | Dual-source registry (official `psenY/Y7NT-Plugins` + community LLQQNT v4), ETag/TTL cache, HTTPS mirror proxy, daily silent update checks, `replaces` conflict gating, SHA-256-verified ZIP installer |
-| `@y7nt/compat-liteloader-v4` | MIT | `0` | Manifest v4, `isSafePluginSlug`, `compareSemver` dedup, topology warnings, `Range`/`HEAD`/extended MIME `local://`, `ipc_interceptor`, `ShadowRoot` `vue-hook` |
-| `@y7nt/bot-milky` | MIT | `0` | Optional compat **Milky v1.3.0**: **42 actions** across 5 categories, 10 segments, **12 deduplicated events**, **SSE `/event`**, WS ping/pong/backpressure, UIN→`uid` resolution, hardened Webhooks |
-| `@y7nt/daemon` | MIT | `0` | Named-Pipe/UDS (`0o700`/`0o600`), `timingSafeEqual` auth, `maxMetaBytes`/`maxConnections`, `FRAME_BINARY`/`FRAME_FILE_REF`, multi-QQ routing, HMR |
-| `@y7nt/cli` | MIT | `0` | `init`, `doctor --profile`, `status`, `config`, `logs` (redacted), `plugin list\|enable\|disable\|permissions\|grant\|revoke\|install [official/<id>]\|remove\|audit`, `link`/`unlink`, `migrate`, `launch --zero-disk`, `daemon start\|status\|stop` |
-| `examples/` | MIT | `0` | 3 runnable starters (`hello-gui-plugin`, `echo-bot-milky`, `native-event-plugin`) + `npm run test:examples` (**10/10**) |
+| `@y7nt/sdk` | MIT | `0` | Manifest vNext Schema（`category`、`replaces`、`securityProfile`）、三级权限辅助函数、`SseConnection`/`SseRouteOptions`/可选 `sse?`、守护进程线协议类型、Mock 测试工具 |
+| `@y7nt/core` | MIT | `0` | 启动层、`safe`/`bot` 模式、三级 `PermissionManager`、vNext+v4 双轨加载器、选择性内核激活、`replaces` 冲突检测、声明式 `configSchema` UI、原生内核 Hook、零通配符 IPC + `IpcPacketPredicate`、HTTP/SSE/WS 路由、压缩**三标签页设置面板（`106,965 B` raw / `30,714 B` gz）**、守护进程瘦桥 |
+| `@y7nt/plugin-market` | MIT | `0` | 双源注册表（官方插件仓库 `psenY/Y7NT-Plugins` + 社区 LLQQNT v4）、ETag/TTL 缓存、GitHub 访问方式与加速镜像预设/自动回退、每日静默更新检查、`replaces` 冲突门控、强制 SHA-256 校验 ZIP 安装器 |
+| `@y7nt/compat-liteloader-v4` | MIT | `0` | Manifest v4、`isSafePluginSlug`、`compareSemver` 去重、拓扑警告、`Range`/`HEAD`/扩展 MIME `local://`、`ipc_interceptor`、`ShadowRoot` `vue-hook` |
+| `@y7nt/bot-milky` | MIT | `0` | 可选兼容协议 **Milky v1.3.0**：5 大分类 **42 个 action**、10 种消息段、**12 类去重事件**、**SSE `/event`**、WS ping/pong/背压、UIN→`uid` 解析、加固 Webhooks |
+| `@y7nt/daemon` | MIT | `0` | Named-Pipe/UDS（`0o700`/`0o600`）、`timingSafeEqual` 鉴权、`maxMetaBytes`/`maxConnections`、`FRAME_BINARY`/`FRAME_FILE_REF`、多 QQ 路由、HMR |
+| `@y7nt/cli` | MIT | `0` | `init`、`doctor --profile`、`status`、`config`、`logs`（脱敏）、`plugin list\|enable\|disable\|permissions\|grant\|revoke\|install [official/<id>]\|remove\|audit`、`link`/`unlink`、`migrate`、`launch --zero-disk`、`daemon start\|status\|stop` |
+| `examples/` | MIT | `0` | 3 个可运行示例（`hello-gui-plugin`、`echo-bot-milky`、`native-event-plugin`）+ `npm run test:examples`（**10/10**） |
 
-## Official 89-Plugin LiteLoaderQQNT Registry Audit
+## GitHub 访问方式与镜像预设兼容性
 
-An audit of the official **89-plugin LiteLoaderQQNT registry** informed Y7NT `v0.8.0` and Wave 2 compatibility fixes:
+| 访问方式 | 预设值 | 前缀 URL | 自动回退策略 | SHA-256 校验 |
+| --- | --- | --- | --- | --- |
+| **直连 GitHub** | `direct` | *(无前缀)* | 默认开启，网络错误/超时/`5xx`/`408`/`429` 时自动尝试预设 | 官方插件仓库强制校验（失败即终止） |
+| **`gh-proxy` 加速** | `gh-proxy` | `https://gh-proxy.com/` | 支持作为主选或回退目标 | 官方插件仓库强制校验（失败即终止） |
+| **`ghfast` 加速** | `ghfast` | `https://ghfast.top/` | 支持作为主选或回退目标 | 官方插件仓库强制校验（失败即终止） |
+| **`ghproxy.net` 加速** | `ghproxy-net` | `https://ghproxy.net/` | 支持作为主选或回退目标 | 官方插件仓库强制校验（失败即终止） |
+| **自定义镜像前缀** | `--mirror https://your-proxy.example/` | 用户指定的 `https://` 前缀 | 仅允许 `https://`（回环测试允许 `http://`）；失败时按配置回退 | 官方插件仓库强制校验（失败即终止） |
 
-| Finding | Count | Y7NT Handling |
+> 即使开启**直连失败自动回退**，官方插件仓库的安装流程**始终强制执行 SHA-256 校验**，哈希缺失或不匹配时绝不回退或放行，绝不降低安全底线。
+
+## LiteLoaderQQNT 官方 89 款插件列表审计
+
+针对 **89 款 LiteLoaderQQNT 插件列表**的审计结果直接驱动了 Y7NT `v0.8.0` 及后续兼容加固：
+
+| 审计项 | 数量 | Y7NT 处理方式 |
 | --- | ---: | --- |
-| Total registry entries | **89** | Audited end-to-end |
-| Repositories/entries existing | **84** | 5 entries removed/unavailable upstream |
-| Valid `manifest_version: 4` | **82** | Parsed directly via `parseManifestV4` |
-| Native `.node` addons | **0** | No native ABI mismatch blocker across audited registry |
-| WebAssembly (`.wasm`) assets | **2** | Served cleanly via `local://` with MIME support & `corsEnabled: true` |
-| Non-standard `thumbnail` alias | **8** | Supported alongside standard `thumb` in `manifest-v4.ts` & `compat-loader.ts` |
-| Duplicate slug (`euphony`) | **1** | Deterministic `readdirSync` + `compareSemver()` selects higher semver and emits `duplicates` warning |
+| 列表条目总数 | **89** | 端到端审计 |
+| 仓库/条目仍存在 | **84** | 5 个条目上游已移除或不可达 |
+| 合法 `manifest_version: 4` | **82** | 直接通过 `parseManifestV4` 解析 |
+| 原生 `.node` 扩展 | **0** | 审计列表中无原生 ABI 阻断项 |
+| WebAssembly (`.wasm`) 资源 | **2** | 通过启用 `corsEnabled: true` 与 MIME 映射的 `local://` 正常加载 |
+| 非标准 `thumbnail` 别名 | **8** | `manifest-v4.ts` 与 `compat-loader.ts` 已兼容 `thumb` 与 `thumbnail` |
+| 重复 slug（`euphony`） | **1** | 确定性 `readdirSync` + `compareSemver()` 自动选用更高版本并输出 `duplicates` 警告 |
 
-## Local 15-Plugin Ecosystem Audit Harness
+## 本地 15 款插件生态审计
 
-Run the read-only local harness against any LiteLoaderQQNT plugins directory:
+对任意 LiteLoaderQQNT 插件目录运行只读审计脚本：
 
 ```bash
 node scripts/compat-ecosystem-audit.mjs <pluginsDir>
 ```
 
-Latest verified result (15 local plugins, `readOnly=true`, **`0` `BLOCKED_BY_Y7NT_GAP`**):
+最近一次验证结果（15 款本地插件，`readOnly=true`，**`0` 项 `BLOCKED_BY_Y7NT_GAP`**）：
 
-| Status | Count |
+| 状态 | 数量 |
 | --- | ---: |
 | `FULL` | `2` |
 | `FULL_WITH_PLUGIN_CAVEAT` | `10` |
@@ -59,43 +71,45 @@ Latest verified result (15 local plugins, `readOnly=true`, **`0` `BLOCKED_BY_Y7N
 | `BLOCKED_BY_PLUGIN_DEP` | `1` |
 | **`BLOCKED_BY_Y7NT_GAP`** | **`0`** |
 
-## `local://` Protocol & Fixture Compatibility
+## `local://` 协议与典型场景兼容性
 
-| Capability / Pattern | Status | Notes |
+| 能力 / 场景 | 状态 | 说明 |
 | --- | --- | --- |
-| `Range: bytes=...` (`206`, `416`, `Accept-Ranges`, `Content-Range`) | Supported | Both disk-backed and virtual assets |
-| `HEAD` requests | Supported | Returns headers/length without streaming body |
-| Non-file paths | Guarded | `403` for directories, `404` for other non-files |
-| Extended MIME & passive-media allowlist | Supported | `.otf`, `.eot`, `.opus`, `.aac`, `.mkv`, `.mov` (plus `.wasm`, images, fonts, CSS/JS) |
-| CORS & authorities | Supported | `corsEnabled: true` on `LOCAL_SCHEME_PRIVILEGES`; `local://root` & `local://profile` |
-| `lite-tools` (`dependencies: ["ipc_interceptor"]`) | Ready | Uses clean-room MIT `ipc_interceptor` service; pass `timeoutMs` on one-shot listeners |
-| `LiteLoaderQQNT-HK-Theme` (`type: "theme"`) | Ready | Renderer-only manifest v4; `local:///` handles spaces, `#`, `%`, Unicode |
-| `LiteLoaderQQNT-Kill-Update` (`platform: ["win32"]`) | Ready | Marked `incompatible: true` on non-Windows hosts automatically |
-| Legacy `sendSync` / sync XHR callers | Blocked | Preload exposes frozen async APIs only; migrate to `await LiteLoader.api.*` |
-| Copyleft deps (`qwqnt-ipc-interceptor`) | Replaced | Host provides clean-room MIT `ipc_interceptor` service |
+| `Range: bytes=...`（`206`、`416`、`Accept-Ranges`、`Content-Range`） | 支持 | 兼容磁盘文件与虚拟资产 |
+| `HEAD` 请求 | 支持 | 仅返回响应头与长度，不传输正文流 |
+| 非文件目标路径 | 已防护 | 目录返回 `403`，其他非文件返回 `404` |
+| 扩展 MIME 与被动媒体白名单 | 支持 | `.otf`、`.eot`、`.opus`、`.aac`、`.mkv`、`.mov`（以及 `.wasm`、图片、字体、CSS/JS） |
+| CORS 与域解析 | 支持 | `LOCAL_SCHEME_PRIVILEGES` 启用 `corsEnabled: true`；支持 `local://root` 与 `local://profile` |
+| `lite-tools`（`dependencies: ["ipc_interceptor"]`） | 就绪 | 由宿主净室 MIT `ipc_interceptor` 服务提供；建议一次性监听传递 `timeoutMs` |
+| `LiteLoaderQQNT-HK-Theme`（`type: "theme"`） | 就绪 | 纯渲染端 manifest v4；`local:///` 正确处理空格、`#`、`%` 与 Unicode |
+| `LiteLoaderQQNT-Kill-Update`（`platform: ["win32"]`） | 就绪 | 在非 Windows 平台上自动标记 `incompatible: true` |
+| 传统 `sendSync` / 同步 XHR 调用方 | 已拦截 | 预加载仅暴露冻结的异步 API；需迁移至 `await LiteLoader.api.*` |
+| 传染性协议依赖（`qwqnt-ipc-interceptor`） | 已替代 | 宿主内置净室 MIT `ipc_interceptor` 服务 |
 
-## Official Plugin Compatibility (`psenY/Y7NT-Plugins`)
+## 官方插件仓库兼容性（`psenY/Y7NT-Plugins`）
 
-| Plugin ID | Category | Permission Tier | Status |
+| 插件 ID | 分类 | 权限级别 | 状态 |
 | --- | --- | --- | --- |
-| **`y7nt-bot-onebot11`** | `bot` | `kernel` (opt-in) | Primary recommended **OneBot v11** Bot plugin |
-| `y7nt-essentials` | `essentials` | `elevated` | Official Manifest vNext (`0.1.0`) |
-| `y7nt-anti-recall` | `privacy` | `elevated` | Official Manifest vNext (`0.1.0`) |
-| `y7nt-style-studio` | `theme` | `safe` (Tier 0) | Official Manifest vNext (`0.1.0`) |
-| `y7nt-devtools` | `devtools` | `safe` (Tier 0) | Official Manifest vNext (`0.1.0`) |
-| `y7nt-utilities` | `utility` | `elevated` | Official Manifest vNext (`0.1.0`) |
+| **`y7nt-bot-onebot11`** | `bot` | `内核权限`（按需授权） | 主力首选 **OneBot v11** Bot 插件（挂载 `/plugins/y7nt-bot-onebot11/api/onebot/v11/:action` 与 `/ws/plugins/y7nt-bot-onebot11/ws`） |
+| `y7nt-essentials` | `essentials` | `扩展权限` | 官方插件仓库 Manifest vNext（`0.1.0`） |
+| `y7nt-anti-recall` | `privacy` | `扩展权限` | 官方插件仓库 Manifest vNext（`0.1.0`） |
+| `y7nt-style-studio` | `theme` | `标准权限（无需额外授权）` | 官方插件仓库 Manifest vNext（`0.1.0`） |
+| `y7nt-devtools` | `devtools` | `标准权限（无需额外授权）` | 官方插件仓库 Manifest vNext（`0.1.0`） |
+| `y7nt-utilities` | `utility` | `扩展权限` | 官方插件仓库 Manifest vNext（`0.1.0`） |
 
-## Bot Protocol Compatibility
+> 第三方 LLQQNT v4 插件与普通插件在界面中默认**不会**获得「安全」背书徽标；仅当需要额外权限（`扩展权限` / `内核权限` / `待授权` / `需重审`）或检测到问题/风险（`已归档`、`setInterval`、`sendSync`、`.node`、`冲突`、`慢调用`）时展示提示徽标。
 
-| Protocol | Version | Status | Notes |
+## Bot 协议兼容性
+
+| 协议 | 版本 | 状态 | 说明 |
 | --- | --- | --- | --- |
-| **OneBot** | `v11` | **Primary recommended (`y7nt-bot-onebot11`)** | Official Manifest vNext plugin in `psenY/Y7NT-Plugins`; Tier 2 `kernel` permission, SHA-256 verified |
-| **Milky** | `v1.3.0` | Optional compat (`@y7nt/bot-milky`) | **42 actions** across 5 categories; 10 segments; **12 deduplicated events**; **SSE `/event`** + hardened WS ping/pong/backpressure; Bearer auth; hardened Webhooks |
-| **Custom Protocols** | Any | Supported via `@y7nt/sdk` | Build directly on `ctx.native.hub` + `ctx.router` |
+| **OneBot** | `v11` | **主力首选（`y7nt-bot-onebot11`）** | 官方插件仓库 `psenY/Y7NT-Plugins` 提供；`内核权限` 按需授权，强制 SHA-256 校验；路径 `/plugins/y7nt-bot-onebot11/api/onebot/v11/:action` 与 `/ws/plugins/y7nt-bot-onebot11/ws` |
+| **Milky** | `v1.3.0` | 可选兼容协议（`@y7nt/bot-milky`） | 5 大分类 **42 个 action**；10 种消息段；**12 类去重事件**；**SSE `/event`** + 加固 WS ping/pong/背压；Bearer 鉴权；加固 Webhooks |
+| **自定义协议** | 任意 | 通过 `@y7nt/sdk` 支持 | 直接基于 `ctx.native.hub` 与 `ctx.router` 构建 |
 
-## Known Limitations (`v0.10.0`)
+## 已知限制（`v0.10.1`）
 
-- Native `wrapper.node` method signatures may vary across QQNT builds; `@y7nt/bot-milky` returns typed `MilkyError(-501, 501)` when an underlying service method is absent rather than crashing the host.
-- `y7nt launch --zero-disk` is **experimental**: it sets child-scoped `NODE_OPTIONS` only and never modifies global environment variables or `app_launcher/index.js`.
-- `scripts/compat-ecosystem-audit.mjs` requires an explicit `<pluginsDir>` argument.
-- Real QQNT desktop integration requires a user-supplied `BootstrapAdapter` or `y7nt link`; the public repository intentionally omits binary patchers and DLL proxies.
+- 原生 `wrapper.node` 方法签名可能因 QQNT 构建版本而异；`@y7nt/bot-milky` 在缺少底层方法时会返回类型化 `MilkyError(-501, 501)`，不会导致宿主崩溃。
+- `y7nt launch --zero-disk` 仍处于**实验阶段**：仅向子进程注入 `NODE_OPTIONS`，绝不修改全局环境变量或 `app_launcher/index.js`。
+- `scripts/compat-ecosystem-audit.mjs` 需要显式传入 `<pluginsDir>` 参数。
+- 实际接入 QQNT 桌面端需由用户提供 `BootstrapAdapter` 或使用 `y7nt link`；公开仓库刻意不包含二进制补丁器与 DLL 代理。

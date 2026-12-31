@@ -25,6 +25,8 @@ import { linkLauncher, unlinkLauncher } from "./link";
 import { formatLogsReport, readBootLogs } from "./logs";
 import { formatMigrateResult, migrateProfile } from "./migrate";
 import {
+  MIRROR_PRESETS,
+  MIRROR_PRESET_ORDER,
   applyMirrorPrefix,
   formatPluginList,
   installOfficialPlugin,
@@ -32,6 +34,7 @@ import {
   isSafePluginSlug,
   listPlugins,
   removePlugin,
+  resolveMirrorPrefix,
   setPluginEnabled,
 } from "./plugin";
 import {
@@ -51,6 +54,9 @@ import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
 
 export {
+  MIRROR_PRESETS,
+  MIRROR_PRESET_ORDER,
+  resolveMirrorPrefix,
   isSafePluginSlug,
   isStrictChildPath,
   validateZipEntryName,
@@ -62,6 +68,7 @@ export {
   installOfficialPlugin,
   removePlugin,
   formatPluginList,
+  type CliMirrorPresetKey,
   type LiteLoaderConfigShape,
   type PluginListEntry,
   type PluginListResult,
@@ -235,7 +242,14 @@ const COMMAND_BOOLEAN_FLAGS: Readonly<Record<string, ReadonlySet<string>>> = {
   migrate: new Set(["skip-redirect-pic", "dry-run"]),
   launch: new Set(["zero-disk", "dry-run"]),
   daemon: new Set(["standalone", "foreground", "hmr", "json"]),
-  plugin: new Set(["json", "delete-data", "immediate", "all", "allow-insecure-http"]),
+  plugin: new Set([
+    "json",
+    "delete-data",
+    "immediate",
+    "all",
+    "allow-insecure-http",
+    "auto-fallback-mirror",
+  ]),
 };
 
 function parseBooleanLiteral(flagName: string, raw: string): boolean {
@@ -325,7 +339,7 @@ function getHelpText(): string {
     "  y7nt plugin revoke <id> [--all | --perm <p>] [--profile <dir>] [--json]",
     "  y7nt plugin enable <slug> [--profile <dir>] [--json]",
     "  y7nt plugin disable <slug> [--profile <dir>] [--json]",
-    "  y7nt plugin install <path.zip|manifest.json|dir|official/<id>> [--mirror <url>] [--registry <url>] [--profile <dir>] [--json]",
+    "  y7nt plugin install <path.zip|manifest.json|dir|official/<id>> [--mirror direct|gh-proxy|ghfast|ghproxy-net|<url>] [--no-auto-fallback-mirror] [--registry <url>] [--profile <dir>] [--json]",
     "  y7nt plugin remove <slug> [--profile <dir>] [--delete-data] [--immediate] [--json]",
     "  y7nt link --app-dir <resources/app> --entry <entry.js> [--profile <dir>]",
     "  y7nt unlink --app-dir <resources/app>",
@@ -681,11 +695,22 @@ export async function runCli(
             return 1;
           }
           const perm = typeof flags.get("perm") === "string" ? (flags.get("perm") as string) : undefined;
-          const res = grantPluginPermissions(id, {
-            profile: profileDir,
-            all: Boolean(flags.get("all")),
-            perm,
-          });
+          let res;
+          try {
+            res = grantPluginPermissions(id, {
+              profile: profileDir,
+              all: Boolean(flags.get("all")),
+              perm,
+            });
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            if (flags.get("json")) {
+              io.stdout(JSON.stringify({ ok: false, error: msg }, null, 2));
+            } else {
+              io.stderr(`Error: ${msg}`);
+            }
+            return 1;
+          }
           if (res.warning) {
             io.stderr(res.warning);
           }
@@ -705,11 +730,22 @@ export async function runCli(
             return 1;
           }
           const perm = typeof flags.get("perm") === "string" ? (flags.get("perm") as string) : undefined;
-          const res = revokePluginPermissions(id, {
-            profile: profileDir,
-            all: Boolean(flags.get("all")),
-            perm,
-          });
+          let res;
+          try {
+            res = revokePluginPermissions(id, {
+              profile: profileDir,
+              all: Boolean(flags.get("all")),
+              perm,
+            });
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            if (flags.get("json")) {
+              io.stdout(JSON.stringify({ ok: false, error: msg }, null, 2));
+            } else {
+              io.stderr(`Error: ${msg}`);
+            }
+            return 1;
+          }
           if (flags.get("json")) {
             io.stdout(JSON.stringify(res, null, 2));
           } else {
@@ -741,7 +777,7 @@ export async function runCli(
           const srcPath = positionals[1];
           if (!srcPath) {
             io.stderr(
-              "Usage: y7nt plugin install <path.zip|manifest.json|dir|official/<id>> [--mirror <url>] [--registry <url>] [--profile <dir>] [--json]",
+              "Usage: y7nt plugin install <path.zip|manifest.json|dir|official/<id>> [--mirror direct|gh-proxy|ghfast|ghproxy-net|<url>] [--no-auto-fallback-mirror] [--registry <url>] [--profile <dir>] [--json]",
             );
             return 1;
           }
@@ -752,6 +788,7 @@ export async function runCli(
                   typeof flags.get("mirror") === "string"
                     ? (flags.get("mirror") as string)
                     : undefined,
+                autoFallbackMirror: flags.get("auto-fallback-mirror") !== false,
                 registry:
                   typeof flags.get("registry") === "string"
                     ? (flags.get("registry") as string)

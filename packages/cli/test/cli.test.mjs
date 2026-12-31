@@ -66,11 +66,11 @@ describe("cli/init", () => {
       const uiManifest = JSON.parse(readFileSync(join(uiDir, "manifest.json"), "utf8"));
       assert.deepEqual(uiManifest.mode, ["gui"]);
 
-      // Version templates must track current 0.10.0 / TypeScript ^7.1.2 (not stale 0.1.0 / ^5.7.0)
-      assert.equal(botManifest.engines.y7nt, ">=0.10.0");
-      assert.equal(uiManifest.engines.y7nt, ">=0.10.0");
+      // Version templates must track current 0.10.1 / TypeScript ^7.1.2 (not stale 0.1.0 / ^5.7.0)
+      assert.equal(botManifest.engines.y7nt, ">=0.10.1");
+      assert.equal(uiManifest.engines.y7nt, ">=0.10.1");
       const botPkg = JSON.parse(readFileSync(join(botDir, "package.json"), "utf8"));
-      assert.equal(botPkg.devDependencies["@y7nt/sdk"], "^0.10.0");
+      assert.equal(botPkg.devDependencies["@y7nt/sdk"], "^0.10.1");
       assert.equal(botPkg.devDependencies.typescript, "^7.1.2");
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
@@ -376,10 +376,10 @@ describe("cli/version-and-flags", () => {
     const io = { stdout: (l) => out.push(l), stderr: (l) => err.push(l) };
 
     assert.equal(await runCli(["--version"], io), 0);
-    assert.equal(out[0], "0.10.0");
+    assert.equal(out[0], "0.10.1");
     out.length = 0;
     assert.equal(await runCli(["-v"], io), 0);
-    assert.equal(out[0], "0.10.0");
+    assert.equal(out[0], "0.10.1");
 
     // Invalid boolean literal on a boolean flag returns exit 1 with clear error
     err.length = 0;
@@ -470,7 +470,7 @@ describe("cli/doctor-live-and-status", () => {
       const statusRaw = out.join("\n");
       assert.equal(statusRaw.includes(secretToken), false, "status JSON must NEVER leak routerToken");
       const statusJson = JSON.parse(statusRaw);
-      assert.equal(statusJson.y7ntVersion, "0.10.0");
+      assert.equal(statusJson.y7ntVersion, "0.10.1");
       assert.equal(statusJson.securityProfile, "bot");
       assert.equal(statusJson.plugins.total, 2);
       assert.equal(statusJson.router.reachable, true);
@@ -549,9 +549,17 @@ describe("cli/plugin", () => {
       assert.equal(await runCli(["plugin", "enable", "sample-ext", "--profile", profileDir, "--json"], io), 0);
       assert.equal(listPlugins({ profile: profileDir }).plugins[0].disabled, false);
 
-      // Queue remove (default)
+      // Queue remove (default) writes compat-loader-compatible deleting_plugins entry
       assert.equal(await runCli(["plugin", "remove", "sample-ext", "--profile", profileDir, "--delete-data"], io), 0);
       assert.equal(listPlugins({ profile: profileDir }).plugins[0].pendingDelete, true);
+      const llCfg = JSON.parse(
+        readFileSync(join(profileDir, "data", "LiteLoader", "config.json"), "utf8"),
+      );
+      assert.deepEqual(llCfg.deleting_plugins["sample-ext"], {
+        delete_self: true,
+        delete_data: true,
+        remove_data: true,
+      });
 
       // Immediate remove deletes plugin dir safely
       mkdirSync(join(profileDir, "data", "sample-ext"), { recursive: true });
@@ -1204,12 +1212,47 @@ describe("cli/m1-permissions-and-official-install", () => {
       assert.equal(doc.plugins.v4, 1);
       assert.equal(doc.plugins.kernelGrants, 1);
 
-      // Revoke single perm then all
+      // Revoke single perm keeps remaining grant -> pending-reapproval; then revoke all -> pending-approval
       const revOne = revokePluginPermissions("bot-vnext", { profile: profileDir, perm: "router:http" });
       assert.deepEqual(revOne.changedPermissions, ["router:http"]);
+      assert.equal(getPluginPermissions("bot-vnext", { profile: profileDir }).status, "pending-reapproval");
       const revAll = revokePluginPermissions("bot-vnext", { profile: profileDir, all: true });
       assert.deepEqual(revAll.granted, []);
       assert.equal(getPluginPermissions("bot-vnext", { profile: profileDir }).status, "pending-approval");
+
+      // Legacy v4 plugin returns neutral v4-legacy / not-applicable (never claims "safe"/"approved")
+      out.length = 0;
+      assert.equal(await runCli(["plugin", "permissions", "legacy-v4", "--profile", profileDir, "--json"], io), 0);
+      const v4Perm = JSON.parse(out.join("\n"));
+      assert.equal(v4Perm.tier, "v4-legacy");
+      assert.equal(v4Perm.status, "not-applicable");
+      out.length = 0;
+      assert.equal(await runCli(["plugin", "permissions", "legacy-v4", "--profile", profileDir], io), 0);
+      assert.ok(out.join("\n").includes("v4-legacy"));
+      assert.equal(out.join("\n").includes("safe (Tier 0)"), false);
+
+      // Safe vNext plugin text output uses 标准权限（无需额外授权）
+      out.length = 0;
+      assert.equal(await runCli(["plugin", "permissions", "safe-vnext", "--profile", profileDir], io), 0);
+      assert.ok(out.join("\n").includes("标准权限（无需额外授权）"));
+
+      // Granting Tier 0 plugin without --perm does not write empty grant or require restart
+      const safeGrant = grantPluginPermissions("safe-vnext", { profile: profileDir, all: true });
+      assert.deepEqual(safeGrant.changedPermissions, []);
+      assert.equal(safeGrant.requiresRestart, false);
+
+      // Nonexistent revoke --all and grant --perm fail cleanly with { ok: false, error } and exit 1
+      out.length = 0;
+      assert.equal(await runCli(["plugin", "revoke", "nonexistent", "--all", "--profile", profileDir, "--json"], io), 1);
+      const revErr = JSON.parse(out.join("\n"));
+      assert.equal(revErr.ok, false);
+      assert.match(revErr.error, /not found/i);
+
+      out.length = 0;
+      assert.equal(await runCli(["plugin", "grant", "nonexistent", "--perm", "router:http", "--profile", profileDir, "--json"], io), 1);
+      const grantErr = JSON.parse(out.join("\n"));
+      assert.equal(grantErr.ok, false);
+      assert.match(grantErr.error, /not found/i);
 
       // Traversal ID rejected
       assert.throws(() => grantPluginPermissions("../evil", { profile: profileDir, perm: "router:http" }));
@@ -1267,13 +1310,18 @@ describe("cli/m1-permissions-and-official-install", () => {
     const regUrl = `http://127.0.0.1:${addr.port}/registry.json`;
 
     try {
-      // Mirror prefix safety
+      // Mirror preset keys and GitHub host rewriting without double-prefixing
+      assert.equal(applyMirrorPrefix("https://github.com/psenY/Y7NT-Plugins/releases/download/v0.1.0/a.zip", "gh-proxy"), "https://gh-proxy.com/https://github.com/psenY/Y7NT-Plugins/releases/download/v0.1.0/a.zip");
+      assert.equal(applyMirrorPrefix("https://gh-proxy.com/https://github.com/psenY/Y7NT-Plugins/releases/download/v0.1.0/a.zip", "gh-proxy"), "https://gh-proxy.com/https://github.com/psenY/Y7NT-Plugins/releases/download/v0.1.0/a.zip");
+      assert.equal(applyMirrorPrefix("https://codeload.github.com/a/b/zip/main", "ghfast"), "https://ghfast.top/https://codeload.github.com/a/b/zip/main");
+      assert.equal(applyMirrorPrefix("https://objects.githubusercontent.com/a/b.zip", "ghproxy-net"), "https://ghproxy.net/https://objects.githubusercontent.com/a/b.zip");
       assert.equal(
         applyMirrorPrefix("https://github.com/psenY/Y7NT-Plugins/releases/download/v0.1.0/a.zip", "https://ghproxy.example"),
         "https://ghproxy.example/https://github.com/psenY/Y7NT-Plugins/releases/download/v0.1.0/a.zip",
       );
       assert.equal(applyMirrorPrefix(regUrl, "https://ghproxy.example/"), regUrl);
       assert.throws(() => applyMirrorPrefix("file:///etc/passwd", "https://ghproxy.example/"));
+      assert.throws(() => applyMirrorPrefix("https://github.com/a/b.zip", "http://public.example/"));
 
       // Missing SHA-256 fails closed
       mode = "missing-sha";
@@ -1301,10 +1349,88 @@ describe("cli/m1-permissions-and-official-install", () => {
       const parsed = JSON.parse(out.join("\n"));
       assert.equal(parsed.source, "official");
       assert.equal(parsed.sha256, validSha);
+      assert.equal(parsed.usedMirror, "direct");
       assert.equal(parsed.permissionTier, "elevated");
       assert.ok(parsed.permissionReminder.includes("network:external"));
       assert.ok(err.some((l) => l.includes("Permission approval required")));
       assert.ok(existsSync(join(profileDir, "plugins", "demo-official", "manifest.json")));
+
+      // Verify autoFallbackMirror via fallbackMirrors against unreachable primary / 5xx proxy
+      const origFetch = globalThis.fetch;
+      const seenUrls = [];
+      globalThis.fetch = async (url) => {
+        const s = String(url);
+        seenUrls.push(s);
+        if (s.startsWith("https://raw.githubusercontent.com/")) {
+          return new Response("down", { status: 503 });
+        }
+        if (s.startsWith("https://gh-proxy.com/https://raw.githubusercontent.com/")) {
+          return new Response(
+            JSON.stringify({
+              schemaVersion: 1,
+              plugins: [{
+                id: "demo-official",
+                version: "0.3.0",
+                zipUrl: "https://github.com/psenY/Y7NT-Plugins/releases/download/v0.3.0/demo.zip",
+                sha256: validSha,
+              }],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (s.startsWith("https://github.com/")) {
+          throw new TypeError("direct blocked");
+        }
+        if (s.startsWith("https://gh-proxy.com/https://github.com/")) {
+          return new Response(zipBuf, { status: 200, headers: { "content-type": "application/zip" } });
+        }
+        return new Response("unexpected", { status: 500 });
+      };
+      try {
+        const fbRes = await installOfficialPlugin("official/demo-official", {
+          profile: profileDir,
+          mirror: "direct",
+          autoFallbackMirror: true,
+        });
+        assert.equal(fbRes.ok, true);
+        assert.equal(fbRes.usedMirror, "gh-proxy");
+        assert.equal(seenUrls.length, 4);
+
+        // SHA-256 mismatch must NEVER fall back to another mirror
+        const tamperSeen = [];
+        globalThis.fetch = async (url) => {
+          const s = String(url);
+          tamperSeen.push(s);
+          if (s.includes("registry.json")) {
+            return new Response(
+              JSON.stringify({
+                schemaVersion: 1,
+                plugins: [{
+                  id: "demo-official",
+                  version: "0.3.0",
+                  zipUrl: "https://github.com/psenY/Y7NT-Plugins/releases/download/v0.3.0/demo.zip",
+                  sha256: "a".repeat(64),
+                }],
+              }),
+              { status: 200 },
+            );
+          }
+          return new Response(zipBuf, { status: 200 });
+        };
+        await assert.rejects(
+          () =>
+            installOfficialPlugin("official/demo-official", {
+              profile: profileDir,
+              mirror: "direct",
+              autoFallbackMirror: true,
+            }),
+          /SHA-256 verification failed/,
+        );
+        // Only 1 registry fetch + 1 zip fetch (NO fallback after bad SHA)
+        assert.equal(tamperSeen.length, 2);
+      } finally {
+        globalThis.fetch = origFetch;
+      }
     } finally {
       server.close();
       rmSync(profileDir, { recursive: true, force: true });

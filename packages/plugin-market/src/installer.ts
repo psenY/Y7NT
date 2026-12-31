@@ -14,7 +14,14 @@ import {
 } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
 import { inflateRawSync } from "node:zlib";
-import { applyMirrorPrefix, validateHttpUrl } from "./registry";
+import {
+  HttpStatusError,
+  applyMirrorPrefix,
+  buildMirrorCandidates,
+  isFallbackEligibleError,
+  isLoopbackHostname,
+  validateHttpUrl,
+} from "./registry";
 import type { MarketInstallResult, MarketRegistryEntry } from "./types";
 
 export const PLUGIN_ID_RE = /^[a-z0-9][a-z0-9._-]{0,127}$/;
@@ -108,6 +115,8 @@ function isRedirectStatus(status: number): boolean {
 
 export interface DownloadZipOptions {
   mirrorPrefix?: string;
+  autoFallbackMirror?: boolean;
+  fallbackMirrors?: readonly string[];
   maxBytes?: number;
   maxRedirects?: number;
   timeoutMs?: number;
@@ -115,29 +124,53 @@ export interface DownloadZipOptions {
   fetchImpl?: typeof fetch;
 }
 
-/**
- * Downloads a `.zip` archive into memory with scheme enforcement, redirect cap,
- * timeout, and streaming byte cap (default 64 MiB).
- */
-export async function downloadZipBuffer(
-  rawUrl: string,
-  options?: DownloadZipOptions,
-): Promise<Buffer> {
-  const maxBytes = options?.maxBytes ?? MAX_ZIP_BYTES;
-  const maxRedirects = options?.maxRedirects ?? MAX_REDIRECTS;
-  const timeoutMs = options?.timeoutMs ?? DEFAULT_DOWNLOAD_TIMEOUT_MS;
-  const allowInsecureHttp = Boolean(options?.allowInsecureHttp);
-  const fetchImpl = options?.fetchImpl ?? globalThis.fetch;
+const RETRYABLE_RENAME_CODES = new Set<string>(["EPERM", "EBUSY"]);
+const MAX_RENAME_ATTEMPTS = 5;
 
-  const rewritten = applyMirrorPrefix(rawUrl, options?.mirrorPrefix ?? "");
-  let currentUrl = validateHttpUrl(rewritten, allowInsecureHttp).toString();
+async function renameWithRetry(
+  fromPath: string,
+  toPath: string,
+  maxAttempts = MAX_RENAME_ATTEMPTS,
+): Promise<void> {
+  let delayMs = 25;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      renameSync(fromPath, toPath);
+      return;
+    } catch (err) {
+      const code =
+        err && typeof err === "object" && "code" in err
+          ? String((err as { code?: unknown }).code ?? "")
+          : "";
+      if (!RETRYABLE_RENAME_CODES.has(code) || attempt === maxAttempts) {
+        throw err;
+      }
+      await new Promise((resolveDelay) => setTimeout(resolveDelay, delayMs));
+      delayMs = Math.min(delayMs * 2, 250);
+    }
+  }
+}
+
+async function downloadZipOnce(
+  rawUrl: string,
+  mirrorPrefix: string,
+  options: {
+    maxBytes: number;
+    maxRedirects: number;
+    timeoutMs: number;
+    allowInsecureHttp: boolean;
+    fetchImpl: typeof fetch;
+  },
+): Promise<Buffer> {
+  const rewritten = applyMirrorPrefix(rawUrl, mirrorPrefix);
+  let currentUrl = validateHttpUrl(rewritten, options.allowInsecureHttp).toString();
   let redirects = 0;
 
   while (true) {
-    const res = await fetchImpl(currentUrl, {
+    const res = await options.fetchImpl(currentUrl, {
       method: "GET",
       redirect: "manual",
-      signal: AbortSignal.timeout(timeoutMs),
+      signal: AbortSignal.timeout(options.timeoutMs),
     });
 
     if (isRedirectStatus(res.status)) {
@@ -146,33 +179,39 @@ export async function downloadZipBuffer(
         throw new Error(`HTTP ${res.status} redirect missing Location header for ${currentUrl}`);
       }
       redirects += 1;
-      if (redirects > maxRedirects) {
-        throw new Error(`Too many redirects (>${maxRedirects}) while downloading ${rawUrl}`);
+      if (redirects > options.maxRedirects) {
+        throw new Error(`Too many redirects (>${options.maxRedirects}) while downloading ${rawUrl}`);
       }
       const nextUrl = new URL(location, currentUrl).toString();
-      currentUrl = validateHttpUrl(nextUrl, allowInsecureHttp).toString();
+      const rewrittenNext = mirrorPrefix
+        ? applyMirrorPrefix(nextUrl, mirrorPrefix)
+        : nextUrl;
+      currentUrl = validateHttpUrl(rewrittenNext, options.allowInsecureHttp).toString();
       continue;
     }
 
     if (!res.ok) {
-      throw new Error(`HTTP ${res.status} downloading plugin archive from ${currentUrl}`);
+      throw new HttpStatusError(
+        res.status,
+        `HTTP ${res.status} downloading plugin archive from ${currentUrl}`,
+      );
     }
 
     const contentLengthHeader = res.headers.get("content-length");
     if (contentLengthHeader) {
       const declared = Number(contentLengthHeader);
-      if (Number.isFinite(declared) && declared > maxBytes) {
+      if (Number.isFinite(declared) && declared > options.maxBytes) {
         throw new Error(
-          `Archive exceeds maximum allowed size (${declared} > ${maxBytes} bytes).`,
+          `Archive exceeds maximum allowed size (${declared} > ${options.maxBytes} bytes).`,
         );
       }
     }
 
     if (!res.body) {
       const ab = await res.arrayBuffer();
-      if (ab.byteLength > maxBytes) {
+      if (ab.byteLength > options.maxBytes) {
         throw new Error(
-          `Archive exceeds maximum allowed size (${ab.byteLength} > ${maxBytes} bytes).`,
+          `Archive exceeds maximum allowed size (${ab.byteLength} > ${options.maxBytes} bytes).`,
         );
       }
       return Buffer.from(ab);
@@ -187,10 +226,10 @@ export async function downloadZipBuffer(
         if (done) break;
         if (!value) continue;
         total += value.byteLength;
-        if (total > maxBytes) {
+        if (total > options.maxBytes) {
           await reader.cancel("Archive exceeded maximum size limit");
           throw new Error(
-            `Archive exceeds maximum allowed size (>${maxBytes} bytes).`,
+            `Archive exceeds maximum allowed size (>${options.maxBytes} bytes).`,
           );
         }
         chunks.push(value);
@@ -201,6 +240,62 @@ export async function downloadZipBuffer(
 
     return Buffer.concat(chunks, total);
   }
+}
+
+async function downloadZipWithFallback(
+  rawUrl: string,
+  options?: DownloadZipOptions,
+): Promise<{ buffer: Buffer; usedMirror: string }> {
+  const maxBytes = options?.maxBytes ?? MAX_ZIP_BYTES;
+  const maxRedirects = options?.maxRedirects ?? MAX_REDIRECTS;
+  const timeoutMs = options?.timeoutMs ?? DEFAULT_DOWNLOAD_TIMEOUT_MS;
+  const allowInsecureHttp = Boolean(options?.allowInsecureHttp);
+  const fetchImpl = options?.fetchImpl ?? globalThis.fetch;
+  const autoFallback = options?.autoFallbackMirror ?? false;
+
+  const parsedTarget = validateHttpUrl(rawUrl.trim(), allowInsecureHttp);
+  const candidates = buildMirrorCandidates(
+    options?.mirrorPrefix ?? "",
+    autoFallback,
+    options?.fallbackMirrors,
+  );
+  const primary = candidates[0] ?? { label: "direct", prefix: "" };
+  const effectiveCandidates =
+    isLoopbackHostname(parsedTarget.hostname) && !options?.fallbackMirrors
+      ? [primary]
+      : candidates;
+
+  let lastErr: unknown;
+  for (const candidate of effectiveCandidates) {
+    try {
+      const buffer = await downloadZipOnce(rawUrl, candidate.prefix, {
+        maxBytes,
+        maxRedirects,
+        timeoutMs,
+        allowInsecureHttp,
+        fetchImpl,
+      });
+      return { buffer, usedMirror: candidate.label };
+    } catch (err) {
+      lastErr = err;
+      if (!isFallbackEligibleError(err)) {
+        throw err;
+      }
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
+}
+
+/**
+ * Downloads a `.zip` archive into memory with scheme enforcement, redirect cap,
+ * timeout, streaming byte cap (default 64 MiB), and optional mirror fallback.
+ */
+export async function downloadZipBuffer(
+  rawUrl: string,
+  options?: DownloadZipOptions,
+): Promise<Buffer> {
+  const { buffer } = await downloadZipWithFallback(rawUrl, options);
+  return buffer;
 }
 
 interface ParsedZipFile {
@@ -512,6 +607,8 @@ export interface InstallPluginPackageOptions {
   profileDir: string;
   entry: MarketRegistryEntry;
   mirrorPrefix?: string;
+  autoFallbackMirror?: boolean;
+  fallbackMirrors?: readonly string[];
   maxZipBytes?: number;
   maxEntries?: number;
   maxUncompressedBytes?: number;
@@ -528,8 +625,9 @@ export interface InstallPluginPackageOptions {
 }
 
 /**
- * Downloads, verifies SHA-256 (fail-closed for official plugins), safely
- * extracts, and atomically swaps a plugin package into `<profileDir>/plugins/<id>`.
+ * Downloads, verifies SHA-256 (fail-closed for official plugins, never falls
+ * back to another mirror on checksum mismatch), safely extracts, and atomically
+ * swaps a plugin package into `<profileDir>/plugins/<id>`.
  */
 export async function installPluginPackage(
   options: InstallPluginPackageOptions,
@@ -548,8 +646,10 @@ export async function installPluginPackage(
     );
   }
 
-  const zipBuffer = await downloadZipBuffer(entry.zipUrl, {
+  const { buffer: zipBuffer, usedMirror } = await downloadZipWithFallback(entry.zipUrl, {
     mirrorPrefix: options.mirrorPrefix,
+    autoFallbackMirror: options.autoFallbackMirror,
+    fallbackMirrors: options.fallbackMirrors,
     maxBytes: options.maxZipBytes,
     maxRedirects: options.maxRedirects,
     timeoutMs: options.timeoutMs,
@@ -557,6 +657,7 @@ export async function installPluginPackage(
     fetchImpl: options.fetchImpl,
   });
 
+  // Strict SHA-256 check happens OUTSIDE mirror fallback: fail closed immediately.
   const sha256 = verifySha256(zipBuffer, entry.sha256, requireSha256);
 
   const pluginsDir = resolve(options.profileDir, "plugins");
@@ -589,11 +690,11 @@ export async function installPluginPackage(
 
     hadExisting = existsSync(targetDir);
     if (hadExisting) {
-      renameSync(targetDir, backupDir);
+      await renameWithRetry(targetDir, backupDir);
       movedBackup = true;
     }
 
-    renameSync(stagingDir, targetDir);
+    await renameWithRetry(stagingDir, targetDir);
     swapped = true;
 
     if (options.onAfterSwap) {
@@ -615,6 +716,7 @@ export async function installPluginPackage(
       extractedFiles: extracted.extractedFiles,
       unwrappedLevels: extracted.unwrappedLevels,
       previousVersion: options.previousVersion,
+      usedMirror,
     };
   } catch (err) {
     if (swapped) {
@@ -626,7 +728,7 @@ export async function installPluginPackage(
     }
     if (movedBackup && existsSync(backupDir)) {
       try {
-        renameSync(backupDir, targetDir);
+        await renameWithRetry(backupDir, targetDir);
       } catch {
         // Preserve backupDir for manual recovery if restore fails
       }

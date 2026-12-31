@@ -1159,7 +1159,7 @@ describe("e2e-hardening/daemon-bridge-milky-roundtrip", () => {
     writeFileSync(
       join(configsDir, DAEMON_STATE_FILENAME),
       JSON.stringify({
-        version: "0.10.0",
+        version: "0.10.1",
         protocolVersion: 1,
         pid: process.pid,
         startedAt: new Date().toISOString(),

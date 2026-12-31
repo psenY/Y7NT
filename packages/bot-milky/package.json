@@ -1,6 +1,6 @@
 {
   "name": "@y7nt/bot-milky",
-  "version": "0.10.0",
+  "version": "0.10.1",
   "description": "Milky-compatible Bot protocol plugin adapter built on @y7nt/sdk",
   "license": "MIT",
   "type": "module",
@@ -9,7 +9,7 @@
   "types": "./dist/index.d.ts",
   "files": ["dist", "LICENSE"],
   "dependencies": {
-    "@y7nt/sdk": "0.10.0"
+    "@y7nt/sdk": "0.10.1"
   },
   "exports": {
     ".": {

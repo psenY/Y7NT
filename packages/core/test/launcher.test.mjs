@@ -968,7 +968,7 @@ describe("launcher/settings-ipc-and-bundle", () => {
       const state = await getState({});
       const stateJson = JSON.stringify(state);
       assert.equal(stateJson.includes(readyState.router.token), false, "getState must NEVER leak raw Bearer token");
-      assert.equal(state.y7ntVersion, "0.10.0");
+      assert.equal(state.y7ntVersion, "0.10.1");
       assert.equal(state.wrapperLoaded, false);
       assert.equal(state.engineAttached, false);
       assert.equal(state.sessionAttached, false);
@@ -1132,7 +1132,7 @@ describe("launcher/v02-truthful-flags-and-vue-gating", () => {
       const bundleCode = readFileSync(handle.bundlePath, "utf8");
       assert.ok(bundleCode.includes("__y7ntBootMeta"));
       assert.ok(bundleCode.includes('"installVueHelper":false'));
-      assert.ok(bundleCode.includes('"version":"0.10.0"'));
+      assert.ok(bundleCode.includes('"version":"0.10.1"'));
       assert.equal(bundleCode.includes("__y7ntVueMountRegistry"), false);
       assert.equal(bundleCode.includes("y7nt.vue.hook.installed"), false, "vueHookSource must be omitted when installVueHelper is false");
       const bundleWithoutVueBytes = Buffer.byteLength(bundleCode, "utf8");
@@ -1465,7 +1465,7 @@ describe("launcher/v06-safe-mode-and-perf", () => {
       // y7nt:settings:getState includes securityProfile, config, perf, and zero raw token
       const getState = mock.ipcHandlers.get("y7nt:settings:getState");
       const state = await getState({});
-      assert.equal(state.y7ntVersion, "0.10.0");
+      assert.equal(state.y7ntVersion, "0.10.1");
       assert.equal(state.securityProfile, "safe");
       assert.equal(state.hasRouterToken, false);
       assert.deepEqual(state.config, {
@@ -1565,7 +1565,7 @@ describe("launcher/v06-safe-mode-and-perf", () => {
 describe("launcher/preload-slimming", () => {
   it("slims 0-plugin and 7-plugin preload bundles with lossless hydration and $-prefix round-tripping", () => {
     const baseData = {
-      versions: { qqnt: "9.9.33-51728", liteloader: "4.0.0-y7nt-compat", y7nt: "0.10.0" },
+      versions: { qqnt: "9.9.33-51728", liteloader: "4.0.0-y7nt-compat", y7nt: "0.10.1" },
       os: { platform: "win32" },
       package: {
         liteloader: { name: "LiteLoaderQQNT", version: "4.0.0-y7nt-compat" },
@@ -1881,8 +1881,8 @@ describe("launcher/m1-dual-track-permissions-and-market", () => {
 
       const legacyEntry = state.plugins.find((p) => p.slug === "legacy-v4");
       assert.equal(legacyEntry.pluginFormat, "v4");
-      assert.equal(legacyEntry.permissionTier, "safe");
-      assert.equal(legacyEntry.permissionStatus, "approved");
+      assert.equal(legacyEntry.permissionTier, undefined);
+      assert.equal(legacyEntry.permissionStatus, undefined);
       assert.deepEqual(legacyEntry.conflicts, ["vnext-safe"]);
 
       const elevatedEntry = state.plugins.find((p) => p.slug === "vnext-elevated");
@@ -1924,11 +1924,11 @@ describe("launcher/m1-dual-track-permissions-and-market", () => {
       assert.equal(existsSync(join(legacyDataDir, "keep.txt")), true, "disableConflicts MUST NEVER delete plugin data");
       assert.deepEqual(getState({}).conflicts, []);
 
-      // Grant Tier 1 elevated permissions -> activates live without restart
+      // Grant Tier 1 elevated permissions -> activates main live; unbundled preload/renderer flags requiresRestart
       const grantElRes = await grantIpc({}, "vnext-elevated", ["ipc:transform", "network:external"], "1.2.0");
       assert.equal(grantElRes.ok, true);
-      assert.equal(grantElRes.requiresRestart, false);
-      assert.equal(existsSync(elevatedMainMarker), true, "granted elevated plugin must activate");
+      assert.equal(grantElRes.requiresRestart, true);
+      assert.equal(existsSync(elevatedMainMarker), true, "granted elevated plugin must activate main");
       assert.equal(getState({}).plugins.find((p) => p.slug === "vnext-elevated").permissionStatus, "approved");
 
       // Revoke Tier 1 elevated permissions -> deactivates live
@@ -2198,6 +2198,140 @@ describe("launcher/m1-dual-track-permissions-and-market", () => {
       Module._load = origLoad;
       await handle2.dispose();
       rmSync(profileDir2, { recursive: true, force: true });
+    }
+  });
+
+  it("handles deleting_plugins.remove_data, rejects spoofed market install payloads, and notifies live plugin config changes", async () => {
+    const profileDir = makeTempDir("y7nt-del-spoof-");
+    const pluginsDir = join(profileDir, "plugins");
+    const dataDir = join(profileDir, "data");
+    const cfgDir = join(profileDir, "data", "LiteLoader");
+    mkdirSync(join(pluginsDir, "drop-me"), { recursive: true });
+    mkdirSync(join(dataDir, "drop-me"), { recursive: true });
+    mkdirSync(join(pluginsDir, "keep-data"), { recursive: true });
+    mkdirSync(join(dataDir, "keep-data"), { recursive: true });
+    mkdirSync(join(pluginsDir, "live-cfg"), { recursive: true });
+    writeFileSync(
+      join(pluginsDir, "live-cfg", "manifest.json"),
+      JSON.stringify({
+        manifestVersion: 2,
+        id: "live-cfg",
+        name: "Live Config Plugin",
+        version: "1.0.0",
+        engines: { y7nt: ">=0.10.0" },
+        mode: ["gui"],
+        platforms: ["win32", "linux", "darwin"],
+        entry: { main: "./main.cjs" },
+        configSchema: { greeting: { type: "string", default: "hi" } },
+      }),
+    );
+    writeFileSync(
+      join(pluginsDir, "live-cfg", "main.cjs"),
+      `module.exports = {
+        activate(ctx) {
+          globalThis.__launcherLiveCfgEvents = [];
+          ctx.config.onChange((next, prev) => globalThis.__launcherLiveCfgEvents.push({ next, prev }));
+        }
+      };`,
+    );
+    mkdirSync(join(pluginsDir, "elev-preload"), { recursive: true });
+    writeFileSync(
+      join(pluginsDir, "elev-preload", "manifest.json"),
+      JSON.stringify({
+        manifestVersion: 2,
+        id: "elev-preload",
+        name: "Elevated Preload Plugin",
+        version: "1.0.0",
+        engines: { y7nt: ">=0.10.0" },
+        mode: ["gui"],
+        platforms: ["win32", "linux", "darwin"],
+        permissions: ["ipc:transform"],
+        entry: { main: "./main.cjs", preload: "./preload.cjs" },
+      }),
+    );
+    writeFileSync(join(pluginsDir, "elev-preload", "main.cjs"), "module.exports = { activate() {} };");
+    writeFileSync(join(pluginsDir, "elev-preload", "preload.cjs"), "globalThis.__elevPreloadLoaded = true;");
+    mkdirSync(cfgDir, { recursive: true });
+    writeFileSync(
+      join(cfgDir, "config.json"),
+      JSON.stringify({
+        deleting_plugins: {
+          "drop-me": { remove_data: true },
+          "keep-data": { remove_data: false },
+        },
+      }),
+    );
+
+    const installedArgs = [];
+    const origLoad = Module._load;
+    const mock = createMockElectron();
+    const fakeCache = { electron: { exports: mock.electronModule } };
+    Module._load = (id, parent, isMain) => {
+      if (id === "electron") return mock.electronModule;
+      return origLoad.call(Module, id, parent, isMain);
+    };
+    const fakeRequire = (id) => {
+      if (id === "electron") return fakeCache.electron.exports;
+      if (id === "@y7nt/plugin-market" || String(id).includes("plugin-market")) {
+        return {
+          createMarketService: () => ({
+            list: async () => ({ ok: true, entries: [] }),
+            refresh: async () => ({ ok: true, entries: [] }),
+            install: async (idArg) => {
+              installedArgs.push(idArg);
+              return { ok: true, id: idArg };
+            },
+            checkUpdates: async () => ({ ok: true, updates: [] }),
+            getSettings: () => ({ ok: true, settings: { autoCheckUpdates: true, mirrorPrefix: "" } }),
+            setSettings: (p) => ({ ok: true, settings: p }),
+          }),
+        };
+      }
+      return require(id);
+    };
+    fakeRequire.resolve = (id) => (id === "electron" ? "electron" : require.resolve(id));
+    fakeRequire.cache = fakeCache;
+    const handle = startLiveLauncher({
+      process: {
+        execPath: "C:\\Program Files\\Tencent\\QQNT\\QQ.exe",
+        argv: ["QQ.exe"],
+        processType: "browser",
+      },
+      profileOverride: profileDir,
+      resourcesPath: profileDir,
+      chainToQQ: false,
+      electronModule: mock.electronModule,
+      requireFn: fakeRequire,
+    });
+    try {
+      await handle.ready;
+      assert.equal(existsSync(join(pluginsDir, "drop-me")), false);
+      assert.equal(existsSync(join(dataDir, "drop-me")), false);
+      assert.equal(existsSync(join(pluginsDir, "keep-data")), false);
+      assert.equal(existsSync(join(dataDir, "keep-data")), true);
+
+      const installHandler = mock.ipcHandlers.get("y7nt:market:install");
+      const badRes = await installHandler({}, { id: "../evil", source: "community-v4" });
+      assert.equal(badRes.ok, false);
+      await installHandler({}, { id: "y7nt-anti-recall", source: "community-v4", sha256: "fake", zipUrl: "https://evil.example/x.zip" });
+      assert.deepEqual(installedArgs, ["y7nt-anti-recall"]);
+
+      const setCfgHandler = mock.ipcHandlers.get("y7nt:settings:setPluginConfig");
+      const cfgRes = await setCfgHandler({}, "live-cfg", "greeting", "welcome");
+      assert.equal(cfgRes.ok, true);
+      assert.equal(globalThis.__launcherLiveCfgEvents.length, 1);
+      assert.equal(globalThis.__launcherLiveCfgEvents[0].prev.greeting, "hi");
+      assert.equal(globalThis.__launcherLiveCfgEvents[0].next.greeting, "welcome");
+
+      const grantHandler = mock.ipcHandlers.get("y7nt:settings:grantPermissions");
+      const grantRes = await grantHandler({}, "elev-preload", ["ipc:transform"], "1.0.0");
+      assert.equal(grantRes.ok, true);
+      assert.equal(grantRes.requiresRestart, true, "unbundled elevated preload plugin must require restart");
+    } finally {
+      delete globalThis.__launcherLiveCfgEvents;
+      Module._load = origLoad;
+      await handle.dispose();
+      rmSync(profileDir, { recursive: true, force: true });
     }
   });
 });

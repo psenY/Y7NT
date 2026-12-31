@@ -137,6 +137,12 @@ const PERMISSION_DESCRIPTIONS: Readonly<Record<string, PermissionDescription>> =
   },
 };
 
+export const PERMISSION_TIER_LABELS: Readonly<Record<PermissionTier, string>> = {
+  safe: "标准权限（无需额外授权）",
+  elevated: "扩展权限（需确认）",
+  kernel: "内核权限（高风险，需重启）",
+};
+
 /**
  * Classifies a permission string into its 3-tier security level.
  * Unknown custom permissions fail-safe to `"elevated"` so they require explicit approval.

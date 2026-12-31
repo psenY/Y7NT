@@ -38,7 +38,7 @@ import {
 } from "./settings-ui-styles";
 import { compactSettingsUiSource } from "./settings-ui-compact";
 
-export const Y7NT_UI_VERSION = "0.10.0";
+export const Y7NT_UI_VERSION = "0.10.1";
 
 export const SETTING_ELEMENT_TAGS = [
   "setting-section",
@@ -63,7 +63,7 @@ let _cachedSettingsUiSource: string | null = null;
  * Returns a self-contained ES2020 IIFE script safe for execution in the
  * Electron renderer main world. Registers all 12 `setting-*` custom elements,
  * installs `globalThis.__y7ntRendererRegistry` + the leak-free Vue component
- * hook proxy, and mounts the 3-page Y7NT v0.10.0 Settings UI (`Y7NT 信息`,
+ * hook proxy, and mounts the 3-page Y7NT v0.10.1 Settings UI (`Y7NT 信息`,
  * `插件管理`, and `插件商店`) on both `#/setting` and `/setting/settings/*` routes.
  */
 export function serializeSettingsUiSource(): string {
@@ -898,7 +898,7 @@ export function serializeSettingsUiSource(): string {
   }
 
   // -------------------------------------------------------------------------
-  // 3. Y7NT v0.10.0 Settings UI (3-page: Y7NT 信息 + 插件管理 + 插件商店)
+  // 3. Y7NT v0.10.1 Settings UI (3-page: Y7NT 信息 + 插件管理 + 插件商店)
   // -------------------------------------------------------------------------
 
   var PERM_INFO = {
@@ -927,16 +927,32 @@ export function serializeSettingsUiSource(): string {
     return { tier: "elevated", label: perm, desc: "自定义扩展权限，需确认后启用" };
   }
 
+  var PRESET_DEFS = [
+    ["direct", "直连 GitHub", ""],
+    ["gh-proxy", "gh-proxy（gh-proxy.com）", "https://gh-proxy.com/"],
+    ["ghfast", "ghfast（ghfast.top）", "https://ghfast.top/"],
+    ["ghproxy-net", "ghproxy.net", "https://ghproxy.net/"],
+    ["custom", "自定义镜像前缀", ""],
+  ];
+
+  function inferMirrorPreset(prefix) {
+    var p = typeof prefix === "string" ? prefix.trim() : "";
+    if (!p) return "direct";
+    var norm = p.endsWith("/") ? p : p + "/";
+    for (var i = 1; i < 4; i++) if (norm === PRESET_DEFS[i][2]) return PRESET_DEFS[i][0];
+    return "custom";
+  }
+
   function tierLabel(tier) {
     if (tier === "kernel") return "内核权限";
     if (tier === "elevated") return "扩展权限";
-    return "安全";
+    return "标准权限（无需额外授权）";
   }
 
   function tierBadgeClass(tier) {
     if (tier === "kernel") return "y7nt-badge y7nt-badge-danger";
     if (tier === "elevated") return "y7nt-badge y7nt-badge-warn";
-    return "y7nt-badge y7nt-badge-ok";
+    return "y7nt-badge";
   }
 
   function invokeBridge(ns, method, channel) {
@@ -984,8 +1000,29 @@ export function serializeSettingsUiSource(): string {
     return node;
   }
 
+  var isA = Array.isArray;
+  var ACT = "is-active";
+  var BG = "y7nt-badge y7nt-badge-";
+  var BT = "y7nt-btn y7nt-btn-";
+
+  function ap(p) {
+    for (var i = 1; i < arguments.length; i++) p.appendChild(arguments[i]);
+    return p;
+  }
+
+  function sa(n, k, v) {
+    n.setAttribute(k, v);
+    return n;
+  }
+
+  function on(n, ev, fn) {
+    n.addEventListener(ev, fn);
+    return n;
+  }
+
   function svgSpan(className, svgHtml) {
     var span = el("span", className);
+    sa(span, "aria-hidden", "true");
     span.innerHTML = svgHtml;
     return span;
   }
@@ -993,10 +1030,10 @@ export function serializeSettingsUiSource(): string {
   function makeBtn(className, iconHtml, labelText) {
     var btn = el("button", className);
     btn.type = "button";
-    btn.setAttribute("type", "button");
-    if (iconHtml) btn.appendChild(svgSpan("", iconHtml));
+    sa(btn, "type", "button");
+    if (iconHtml) ap(btn, svgSpan("", iconHtml));
     var labelEl = el("span", "", labelText || "");
-    btn.appendChild(labelEl);
+    ap(btn, labelEl);
     return { btn: btn, label: labelEl };
   }
 
@@ -1005,17 +1042,16 @@ export function serializeSettingsUiSource(): string {
     var main = el("div", "y7nt-banner-main");
     var iconWrap = svgSpan("", iconHtml);
     var msgEl = el("span", "");
-    main.appendChild(iconWrap);
-    main.appendChild(msgEl);
-    bar.appendChild(main);
+    ap(main, iconWrap, msgEl);
+    ap(bar, main);
     return { bar: bar, icon: iconWrap, text: msgEl };
   }
 
   function makeSection(title) {
     var sec = el("div", "y7nt-section");
     var head = el("div", "y7nt-section-head");
-    head.appendChild(el("h3", "y7nt-section-title", title));
-    sec.appendChild(head);
+    ap(head, el("h3", "y7nt-section-title", title));
+    ap(sec, head);
     return sec;
   }
 
@@ -1047,8 +1083,8 @@ export function serializeSettingsUiSource(): string {
 
   function extractPerfPlugins(perf) {
     if (!perf || typeof perf !== "object") return [];
-    if (Array.isArray(perf.plugins)) return perf.plugins;
-    if (Array.isArray(perf.pluginTimings)) return perf.pluginTimings;
+    if (isA(perf.plugins)) return perf.plugins;
+    if (isA(perf.pluginTimings)) return perf.pluginTimings;
     if (perf.pluginTimings && typeof perf.pluginTimings === "object") {
       return Object.keys(perf.pluginTimings).map(function (k) {
         var rec = perf.pluginTimings[k] || {};
@@ -1081,7 +1117,7 @@ export function serializeSettingsUiSource(): string {
 
   function formatAuthorsText(raw) {
     if (typeof raw === "string") return raw.trim();
-    if (!Array.isArray(raw)) return "";
+    if (!isA(raw)) return "";
     var names = [];
     for (var i = 0; i < raw.length; i++) {
       var item = raw[i];
@@ -1096,7 +1132,7 @@ export function serializeSettingsUiSource(): string {
   function stripSensitiveKeys(val) {
     var blocked = /(?:token|secret|password|cookie|authorization|uin|uid|account|qqnum|selfid)/i;
     if (val === null || val === undefined || typeof val !== "object") return val;
-    if (Array.isArray(val)) return val.map(stripSensitiveKeys);
+    if (isA(val)) return val.map(stripSensitiveKeys);
     var out = {};
     var keys = Object.keys(val);
     for (var i = 0; i < keys.length; i++) {
@@ -1116,7 +1152,7 @@ export function serializeSettingsUiSource(): string {
     for (var i = 0; i < arr.length; i++) {
       if (arr[i] && arr[i].slug) perfMap[arr[i].slug] = arr[i];
     }
-    var plugins = (Array.isArray(store.plugins) ? store.plugins : []).map(function (p) {
+    var plugins = (isA(store.plugins) ? store.plugins : []).map(function (p) {
       var lat = perfMap[p.slug] || null;
       return {
         slug: p.slug,
@@ -1126,9 +1162,9 @@ export function serializeSettingsUiSource(): string {
         disabled: Boolean(p.disabled),
         pendingDelete: Boolean(p.pendingDelete),
         incompatible: Boolean(p.incompatible),
-        calls: lat ? (lat.calls !== undefined ? lat.calls : (lat.count || 0)) : 0,
-        avgMs: lat ? (lat.avgMs !== undefined ? lat.avgMs : lat.meanMs) : null,
-        maxMs: lat ? (lat.maxMs !== undefined ? lat.maxMs : lat.peakMs) : null,
+        calls: lat ? (lat.calls ?? lat.count ?? 0) : 0,
+        avgMs: lat ? (lat.avgMs ?? lat.meanMs) : null,
+        maxMs: lat ? (lat.maxMs ?? lat.peakMs) : null,
         slowCalls: lat && typeof lat.slowCalls === "number" ? lat.slowCalls : 0,
         throttled: Boolean(lat && (lat.throttled || lat.isolated)),
       };
@@ -1139,19 +1175,19 @@ export function serializeSettingsUiSource(): string {
       exportedAt: new Date().toISOString(),
       y7ntVersion: state.y7ntVersion || Y7NT_VERSION,
       mode: state.mode || "gui",
-      securityProfile: state.securityProfile !== undefined ? state.securityProfile : (cfg.securityProfile || "safe"),
+      securityProfile: state.securityProfile ?? cfg.securityProfile ?? "safe",
       versions: {
         electron: v.electron || null,
         chrome: v.chrome || null,
         node: v.node || null,
       },
-      preloadBundleBytes: typeof perf.preloadBundleBytes === "number" ? perf.preloadBundleBytes : (typeof perf.preloadSizeBytes === "number" ? perf.preloadSizeBytes : null),
-      settingsUiLazy: perf.settingsUiLazy !== undefined ? Boolean(perf.settingsUiLazy) : Boolean(__bootMeta && __bootMeta.settingsUiLazy),
+      preloadBundleBytes: perf.preloadBundleBytes ?? perf.preloadSizeBytes ?? null,
+      settingsUiLazy: Boolean(perf.settingsUiLazy ?? (__bootMeta && __bootMeta.settingsUiLazy)),
       settingsUiBytes: typeof perf.settingsUiBytes === "number" ? perf.settingsUiBytes : null,
       eventLoopLag: lag ? {
-        p50: lag.p50 !== undefined ? lag.p50 : lag.p50Ms,
-        p95: lag.p95 !== undefined ? lag.p95 : lag.p95Ms,
-        max: lag.max !== undefined ? lag.max : lag.maxMs,
+        p50: lag.p50 ?? lag.p50Ms,
+        p95: lag.p95 ?? lag.p95Ms,
+        max: lag.max ?? lag.maxMs,
       } : null,
       routerActive: Boolean(state.routerUrl),
       milkyLoaded: Boolean(state.milkyLoaded),
@@ -1177,7 +1213,7 @@ export function serializeSettingsUiSource(): string {
       ta.value = text;
       ta.style.position = "fixed";
       ta.style.opacity = "0";
-      document.body.appendChild(ta);
+      ap(document.body, ta);
       ta.select();
       var ok = typeof document.execCommand === "function" ? document.execCommand("copy") : false;
       ta.remove();
@@ -1201,7 +1237,14 @@ export function serializeSettingsUiSource(): string {
       errorMsg: "",
       marketEntries: [],
       marketUpdates: [],
-      marketSettings: { autoCheckUpdates: true, mirrorPrefix: "" },
+      marketSettings: {
+        autoCheckUpdates: true,
+        mirrorPreset: "direct",
+        mirrorPrefix: "",
+        autoFallbackMirror: true,
+      },
+      marketActiveMirror: "",
+      marketFallbackUsed: false,
       marketLoaded: false,
       marketError: "",
       marketLoading: false,
@@ -1243,7 +1286,7 @@ export function serializeSettingsUiSource(): string {
       return api.getState().then(function (state) {
         if (!state) return;
         store.state = state;
-        store.plugins = Array.isArray(state.plugins) ? state.plugins.slice() : [];
+        store.plugins = isA(state.plugins) ? state.plugins.slice() : [];
         if (state.perf) {
           store.perf = state.perf;
           notify();
@@ -1268,13 +1311,13 @@ export function serializeSettingsUiSource(): string {
     function applyConfigPatch(patch, switchEl, prevActive, restartHint) {
       var api = __root.y7nt && __root.y7nt.settings;
       if (!api || typeof api.updateConfig !== "function") {
-        safeToggleAttr(switchEl, "is-active", prevActive);
+        safeToggleAttr(switchEl, ACT, prevActive);
         showNotice("当前环境不支持在线修改配置（updateConfig 不可用）", "danger");
         return;
       }
       Promise.resolve(api.updateConfig(patch)).then(function (res) {
         if (res && res.ok === false) {
-          safeToggleAttr(switchEl, "is-active", prevActive);
+          safeToggleAttr(switchEl, ACT, prevActive);
           showNotice("保存失败: " + (res.error || "未知错误"), "danger");
           return;
         }
@@ -1285,7 +1328,7 @@ export function serializeSettingsUiSource(): string {
         }
         void refreshState();
       }).catch(function (err) {
-        safeToggleAttr(switchEl, "is-active", prevActive);
+        safeToggleAttr(switchEl, ACT, prevActive);
         showNotice("保存失败: " + (err && err.message ? err.message : String(err)), "danger");
       });
     }
@@ -1333,7 +1376,7 @@ export function serializeSettingsUiSource(): string {
           showNotice("安装失败: " + ((res && res.error) || "无效插件包"), "danger");
         }
       }).catch(function (err) {
-        showNotice("安装失败: " + (err && err.message ? err.message : String(err)), "danger");
+        fail("安装失败", err);
       });
     }
 
@@ -1345,9 +1388,9 @@ export function serializeSettingsUiSource(): string {
         if (p && p.slug === res.slug) { installed = p; break; }
       }
       var perms =
-        (installed && Array.isArray(installed.missingPermissions) && installed.missingPermissions.length > 0 && installed.missingPermissions) ||
-        (installed && Array.isArray(installed.requestedPermissions) && installed.requestedPermissions) ||
-        (Array.isArray(res.requiredPermissions) ? res.requiredPermissions : []);
+        (installed && isA(installed.missingPermissions) && installed.missingPermissions.length > 0 && installed.missingPermissions) ||
+        (installed && isA(installed.requestedPermissions) && installed.requestedPermissions) ||
+        (isA(res.requiredPermissions) ? res.requiredPermissions : []);
       var needs =
         Boolean(res.requiresApproval) ||
         Boolean(installed && (installed.permissionStatus === "pending-approval" || installed.permissionStatus === "pending-reapproval"));
@@ -1375,7 +1418,7 @@ export function serializeSettingsUiSource(): string {
         }
         return res;
       }).catch(function (err) {
-        showNotice("授权失败: " + (err && err.message ? err.message : String(err)), "danger");
+        fail("授权失败", err);
         return { ok: false };
       });
     }
@@ -1392,7 +1435,7 @@ export function serializeSettingsUiSource(): string {
         }
         return res;
       }).catch(function (err) {
-        showNotice("撤销失败: " + (err && err.message ? err.message : String(err)), "danger");
+        fail("撤销失败", err);
         return { ok: false };
       });
     }
@@ -1407,7 +1450,7 @@ export function serializeSettingsUiSource(): string {
         }
         return res;
       }).catch(function (err) {
-        showNotice("停用冲突插件失败: " + (err && err.message ? err.message : String(err)), "danger");
+        fail("停用冲突插件失败", err);
         return { ok: false };
       });
     }
@@ -1422,7 +1465,7 @@ export function serializeSettingsUiSource(): string {
         void refreshState();
         return res;
       }).catch(function (err) {
-        showNotice("保存配置失败: " + (err && err.message ? err.message : String(err)), "danger");
+        fail("保存配置失败", err);
         return { ok: false };
       });
     }
@@ -1439,7 +1482,10 @@ export function serializeSettingsUiSource(): string {
           store.marketError = (res && res.error) || "market-unavailable";
           store.marketEntries = [];
         } else {
-          store.marketEntries = Array.isArray(res.entries) ? res.entries : (Array.isArray(res.plugins) ? res.plugins : (Array.isArray(res) ? res : []));
+          store.marketEntries = isA(res.entries) ? res.entries : (isA(res.plugins) ? res.plugins : (isA(res) ? res : []));
+          var om = res.official || {};
+          store.marketActiveMirror = res.usedMirror || om.usedMirror || "";
+          store.marketFallbackUsed = Boolean(res.fallbackUsed || om.fallbackUsed);
           store.marketLoaded = true;
         }
         notify();
@@ -1450,14 +1496,21 @@ export function serializeSettingsUiSource(): string {
       });
     }
 
+    function normalizeMarketSettingsObj(s) {
+      var prev = store.marketSettings;
+      var mp = typeof s.mirrorPrefix === "string" ? s.mirrorPrefix : prev.mirrorPrefix;
+      return {
+        autoCheckUpdates: s.autoCheckUpdates !== undefined ? Boolean(s.autoCheckUpdates) : prev.autoCheckUpdates !== false,
+        mirrorPreset: s.mirrorPreset || (typeof s.mirrorPrefix === "string" ? inferMirrorPreset(mp) : prev.mirrorPreset) || "direct",
+        mirrorPrefix: mp || "",
+        autoFallbackMirror: s.autoFallbackMirror !== undefined ? Boolean(s.autoFallbackMirror) : prev.autoFallbackMirror !== false,
+      };
+    }
+
     function loadMarketSettings() {
       return invokeBridge("market", "getSettings", "y7nt:market:getSettings").then(function (res) {
         if (res && res.ok !== false) {
-          var s = res.settings || res;
-          store.marketSettings = {
-            autoCheckUpdates: s.autoCheckUpdates !== false,
-            mirrorPrefix: typeof s.mirrorPrefix === "string" ? s.mirrorPrefix : "",
-          };
+          store.marketSettings = normalizeMarketSettingsObj(res.settings || res);
           notify();
         }
       }).catch(function () {});
@@ -1466,11 +1519,7 @@ export function serializeSettingsUiSource(): string {
     function saveMarketSettings(patch) {
       return invokeBridge("market", "setSettings", "y7nt:market:setSettings", patch).then(function (res) {
         if (res && res.ok !== false) {
-          var s = res.settings || patch;
-          store.marketSettings = {
-            autoCheckUpdates: s.autoCheckUpdates !== undefined ? Boolean(s.autoCheckUpdates) : store.marketSettings.autoCheckUpdates,
-            mirrorPrefix: typeof s.mirrorPrefix === "string" ? s.mirrorPrefix : store.marketSettings.mirrorPrefix,
-          };
+          store.marketSettings = normalizeMarketSettingsObj(res.settings || patch);
           showNotice("商店设置已保存", "info");
         } else {
           showNotice("保存商店设置失败: " + ((res && res.error) || "未知错误"), "danger");
@@ -1484,12 +1533,12 @@ export function serializeSettingsUiSource(): string {
     function checkMarketUpdates(force) {
       return invokeBridge("market", "checkUpdates", "y7nt:market:checkUpdates", { force: Boolean(force) }).then(function (res) {
         if (res && res.ok !== false) {
-          store.marketUpdates = Array.isArray(res.updates) ? res.updates : (Array.isArray(res) ? res : []);
+          store.marketUpdates = isA(res.updates) ? res.updates : (isA(res) ? res : []);
           if (force) {
             showNotice(
               store.marketUpdates.length > 0
-                ? "发现 " + store.marketUpdates.length + " 个官方插件可更新"
-                : "所有官方插件均为最新版本",
+                ? "发现 " + store.marketUpdates.length + " 个官方仓库插件可更新"
+                : "所有官方仓库插件均为最新版本",
               "info",
             );
           }
@@ -1498,20 +1547,24 @@ export function serializeSettingsUiSource(): string {
       }).catch(function () {});
     }
 
+    function fail(prefix, e) { showNotice(prefix + ": " + (e && e.message ? e.message : String(e)), "danger"); }
+
     function installFromMarket(entry) {
-      return invokeBridge("market", "install", "y7nt:market:install", entry).then(function (res) {
+      var targetId = entry && typeof entry.id === "string" ? entry.id : String(entry || "");
+      return invokeBridge("market", "install", "y7nt:market:install", targetId).then(function (res) {
         if (res && res.ok) {
-          var installedId = res.id || res.slug || entry.id;
+          var installedId = res.id || res.slug || targetId;
           store.pendingRestartSlugs.add(installedId);
-          showRestartBanner("已从商店安装 " + (entry.name || installedId) + "，重启 QQ 后生效");
+          showRestartBanner("已从商店安装 " + ((entry && entry.name) || installedId) + "，重启 QQ 后生效");
+          var entryTier = entry && (entry.tier === "elevated" || entry.tier === "kernel") ? entry.tier : undefined;
           void refreshState().then(function () {
             maybePromptApprovalAfterInstall({
               slug: installedId,
-              name: entry.name || installedId,
-              version: res.version || entry.version,
-              requiresApproval: res.requiresApproval || (entry.tier && entry.tier !== "safe"),
-              permissionTier: res.permissionTier || entry.tier,
-              requiredPermissions: res.requiredPermissions || entry.permissions,
+              name: (entry && entry.name) || installedId,
+              version: res.version || (entry && entry.version),
+              requiresApproval: Boolean(res.requiresApproval || entryTier),
+              permissionTier: res.permissionTier || entryTier,
+              requiredPermissions: res.requiredPermissions || (entry && entry.permissions),
               addedPermissions: res.addedPermissions,
             });
           });
@@ -1521,7 +1574,7 @@ export function serializeSettingsUiSource(): string {
         }
         return res;
       }).catch(function (err) {
-        showNotice("安装失败: " + (err && err.message ? err.message : String(err)), "danger");
+        fail("安装失败", err);
         return { ok: false };
       });
     }
@@ -1543,7 +1596,7 @@ export function serializeSettingsUiSource(): string {
           showNotice("删除失败: " + ((res && res.error) || "未知错误"), "danger");
         }
       }).catch(function (err) {
-        showNotice("删除失败: " + (err && err.message ? err.message : String(err)), "danger");
+        fail("删除失败", err);
       });
     }
 
@@ -1641,36 +1694,29 @@ export function serializeSettingsUiSource(): string {
     var logoBox = el("div", "y7nt-hero-logo");
     logoBox.innerHTML = Y7NT_LOGO_SVG;
     var heroText = el("div");
-    heroText.appendChild(el("div", "y7nt-hero-title", "Y7NT 信息"));
-    heroText.appendChild(el("div", "y7nt-hero-sub", "Electron 40+ 宿主 · 零二进制补丁"));
-    heroLeft.appendChild(logoBox);
-    heroLeft.appendChild(heroText);
-    heroTop.appendChild(heroLeft);
-    hero.appendChild(heroTop);
+    ap(heroText, el("div", "y7nt-hero-title", "Y7NT 信息"), el("div", "y7nt-hero-sub", "Electron 40+ 宿主 · 零二进制补丁"));
+    ap(heroLeft, logoBox, heroText);
+    ap(heroTop, heroLeft);
+    ap(hero, heroTop);
 
     var heroPills = el("div", "y7nt-pill-row");
-    var versionPill = el("span", "y7nt-badge y7nt-badge-brand y7nt-badge-mono", "v" + Y7NT_VERSION);
+    var versionPill = el("span", BG + "brand y7nt-badge-mono", "v" + Y7NT_VERSION);
     var securityPill = el("span", "y7nt-badge");
     securityPill.style.display = "none";
-    var kernelWarnPill = el("span", "y7nt-badge y7nt-badge-danger y7nt-badge-shield");
+    var kernelWarnPill = el("span", BG + "danger y7nt-badge-shield");
     kernelWarnPill.style.display = "none";
     kernelWarnPill.innerHTML = WARNING_SVG;
-    kernelWarnPill.appendChild(el("span", "", "内核权限已授权"));
+    ap(kernelWarnPill, el("span", "", "内核权限已授权"));
     var wrapperPill = el("span", "y7nt-badge", "wrapper: ...");
     var milkyPill = el("span", "y7nt-badge", "OneBot v11: 推荐");
-    heroPills.appendChild(versionPill);
-    heroPills.appendChild(securityPill);
-    heroPills.appendChild(kernelWarnPill);
-    heroPills.appendChild(wrapperPill);
-    heroPills.appendChild(milkyPill);
-    hero.appendChild(heroPills);
-    root.appendChild(hero);
+    ap(heroPills, versionPill, securityPill, kernelWarnPill, wrapperPill, milkyPill);
+    ap(hero, heroPills);
+    ap(root, hero);
 
     // 2. Banners
     var restartBanner = makeBanner("", WARNING_SVG);
     var noticeBanner = makeBanner("y7nt-banner-info", INFO_SVG);
-    root.appendChild(restartBanner.bar);
-    root.appendChild(noticeBanner.bar);
+    ap(root, restartBanner.bar, noticeBanner.bar);
 
     // 3. Telemetry Ledger (2-column hairline grid)
     var telemetrySec = makeSection("遥测概览");
@@ -1678,42 +1724,35 @@ export function serializeSettingsUiSource(): string {
 
     var lagCell = el("div", "y7nt-telemetry-cell");
     var lagLabel = el("div", "y7nt-perf-label");
-    lagLabel.appendChild(el("span", "", "Event-Loop Lag"));
-    lagLabel.appendChild(el("span", "", "p50 / p95 / max"));
+    ap(lagLabel, el("span", "", "Event-Loop Lag"), el("span", "", "p50 / p95 / max"));
     var lagVal = el("div", "y7nt-perf-value", "暂无采样数据");
-    lagCell.appendChild(lagLabel);
-    lagCell.appendChild(lagVal);
+    ap(lagCell, lagLabel, lagVal);
 
     var preloadCell = el("div", "y7nt-telemetry-cell");
-    preloadCell.appendChild(el("div", "y7nt-perf-label", "Preload Bundle Size"));
+    ap(preloadCell, el("div", "y7nt-perf-label", "Preload Bundle Size"));
     var preloadVal = el("div", "y7nt-perf-value", "暂无采样数据");
-    preloadCell.appendChild(preloadVal);
+    ap(preloadCell, preloadVal);
 
     var lazyCell = el("div", "y7nt-telemetry-cell");
-    lazyCell.appendChild(el("div", "y7nt-perf-label", "Settings UI Lazy"));
+    ap(lazyCell, el("div", "y7nt-perf-label", "Settings UI Lazy"));
     var lazyVal = el("div", "y7nt-perf-value", (__bootMeta && __bootMeta.settingsUiLazy) ? "已启用（按需加载）" : "内联模式");
-    lazyCell.appendChild(lazyVal);
+    ap(lazyCell, lazyVal);
 
     var routerCell = el("div", "y7nt-telemetry-cell");
-    routerCell.appendChild(el("div", "y7nt-perf-label", "Local Router"));
+    ap(routerCell, el("div", "y7nt-perf-label", "Local Router"));
     var routerVal = el("div", "y7nt-perf-value", "未启动");
     var routerRow = el("div", "y7nt-router-row");
-    var tokenMask = el("span", "y7nt-badge y7nt-badge-mono", "Token: 无");
-    var copyToken = makeBtn("y7nt-btn y7nt-btn-sm", COPY_SVG, "复制 Token");
-    copyToken.btn.addEventListener("click", function () {
+    var tokenMask = el("span", BG + "mono", "Token: 无");
+    var copyToken = makeBtn(BT + "sm", COPY_SVG, "复制 Token");
+    on(copyToken.btn, "click", function () {
       ctrl.copyRouterToken(copyToken.label);
     });
-    routerRow.appendChild(tokenMask);
-    routerRow.appendChild(copyToken.btn);
-    routerCell.appendChild(routerVal);
-    routerCell.appendChild(routerRow);
+    ap(routerRow, tokenMask, copyToken.btn);
+    ap(routerCell, routerVal, routerRow);
 
-    telemetryGrid.appendChild(lagCell);
-    telemetryGrid.appendChild(preloadCell);
-    telemetryGrid.appendChild(lazyCell);
-    telemetryGrid.appendChild(routerCell);
-    telemetrySec.appendChild(telemetryGrid);
-    root.appendChild(telemetrySec);
+    ap(telemetryGrid, lagCell, preloadCell, lazyCell, routerCell);
+    ap(telemetrySec, telemetryGrid);
+    ap(root, telemetrySec);
 
     // 4. Runtime Details Card
     var metaSec = makeSection("运行时详情");
@@ -1722,9 +1761,8 @@ export function serializeSettingsUiSource(): string {
 
     function makeMetaRow(label, valueNode) {
       var row = el("div", "y7nt-meta-row");
-      row.appendChild(el("span", "y7nt-meta-key", label));
-      row.appendChild(valueNode);
-      metaList.appendChild(row);
+      ap(row, el("span", "y7nt-meta-key", label), valueNode);
+      ap(metaList, row);
     }
 
     var verVal = el("span", "y7nt-kv-val", "Y7NT v" + Y7NT_VERSION);
@@ -1739,19 +1777,18 @@ export function serializeSettingsUiSource(): string {
     var milkyVal = el("span", "y7nt-kv-val", "OneBot v11 (y7nt-bot-onebot11) · Milky 可选兼容");
     makeMetaRow("推荐 Bot 协议", milkyVal);
 
-    metaCard.appendChild(metaList);
-    metaSec.appendChild(metaCard);
-    root.appendChild(metaSec);
+    ap(metaCard, metaList);
+    ap(metaSec, metaCard);
+    ap(root, metaSec);
 
     // 4b. Permissions Ledger Section
     var permSec = makeSection("权限管理");
     var permCard = el("div", "y7nt-card");
     var permList = el("div", "y7nt-meta-list");
-    var permEmpty = el("div", "y7nt-empty", "暂无已授权的扩展或内核权限（全部插件运行在安全沙箱）");
-    permCard.appendChild(permList);
-    permCard.appendChild(permEmpty);
-    permSec.appendChild(permCard);
-    root.appendChild(permSec);
+    var permEmpty = el("div", "y7nt-empty", "当前没有已授予扩展或内核权限的插件（LLQQNT v4 第三方插件不受 Manifest vNext 权限沙箱限制）");
+    ap(permCard, permList, permEmpty);
+    ap(permSec, permCard);
+    ap(root, permSec);
 
     // 5. Per-Plugin Latency Table
     var perfSec = makeSection("插件延迟排行");
@@ -1760,21 +1797,16 @@ export function serializeSettingsUiSource(): string {
     var perfTable = el("table", "y7nt-perf-table");
     var perfThead = el("thead");
     var perfHeadRow = el("tr");
-    perfHeadRow.appendChild(el("th", "", "插件"));
-    perfHeadRow.appendChild(el("th", "num", "调用"));
-    perfHeadRow.appendChild(el("th", "num", "平均 ms"));
-    perfHeadRow.appendChild(el("th", "num", "峰值 ms"));
-    perfHeadRow.appendChild(el("th", "", "状态"));
-    perfThead.appendChild(perfHeadRow);
-    perfTable.appendChild(perfThead);
+    ap(perfHeadRow, el("th", "", "插件"), el("th", "num", "调用"), el("th", "num", "平均 ms"), el("th", "num", "峰值 ms"), el("th", "", "状态"));
+    ap(perfThead, perfHeadRow);
+    ap(perfTable, perfThead);
     var perfTbody = el("tbody");
-    perfTable.appendChild(perfTbody);
-    perfTableWrap.appendChild(perfTable);
+    ap(perfTable, perfTbody);
+    ap(perfTableWrap, perfTable);
     var perfEmpty = el("div", "y7nt-empty", "暂无采样数据");
-    perfCard.appendChild(perfTableWrap);
-    perfCard.appendChild(perfEmpty);
-    perfSec.appendChild(perfCard);
-    root.appendChild(perfSec);
+    ap(perfCard, perfTableWrap, perfEmpty);
+    ap(perfSec, perfCard);
+    ap(root, perfSec);
 
     // 6. Security & Performance Policy
     var policySec = makeSection("性能与安全策略");
@@ -1784,20 +1816,18 @@ export function serializeSettingsUiSource(): string {
     function makePolicyRow(title, desc, key, buildPatch, restartHint, defaultVal) {
       var row = el("div", "y7nt-policy-row");
       var text = el("div", "y7nt-policy-text");
-      text.appendChild(el("div", "y7nt-policy-title", title));
-      text.appendChild(el("div", "y7nt-policy-desc", desc));
+      ap(text, el("div", "y7nt-policy-title", title), el("div", "y7nt-policy-desc", desc));
       var sw = el("setting-switch");
-      sw.setAttribute("data-config-key", key);
-      safeToggleAttr(sw, "is-active", Boolean(defaultVal));
-      sw.addEventListener("click", function () {
-        var prev = sw.hasAttribute("is-active");
+      sa(sw, "data-config-key", key);
+      safeToggleAttr(sw, ACT, Boolean(defaultVal));
+      on(sw, "click", function () {
+        var prev = sw.hasAttribute(ACT);
         var next = !prev;
-        safeToggleAttr(sw, "is-active", next);
+        safeToggleAttr(sw, ACT, next);
         ctrl.applyConfigPatch(buildPatch(next), sw, prev, restartHint);
       });
-      row.appendChild(text);
-      row.appendChild(sw);
-      policyList.appendChild(row);
+      ap(row, text, sw);
+      ap(policyList, row);
       return sw;
     }
 
@@ -1834,9 +1864,9 @@ export function serializeSettingsUiSource(): string {
       false,
     );
 
-    policyCard.appendChild(policyList);
-    policySec.appendChild(policyCard);
-    root.appendChild(policySec);
+    ap(policyCard, policyList);
+    ap(policySec, policyCard);
+    ap(root, policySec);
 
     // 7. Quick Actions Bar
     var actionsStrip = el("div", "y7nt-actions-strip");
@@ -1846,18 +1876,14 @@ export function serializeSettingsUiSource(): string {
     var openLog = makeBtn("y7nt-btn", LOG_SVG, "启动日志");
     var exportDiag = makeBtn("y7nt-btn", COPY_SVG, "复制诊断信息");
     var refresh = makeBtn("y7nt-btn", REFRESH_SVG, "刷新");
-    openPlugins.btn.addEventListener("click", function () { ctrl.openPath("plugins"); });
-    openData.btn.addEventListener("click", function () { ctrl.openPath("data"); });
-    openLog.btn.addEventListener("click", function () { ctrl.openPath("bootLog"); });
-    exportDiag.btn.addEventListener("click", function () { ctrl.copyDiagnostics(); });
-    refresh.btn.addEventListener("click", function () { void ctrl.refreshState(); });
-    leftActions.appendChild(openPlugins.btn);
-    leftActions.appendChild(openData.btn);
-    leftActions.appendChild(openLog.btn);
-    leftActions.appendChild(exportDiag.btn);
-    actionsStrip.appendChild(leftActions);
-    actionsStrip.appendChild(refresh.btn);
-    root.appendChild(actionsStrip);
+    on(openPlugins.btn, "click", function () { ctrl.openPath("plugins"); });
+    on(openData.btn, "click", function () { ctrl.openPath("data"); });
+    on(openLog.btn, "click", function () { ctrl.openPath("bootLog"); });
+    on(exportDiag.btn, "click", function () { ctrl.copyDiagnostics(); });
+    on(refresh.btn, "click", function () { void ctrl.refreshState(); });
+    ap(leftActions, openPlugins.btn, openData.btn, openLog.btn, exportDiag.btn);
+    ap(actionsStrip, leftActions, refresh.btn);
+    ap(root, actionsStrip);
 
     function renderPerf(perf) {
       perfTbody.textContent = "";
@@ -1909,22 +1935,21 @@ export function serializeSettingsUiSource(): string {
       for (var i = 0; i < rawPlugins.length; i++) {
         var row = rawPlugins[i] || {};
         var tr = el("tr");
-        tr.appendChild(el("td", "y7nt-kv-val", row.slug || row.name || "unknown"));
+        ap(tr, el("td", "y7nt-kv-val", row.slug || row.name || "unknown"));
         var calls = typeof row.calls === "number" ? row.calls : (typeof row.count === "number" ? row.count : 0);
-        tr.appendChild(el("td", "num", String(calls)));
+        ap(tr, el("td", "num", String(calls)));
         var avg = row.avgMs !== undefined ? row.avgMs : row.meanMs;
         var peak = row.maxMs !== undefined ? row.maxMs : row.peakMs;
-        tr.appendChild(el("td", "num", formatMs(avg)));
-        tr.appendChild(el("td", "num", formatMs(peak)));
+        ap(tr, el("td", "num", formatMs(avg)), el("td", "num", formatMs(peak)));
         var statusTd = el("td");
         var isThrottled = Boolean(row.throttled || row.isolated);
-        statusTd.appendChild(el(
+        ap(statusTd, el(
           "span",
           "y7nt-badge " + (isThrottled ? "y7nt-badge-danger" : "y7nt-badge-ok"),
           isThrottled ? "已熔断" : (row.status || "正常"),
         ));
-        tr.appendChild(statusTd);
-        perfTbody.appendChild(tr);
+        ap(tr, statusTd);
+        ap(perfTbody, tr);
       }
     }
 
@@ -1945,24 +1970,24 @@ export function serializeSettingsUiSource(): string {
           " · Chromium " + (v.chrome || "?") +
           " · Node " + (v.node || "?");
         profileLink.textContent = state.profile || "";
-        profileLink.setAttribute("data-value", "profile");
+        sa(profileLink, "data-value", "profile");
 
         var securityProfile = state.securityProfile !== undefined ? state.securityProfile : cfg.securityProfile;
         var isSafeMode = securityProfile === "safe";
         if (isSafeMode) {
           securityPill.style.display = "inline-flex";
-          securityPill.className = "y7nt-badge y7nt-badge-ok y7nt-badge-shield";
+          securityPill.className = BG + "ok y7nt-badge-shield";
           securityPill.textContent = "";
           securityPill.innerHTML = SHIELD_SVG;
-          securityPill.appendChild(el("span", "", "安全模式 · 零内核触碰"));
+          ap(securityPill, el("span", "", "安全模式 · 零内核触碰"));
           wrapperPill.style.display = "none";
           wrapperPill.textContent = "";
         } else if (securityProfile === "bot") {
           securityPill.style.display = "inline-flex";
-          securityPill.className = "y7nt-badge y7nt-badge-brand y7nt-badge-shield";
+          securityPill.className = BG + "brand y7nt-badge-shield";
           securityPill.textContent = "";
           securityPill.innerHTML = BOT_SVG;
-          securityPill.appendChild(el("span", "", "内核/Bot 模式"));
+          ap(securityPill, el("span", "", "内核/Bot 模式"));
           wrapperPill.style.display = "inline-flex";
           wrapperPill.textContent = state.wrapperHooked ? "wrapper: 已挂钩" : "wrapper: 未挂钩";
           wrapperPill.className = "y7nt-badge " + (state.wrapperHooked ? "y7nt-badge-ok" : "y7nt-badge-warn");
@@ -1982,13 +2007,12 @@ export function serializeSettingsUiSource(): string {
         var mVer = state.milkyVersion || "1.3.0";
         if (state.milkyLoaded) {
           milkyPill.textContent = "";
-          milkyPill.className = "y7nt-badge y7nt-badge-ok";
-          milkyPill.appendChild(el("span", "y7nt-live-dot"));
-          milkyPill.appendChild(el("span", "", "OneBot v11 推荐 · Milky v" + mVer));
+          milkyPill.className = BG + "ok";
+          ap(milkyPill, el("span", "y7nt-live-dot"), el("span", "", "OneBot v11 推荐 · Milky v" + mVer));
           milkyVal.textContent = "推荐 OneBot v11 (y7nt-bot-onebot11)；Milky 可选兼容已加载 (" + mCount + " actions)";
         } else if (isSafeMode) {
           milkyPill.textContent = "OneBot v11: 推荐";
-          milkyPill.className = "y7nt-badge y7nt-badge-brand";
+          milkyPill.className = BG + "brand";
           milkyVal.textContent = "推荐 OneBot v11 (y7nt-bot-onebot11) · Milky 可选兼容（安全模式零端口）";
         } else {
           milkyPill.textContent = "OneBot v11: 推荐";
@@ -1997,7 +2021,7 @@ export function serializeSettingsUiSource(): string {
         }
 
         // Render Permissions Ledger
-        var grants = permsObj && Array.isArray(permsObj.grants) ? permsObj.grants : [];
+        var grants = permsObj && isA(permsObj.grants) ? permsObj.grants : [];
         permList.textContent = "";
         if (grants.length === 0) {
           permList.style.display = "none";
@@ -2010,24 +2034,20 @@ export function serializeSettingsUiSource(): string {
               var gRow = el("div", "y7nt-ledger-row");
               var gMain = el("div", "y7nt-ledger-main");
               var gHead = el("div", "y7nt-pill-row");
-              gHead.appendChild(el("strong", "", g.name || g.id));
-              gHead.appendChild(el("span", "y7nt-badge y7nt-badge-mono", "v" + (g.version || "0.0.0")));
-              gHead.appendChild(el("span", tierBadgeClass(g.tier), tierLabel(g.tier)));
+              ap(gHead, el("strong", "", g.name || g.id), el("span", BG + "mono", "v" + (g.version || "0.0.0")), el("span", tierBadgeClass(g.tier), tierLabel(g.tier)));
               var gPerms = el("div", "y7nt-pill-row");
-              var list = Array.isArray(g.granted) ? g.granted : [];
+              var list = isA(g.granted) ? g.granted : [];
               for (var pi = 0; pi < list.length; pi++) {
                 var pm = getPermMeta(list[pi]);
-                gPerms.appendChild(el("span", "y7nt-chip-dep", pm.label + " (" + list[pi] + ")"));
+                ap(gPerms, el("span", "y7nt-chip-dep", pm.label + " (" + list[pi] + ")"));
               }
-              gMain.appendChild(gHead);
-              gMain.appendChild(gPerms);
-              var revBtn = makeBtn("y7nt-btn y7nt-btn-sm y7nt-btn-danger-ghost", "", "撤销");
-              revBtn.btn.addEventListener("click", function () {
+              ap(gMain, gHead, gPerms);
+              var revBtn = makeBtn(BT + "sm y7nt-btn-danger-ghost", "", "撤销");
+              on(revBtn.btn, "click", function () {
                 void ctrl.revokePermissions(g.id);
               });
-              gRow.appendChild(gMain);
-              gRow.appendChild(revBtn.btn);
-              permList.appendChild(gRow);
+              ap(gRow, gMain, revBtn.btn);
+              ap(permList, gRow);
             })(grants[gi]);
           }
         }
@@ -2035,10 +2055,10 @@ export function serializeSettingsUiSource(): string {
         var perfBoostVal = state.perfBoost !== undefined ? state.perfBoost : (cfg.perfBoost !== undefined ? cfg.perfBoost : true);
         var autoThrottleVal = state.autoThrottleSlowPlugins !== undefined ? state.autoThrottleSlowPlugins : (cfg.autoThrottleSlowPlugins !== undefined ? cfg.autoThrottleSlowPlugins : true);
         var cssBoostVal = state.rendererCssBoost !== undefined ? state.rendererCssBoost : (cfg.rendererCssBoost !== undefined ? cfg.rendererCssBoost : false);
-        safeToggleAttr(safeModeSw, "is-active", isSafeMode);
-        safeToggleAttr(perfBoostSw, "is-active", Boolean(perfBoostVal));
-        safeToggleAttr(autoThrottleSw, "is-active", Boolean(autoThrottleVal));
-        safeToggleAttr(cssBoostSw, "is-active", Boolean(cssBoostVal));
+        safeToggleAttr(safeModeSw, ACT, isSafeMode);
+        safeToggleAttr(perfBoostSw, ACT, Boolean(perfBoostVal));
+        safeToggleAttr(autoThrottleSw, ACT, Boolean(autoThrottleVal));
+        safeToggleAttr(cssBoostSw, ACT, Boolean(cssBoostVal));
 
         routerVal.textContent = state.routerUrl || (isSafeMode ? "安全模式（零端口）" : "未启动");
         tokenMask.textContent = state.hasRouterToken ? "Token: ••••••••" : "Token: 无";
@@ -2047,7 +2067,7 @@ export function serializeSettingsUiSource(): string {
     }
 
     ctrl.subscribe(sync);
-    view.appendChild(root);
+    ap(view, root);
     sync();
   }
 
@@ -2062,17 +2082,17 @@ export function serializeSettingsUiSource(): string {
 
     // 1. Header Bar with live stats + primary Install CTA (also drag-and-drop install zone)
     var header = el("div", "y7nt-plugins-header y7nt-dropzone");
-    header.setAttribute("data-dropzone", "plugins");
+    sa(header, "data-dropzone", "plugins");
     var headerMain = el("div", "y7nt-plugins-header-main");
-    headerMain.appendChild(el("div", "y7nt-hero-title", "插件管理"));
+    ap(headerMain, el("div", "y7nt-hero-title", "插件管理"));
     var statStrip = el("div", "y7nt-stat-strip");
 
     function makeStat(label, extraClass) {
       var wrap = el("span", "y7nt-stat" + (extraClass ? " " + extraClass : ""));
-      wrap.appendChild(el("span", "", label + " "));
+      ap(wrap, el("span", "", label + " "));
       var num = el("strong", "", "0");
-      wrap.appendChild(num);
-      statStrip.appendChild(wrap);
+      ap(wrap, num);
+      ap(statStrip, wrap);
       return { wrap: wrap, num: num };
     }
 
@@ -2080,59 +2100,54 @@ export function serializeSettingsUiSource(): string {
     var statEnabled = makeStat("已启用", "y7nt-stat-ok");
     var statDisabled = makeStat("已禁用", "");
     var statPending = makeStat("待重启", "");
-    headerMain.appendChild(statStrip);
+    ap(headerMain, statStrip);
 
     var headerCta = el("div", "y7nt-plugins-header-cta");
-    var installBtnObj = makeBtn("y7nt-btn y7nt-btn-primary", UPLOAD_SVG, "安装本地插件");
+    var installBtnObj = makeBtn(BT + "primary", UPLOAD_SVG, "安装本地插件");
     var fileInput = el("input");
     fileInput.type = "file";
     fileInput.accept = ".zip,.json";
     fileInput.style.display = "none";
-    headerCta.appendChild(installBtnObj.btn);
-    headerCta.appendChild(el("span", "y7nt-plugins-hint", "支持 .zip / manifest.json · 可拖拽至此"));
-    headerCta.appendChild(fileInput);
+    ap(headerCta, installBtnObj.btn, el("span", "y7nt-plugins-hint", "支持 .zip / manifest.json · 可拖拽至此"), fileInput);
 
-    header.appendChild(headerMain);
-    header.appendChild(headerCta);
-    root.appendChild(header);
+    ap(header, headerMain, headerCta);
+    ap(root, header);
 
     // 2. Banners (synced with shared controller)
     var restartBanner = makeBanner("", WARNING_SVG);
     var noticeBanner = makeBanner("y7nt-banner-info", INFO_SVG);
     var conflictBanner = el("div", "y7nt-banner");
-    conflictBanner.setAttribute("data-banner", "conflicts");
+    sa(conflictBanner, "data-banner", "conflicts");
     var conflictMain = el("div", "y7nt-banner-main");
-    conflictMain.appendChild(svgSpan("", WARNING_SVG));
+    ap(conflictMain, svgSpan("", WARNING_SVG));
     var conflictText = el("span", "", "");
-    conflictMain.appendChild(conflictText);
-    var conflictBtn = makeBtn("y7nt-btn y7nt-btn-sm", "", "一键停用旧插件");
-    var activeConflictVnextId = "";
-    conflictBtn.btn.addEventListener("click", function () {
-      if (activeConflictVnextId) void ctrl.disableConflicts(activeConflictVnextId);
+    ap(conflictMain, conflictText);
+    var conflictBtn = makeBtn(BT + "sm", "", "一键停用旧插件");
+    var activeConflictVnextIds = [];
+    on(conflictBtn.btn, "click", function () {
+      for (var ci = 0; ci < activeConflictVnextIds.length; ci++) {
+        void ctrl.disableConflicts(activeConflictVnextIds[ci]);
+      }
     });
-    conflictBanner.appendChild(conflictMain);
-    conflictBanner.appendChild(conflictBtn.btn);
-    root.appendChild(restartBanner.bar);
-    root.appendChild(conflictBanner);
-    root.appendChild(noticeBanner.bar);
+    ap(conflictBanner, conflictMain, conflictBtn.btn);
+    ap(root, restartBanner.bar, conflictBanner, noticeBanner.bar);
 
     var expandedConfigs = new Set();
 
     // 3. Search & Segmented Filter Toolbar
     var toolbar = el("div", "y7nt-toolbar");
     var searchBox = el("div", "y7nt-search-box");
-    searchBox.appendChild(svgSpan("y7nt-search-icon", SEARCH_SVG));
+    ap(searchBox, svgSpan("y7nt-search-icon", SEARCH_SVG));
     var searchInput = el("input", "y7nt-search-input");
     searchInput.type = "search";
-    searchInput.setAttribute("placeholder", "搜索插件名称、slug 或描述...");
-    searchInput.setAttribute("aria-label", "搜索插件");
+    sa(searchInput, "placeholder", "搜索插件名称、slug 或描述...");
+    sa(searchInput, "aria-label", "搜索插件");
     var searchClear = el("button", "y7nt-search-clear");
     searchClear.type = "button";
-    searchClear.setAttribute("type", "button");
-    searchClear.setAttribute("aria-label", "清空搜索");
+    sa(searchClear, "type", "button");
+    sa(searchClear, "aria-label", "清空搜索");
     searchClear.innerHTML = CLEAR_SVG;
-    searchBox.appendChild(searchInput);
-    searchBox.appendChild(searchClear);
+    ap(searchBox, searchInput, searchClear);
 
     var filterBar = el("div", "y7nt-filter-bar");
     var filterDefs = [
@@ -2147,68 +2162,62 @@ export function serializeSettingsUiSource(): string {
       (function (key, label) {
         var pill = el("button", "y7nt-filter-pill");
         pill.type = "button";
-        pill.setAttribute("type", "button");
-        pill.setAttribute("data-filter", key);
-        pill.setAttribute("aria-pressed", key === filterMode ? "true" : "false");
-        if (key === filterMode) pill.classList.add("is-active");
-        pill.appendChild(el("span", "", label));
+        sa(pill, "type", "button");
+        sa(pill, "data-filter", key);
+        sa(pill, "aria-pressed", key === filterMode ? "true" : "false");
+        if (key === filterMode) pill.classList.add(ACT);
+        ap(pill, el("span", "", label));
         var countEl = el("span", "y7nt-filter-count", "0");
-        pill.appendChild(countEl);
-        pill.addEventListener("click", function () {
+        ap(pill, countEl);
+        on(pill, "click", function () {
           filterMode = key;
           syncFilterPills();
           renderList();
         });
-        filterBar.appendChild(pill);
+        ap(filterBar, pill);
         filterButtons[key] = { pill: pill, count: countEl };
       })(filterDefs[fi][0], filterDefs[fi][1]);
     }
 
-    toolbar.appendChild(searchBox);
-    toolbar.appendChild(filterBar);
-    root.appendChild(toolbar);
+    ap(toolbar, searchBox, filterBar);
+    ap(root, toolbar);
 
     // 4. Plugin Card List
     var listEl = el("div", "y7nt-plugin-list");
-    root.appendChild(listEl);
+    ap(root, listEl);
 
     // 5. Refined Delete Confirmation Modal
     var deleteModal = el("setting-modal");
-    deleteModal.setAttribute("data-title", "删除插件");
+    sa(deleteModal, "data-title", "删除插件");
     var modalBody = el("div", "y7nt-modal-body");
-    modalBody.appendChild(el("div", "", "确定要标记删除以下插件？重启 QQ 后生效。"));
+    ap(modalBody, el("div", "", "确定要标记删除以下插件？重启 QQ 后生效。"));
     var modalTarget = el("div", "y7nt-modal-target");
     var modalTargetName = el("strong", "", "");
     var modalTargetSep = el("span", "", " ");
     var modalTargetSlug = el("code", "", "");
-    modalTarget.appendChild(modalTargetName);
-    modalTarget.appendChild(modalTargetSep);
-    modalTarget.appendChild(modalTargetSlug);
+    ap(modalTarget, modalTargetName, modalTargetSep, modalTargetSlug);
     var deleteDataRow = el("div", "y7nt-modal-row");
-    deleteDataRow.appendChild(el("span", "", "同时删除该插件的数据目录"));
+    ap(deleteDataRow, el("span", "", "同时删除该插件的数据目录"));
     var deleteDataSwitch = el("setting-switch");
-    deleteDataSwitch.addEventListener("click", function () {
-      var nextActive = !deleteDataSwitch.hasAttribute("is-active");
-      safeToggleAttr(deleteDataSwitch, "is-active", nextActive);
+    on(deleteDataSwitch, "click", function () {
+      var nextActive = !deleteDataSwitch.hasAttribute(ACT);
+      safeToggleAttr(deleteDataSwitch, ACT, nextActive);
       deleteDataRow.classList.toggle("is-armed", nextActive);
     });
-    deleteDataRow.appendChild(deleteDataSwitch);
+    ap(deleteDataRow, deleteDataSwitch);
     var modalActions = el("div", "y7nt-modal-actions");
     var cancelDel = makeBtn("y7nt-btn", "", "取消");
-    var confirmDel = makeBtn("y7nt-btn y7nt-btn-danger", "", "确认删除");
-    modalActions.appendChild(cancelDel.btn);
-    modalActions.appendChild(confirmDel.btn);
-    modalBody.appendChild(modalTarget);
-    modalBody.appendChild(deleteDataRow);
-    modalBody.appendChild(modalActions);
-    deleteModal.appendChild(modalBody);
-    root.appendChild(deleteModal);
+    var confirmDel = makeBtn(BT + "danger", "", "确认删除");
+    ap(modalActions, cancelDel.btn, confirmDel.btn);
+    ap(modalBody, modalTarget, deleteDataRow, modalActions);
+    ap(deleteModal, modalBody);
+    ap(root, deleteModal);
 
     // Wire events
-    installBtnObj.btn.addEventListener("click", function () {
+    on(installBtnObj.btn, "click", function () {
       fileInput.click();
     });
-    fileInput.addEventListener("change", function () {
+    on(fileInput, "change", function () {
       var file = fileInput.files && fileInput.files[0];
       fileInput.value = "";
       ctrl.installFromFile(file);
@@ -2218,15 +2227,15 @@ export function serializeSettingsUiSource(): string {
     var setDragOver = function (active) {
       header.classList.toggle("is-dragover", Boolean(active));
     };
-    header.addEventListener("dragover", function (ev) {
+    on(header, "dragover", function (ev) {
       if (ev && typeof ev.preventDefault === "function") ev.preventDefault();
       if (ev && ev.dataTransfer) ev.dataTransfer.dropEffect = "copy";
       setDragOver(true);
     });
-    header.addEventListener("dragleave", function () {
+    on(header, "dragleave", function () {
       setDragOver(false);
     });
-    header.addEventListener("drop", function (ev) {
+    on(header, "drop", function (ev) {
       if (ev && typeof ev.preventDefault === "function") ev.preventDefault();
       setDragOver(false);
       var files = ev && ev.dataTransfer && ev.dataTransfer.files;
@@ -2249,9 +2258,9 @@ export function serializeSettingsUiSource(): string {
         if (!ev) return;
         if (mountedTabs.activeSlug !== "y7nt-plugins") return;
         if (ev.key === "Escape") {
-          if (deleteModal.hasAttribute("is-active")) {
+          if (deleteModal.hasAttribute(ACT)) {
             pendingDeletePlugin = null;
-            safeToggleAttr(deleteModal, "is-active", false);
+            safeToggleAttr(deleteModal, ACT, false);
             return;
           }
           var focused = (typeof document !== "undefined" && document.activeElement) || ev.target;
@@ -2278,7 +2287,7 @@ export function serializeSettingsUiSource(): string {
         }
       };
       __root.__y7ntPluginsKeyHandler = onPluginsKeyDown;
-      document.addEventListener("keydown", onPluginsKeyDown);
+      on(document, "keydown", onPluginsKeyDown);
     }
 
     function onSearchChange() {
@@ -2286,9 +2295,9 @@ export function serializeSettingsUiSource(): string {
       searchClear.classList.toggle("is-visible", searchQuery.trim().length > 0);
       renderList();
     }
-    searchInput.addEventListener("input", onSearchChange);
-    searchInput.addEventListener("search", onSearchChange);
-    searchClear.addEventListener("click", function () {
+    on(searchInput, "input", onSearchChange);
+    on(searchInput, "search", onSearchChange);
+    on(searchClear, "click", function () {
       searchInput.value = "";
       searchQuery = "";
       searchClear.classList.remove("is-visible");
@@ -2296,16 +2305,16 @@ export function serializeSettingsUiSource(): string {
       if (typeof searchInput.focus === "function") searchInput.focus();
     });
 
-    cancelDel.btn.addEventListener("click", function () {
+    on(cancelDel.btn, "click", function () {
       pendingDeletePlugin = null;
-      safeToggleAttr(deleteModal, "is-active", false);
+      safeToggleAttr(deleteModal, ACT, false);
     });
-    confirmDel.btn.addEventListener("click", function () {
+    on(confirmDel.btn, "click", function () {
       if (!pendingDeletePlugin) return;
       var targetSlug = pendingDeletePlugin.slug;
-      var removeData = deleteDataSwitch.hasAttribute("is-active");
+      var removeData = deleteDataSwitch.hasAttribute(ACT);
       pendingDeletePlugin = null;
-      safeToggleAttr(deleteModal, "is-active", false);
+      safeToggleAttr(deleteModal, ACT, false);
       deleteDataRow.classList.remove("is-armed");
       ctrl.deletePlugin(targetSlug, removeData);
     });
@@ -2315,8 +2324,8 @@ export function serializeSettingsUiSource(): string {
         var key = filterDefs[i][0];
         var active = key === filterMode;
         var entry = filterButtons[key];
-        entry.pill.classList.toggle("is-active", active);
-        entry.pill.setAttribute("aria-pressed", active ? "true" : "false");
+        entry.pill.classList.toggle(ACT, active);
+        sa(entry.pill, "aria-pressed", active ? "true" : "false");
       }
     }
 
@@ -2387,9 +2396,12 @@ export function serializeSettingsUiSource(): string {
           (p.description || "") + "|" + (p.disabled ? 1 : 0) + "|" + (p.pendingDelete ? 1 : 0) + "|" +
           (p.incompatible ? 1 : 0) + "|" + (p.replacedByShim ? 1 : 0) + "|" + (p.virtual ? 1 : 0) + "|" +
           (expandedConfigs.has(p.slug) ? 1 : 0) + "|" + (p.configValues ? JSON.stringify(p.configValues) : "") + "|" +
-          (Array.isArray(p.conflicts) ? p.conflicts.join(",") : "") + "|" +
+          (p.error || "") + "|" +
+          (isA(p.missingPermissions) ? p.missingPermissions.join(",") : "") + "|" +
+          (isA(p.addedPermissions) ? p.addedPermissions.join(",") : "") + "|" +
+          (isA(p.conflicts) ? p.conflicts.join(",") : "") + "|" +
           formatAuthorsText(p.authors) + "|" + normalizeSafeHttpUrl(p.repository) + "|" +
-          (Array.isArray(p.dependencies) ? p.dependencies.join(",") : "") + "|" + (p.thumb || "") + "|" +
+          (isA(p.dependencies) ? p.dependencies.join(",") : "") + "|" + (p.thumb || "") + "|" +
           (lat ? (lat.calls || lat.count || 0) + ":" + (lat.avgMs ?? lat.meanMs ?? "") + ":" + (lat.slowCalls || 0) + ":" + (lat.throttled || lat.isolated ? 1 : 0) : ""),
         );
       }
@@ -2415,6 +2427,14 @@ export function serializeSettingsUiSource(): string {
       var latMap = buildLatencyMap();
       var sig = computeListSignature(plugins, latMap, q);
       if (!force && sig === lastListSig) return;
+      var activeEl = typeof document !== "undefined" ? document.activeElement : null;
+      if (!force && activeEl && typeof activeEl.getAttribute === "function" && activeEl.getAttribute("data-cfg-key")) {
+        var apNode = activeEl.parentNode;
+        while (apNode && apNode !== listEl) {
+          if (typeof apNode.getAttribute === "function" && apNode.getAttribute("data-config-for")) return;
+          apNode = apNode.parentNode;
+        }
+      }
       lastListSig = sig;
 
       listEl.textContent = "";
@@ -2427,29 +2447,24 @@ export function serializeSettingsUiSource(): string {
 
       if (plugins.length === 0) {
         var emptyBox = el("div", "y7nt-empty-state");
-        emptyBox.appendChild(svgSpan("", EMPTY_SVG));
-        emptyBox.appendChild(el("div", "y7nt-empty-title", "尚未安装任何插件"));
-        emptyBox.appendChild(el("div", "y7nt-empty-desc", "点击“安装本地插件”导入 .zip 压缩包或 manifest.json，或打开插件目录手动放置。"));
+        ap(emptyBox, svgSpan("", EMPTY_SVG), el("div", "y7nt-empty-title", "尚未安装任何插件"), el("div", "y7nt-empty-desc", "点击“安装本地插件”导入 .zip 压缩包或 manifest.json，或打开插件目录手动放置。"));
         var emptyActs = el("div", "y7nt-empty-actions");
-        var emptyInstall = makeBtn("y7nt-btn y7nt-btn-primary y7nt-btn-sm", UPLOAD_SVG, "安装本地插件");
-        var emptyOpenDir = makeBtn("y7nt-btn y7nt-btn-sm", FOLDER_SVG, "插件目录");
-        emptyInstall.btn.addEventListener("click", function () { fileInput.click(); });
-        emptyOpenDir.btn.addEventListener("click", function () { ctrl.openPath("plugins"); });
-        emptyActs.appendChild(emptyInstall.btn);
-        emptyActs.appendChild(emptyOpenDir.btn);
-        emptyBox.appendChild(emptyActs);
-        listEl.appendChild(emptyBox);
+        var emptyInstall = makeBtn(BT + "primary y7nt-btn-sm", UPLOAD_SVG, "安装本地插件");
+        var emptyOpenDir = makeBtn(BT + "sm", FOLDER_SVG, "插件目录");
+        on(emptyInstall.btn, "click", function () { fileInput.click(); });
+        on(emptyOpenDir.btn, "click", function () { ctrl.openPath("plugins"); });
+        ap(emptyActs, emptyInstall.btn, emptyOpenDir.btn);
+        ap(emptyBox, emptyActs);
+        ap(listEl, emptyBox);
         return;
       }
 
       if (matched.length === 0) {
         var noMatch = el("div", "y7nt-empty-state");
-        noMatch.appendChild(svgSpan("", EMPTY_SVG));
-        noMatch.appendChild(el("div", "y7nt-empty-title", "未找到匹配的插件"));
-        noMatch.appendChild(el("div", "y7nt-empty-desc", "尝试调整筛选条件或清空搜索关键词。"));
+        ap(noMatch, svgSpan("", EMPTY_SVG), el("div", "y7nt-empty-title", "未找到匹配的插件"), el("div", "y7nt-empty-desc", "尝试调整筛选条件或清空搜索关键词。"));
         var nmActs = el("div", "y7nt-empty-actions");
-        var clearFilterBtn = makeBtn("y7nt-btn y7nt-btn-sm", "", "清除筛选");
-        clearFilterBtn.btn.addEventListener("click", function () {
+        var clearFilterBtn = makeBtn(BT + "sm", "", "清除筛选");
+        on(clearFilterBtn.btn, "click", function () {
           filterMode = "all";
           searchQuery = "";
           searchInput.value = "";
@@ -2457,9 +2472,9 @@ export function serializeSettingsUiSource(): string {
           syncFilterPills();
           renderList();
         });
-        nmActs.appendChild(clearFilterBtn.btn);
-        noMatch.appendChild(nmActs);
-        listEl.appendChild(noMatch);
+        ap(nmActs, clearFilterBtn.btn);
+        ap(noMatch, nmActs);
+        ap(listEl, noMatch);
         return;
       }
 
@@ -2468,7 +2483,7 @@ export function serializeSettingsUiSource(): string {
           var cfgFields = p.pluginFormat === "vnext" ? normalizeConfigSchema(p.configSchema) : [];
           var hasCfg = cfgFields.length > 0;
           var card = el("div", "y7nt-plugin-card" + (hasCfg ? " y7nt-plugin-card-col" : ""));
-          card.setAttribute("data-slug", p.slug);
+          sa(card, "data-slug", p.slug);
           if (p.disabled) card.classList.add("y7nt-plugin-disabled");
           if (p.pendingDelete) card.classList.add("y7nt-plugin-deleted");
           if (p.incompatible) card.classList.add("y7nt-plugin-incompatible");
@@ -2478,12 +2493,12 @@ export function serializeSettingsUiSource(): string {
           var thumbSrc = normalizeThumbUrl(p.thumb);
           if (thumbSrc && !p.replacedByShim) {
             var thumbImg = el("img");
-            thumbImg.setAttribute("src", thumbSrc);
-            thumbImg.setAttribute("alt", "");
-            thumbImg.addEventListener("error", function () {
+            sa(thumbImg, "src", thumbSrc);
+            sa(thumbImg, "alt", "");
+            on(thumbImg, "error", function () {
               tile.textContent = getMonogram(p.name, p.slug);
             });
-            tile.appendChild(thumbImg);
+            ap(tile, thumbImg);
           } else if (p.replacedByShim) {
             tile.innerHTML = SHIELD_SVG;
           } else {
@@ -2492,43 +2507,40 @@ export function serializeSettingsUiSource(): string {
 
           var main = el("div", "y7nt-plugin-main");
           var head = el("div", "y7nt-plugin-head");
-          head.appendChild(el("span", "y7nt-plugin-name", p.name || p.slug));
-          head.appendChild(el("span", "y7nt-badge y7nt-badge-mono", "v" + (p.version || "0.0.0")));
+          ap(head, el("span", "y7nt-plugin-name", p.name || p.slug), el("span", BG + "mono", "v" + (p.version || "0.0.0")));
           if (p.pluginFormat === "vnext") {
-            head.appendChild(el("span", "y7nt-badge y7nt-badge-brand", "vNext"));
+            ap(head, el("span", BG + "brand", "vNext"));
           } else if (p.pluginFormat === "v4") {
-            head.appendChild(el("span", "y7nt-badge", "LLQQNT v4"));
+            ap(head, el("span", "y7nt-badge", "LLQQNT v4"));
           }
-          if (p.type) head.appendChild(el("span", "y7nt-badge", p.type));
+          if (p.type) ap(head, el("span", "y7nt-badge", p.type));
           if (p.permissionStatus === "pending-reapproval") {
-            head.appendChild(el("span", "y7nt-badge y7nt-badge-danger", "需重审"));
+            ap(head, el("span", BG + "danger", "需重审"));
           } else if (p.permissionStatus === "pending-approval") {
-            head.appendChild(el("span", "y7nt-badge y7nt-badge-warn", "待授权"));
+            ap(head, el("span", BG + "warn", "待授权"));
           }
           if (p.permissionTier === "kernel") {
-            head.appendChild(el("span", "y7nt-badge y7nt-badge-danger", "内核权限"));
+            ap(head, el("span", BG + "danger", "内核权限"));
           } else if (p.permissionTier === "elevated") {
-            head.appendChild(el("span", "y7nt-badge y7nt-badge-warn", "扩展权限"));
-          } else if (p.pluginFormat === "vnext") {
-            head.appendChild(el("span", "y7nt-badge y7nt-badge-ok", "安全"));
+            ap(head, el("span", BG + "warn", "扩展权限"));
           }
           if (p.replacedByShim) {
-            head.appendChild(el("span", "y7nt-badge y7nt-badge-brand", "Y7NT Clean-Room 替代"));
+            ap(head, el("span", BG + "brand", "Y7NT Clean-Room 替代"));
           } else if (p.incompatible) {
-            head.appendChild(el("span", "y7nt-badge y7nt-badge-danger", "不兼容"));
+            ap(head, el("span", BG + "danger", "不兼容"));
           } else if (p.pendingDelete) {
-            head.appendChild(el("span", "y7nt-badge y7nt-badge-danger", "待删除"));
+            ap(head, el("span", BG + "danger", "待删除"));
           } else if (p.disabled) {
-            head.appendChild(el("span", "y7nt-badge y7nt-badge-warn", "已禁用"));
+            ap(head, el("span", BG + "warn", "已禁用"));
           } else {
-            head.appendChild(el("span", "y7nt-badge y7nt-badge-ok", "已启用"));
+            ap(head, el("span", BG + "ok", "已启用"));
           }
           var lat = latMap[p.slug];
           if (lat) {
             var avg = lat.avgMs !== undefined ? lat.avgMs : lat.meanMs;
             var throttled = Boolean(lat.throttled || lat.isolated);
             var slowCalls = typeof lat.slowCalls === "number" ? lat.slowCalls : 0;
-            head.appendChild(el(
+            ap(head, el(
               "span",
               "y7nt-badge y7nt-chip-latency " + (throttled ? "y7nt-badge-danger" : ""),
               formatMs(avg) + " ms",
@@ -2536,173 +2548,216 @@ export function serializeSettingsUiSource(): string {
             if (!throttled && slowCalls > 0) {
               var slowBadge = el(
                 "span",
-                "y7nt-badge y7nt-badge-warn y7nt-chip-slow",
+                BG + "warn y7nt-chip-slow",
                 "慢调用 " + slowCalls + "/5",
               );
-              slowBadge.setAttribute("title", "已触发 " + slowCalls + " 次慢调用警告，连续 5 次将自动熔断");
-              head.appendChild(slowBadge);
+              sa(slowBadge, "title", "已触发 " + slowCalls + " 次慢调用警告，连续 5 次将自动熔断");
+              ap(head, slowBadge);
             }
           }
-          main.appendChild(head);
+          ap(main, head);
           if (p.description) {
-            main.appendChild(el("div", "y7nt-plugin-desc", p.description));
+            ap(main, el("div", "y7nt-plugin-desc", p.description));
           }
           var metaLine = el("div", "y7nt-plugin-meta");
-          metaLine.appendChild(el("span", "", "slug: " + p.slug));
+          ap(metaLine, el("span", "", "slug: " + p.slug));
           var authorsStr = formatAuthorsText(p.authors);
           if (authorsStr) {
-            metaLine.appendChild(el("span", "", "· 作者: " + authorsStr));
+            ap(metaLine, el("span", "", "· 作者: " + authorsStr));
           }
           var repoUrl = normalizeSafeHttpUrl(p.repository);
           if (repoUrl) {
             var repoLink = el("a", "y7nt-repo-link", "仓库");
-            repoLink.setAttribute("href", repoUrl);
-            repoLink.setAttribute("target", "_blank");
-            repoLink.setAttribute("rel", "noopener noreferrer");
-            repoLink.setAttribute("title", repoUrl);
-            repoLink.addEventListener("click", function (ev) {
+            sa(repoLink, "href", repoUrl);
+            sa(repoLink, "target", "_blank");
+            sa(repoLink, "rel", "noopener noreferrer");
+            sa(repoLink, "title", repoUrl);
+            on(repoLink, "click", function (ev) {
               if (ev && typeof ev.preventDefault === "function") ev.preventDefault();
               var ll = __root.LiteLoader;
               if (ll && ll.api && typeof ll.api.openExternal === "function") {
                 ll.api.openExternal(repoUrl);
               }
             });
-            metaLine.appendChild(el("span", "", "·"));
-            metaLine.appendChild(repoLink);
+            ap(metaLine, el("span", "", "·"), repoLink);
           }
-          main.appendChild(metaLine);
-          if (Array.isArray(p.dependencies) && p.dependencies.length > 0) {
+          ap(main, metaLine);
+          if (isA(p.dependencies) && p.dependencies.length > 0) {
             var depsRow = el("div", "y7nt-plugin-deps");
-            depsRow.appendChild(el("span", "y7nt-meta-key", "依赖:"));
+            ap(depsRow, el("span", "y7nt-meta-key", "依赖:"));
             for (var di = 0; di < p.dependencies.length; di++) {
               if (typeof p.dependencies[di] === "string" && p.dependencies[di].trim()) {
-                depsRow.appendChild(el("span", "y7nt-chip-dep", p.dependencies[di].trim()));
+                ap(depsRow, el("span", "y7nt-chip-dep", p.dependencies[di].trim()));
               }
             }
-            main.appendChild(depsRow);
+            ap(main, depsRow);
           }
 
           var actions = el("div", "y7nt-plugin-actions");
           var needsApproval = p.permissionStatus === "pending-approval" || p.permissionStatus === "pending-reapproval";
           if (needsApproval) {
-            var approveBtn = makeBtn("y7nt-btn y7nt-btn-sm y7nt-btn-primary", "", p.permissionStatus === "pending-reapproval" ? "重新授权" : "授权并启用");
-            approveBtn.btn.addEventListener("click", function () {
+            var approveBtn = makeBtn(BT + "sm y7nt-btn-primary", "", p.permissionStatus === "pending-reapproval" ? "重新授权" : "授权并启用");
+            on(approveBtn.btn, "click", function () {
               ctrl.openApprovalModal({
                 id: p.slug,
                 name: p.name || p.slug,
                 version: p.version || "0.0.0",
                 tier: p.permissionTier || "elevated",
-                permissions: (Array.isArray(p.requestedPermissions) && p.requestedPermissions.length > 0) ? p.requestedPermissions : (p.missingPermissions || []),
+                permissions: (isA(p.requestedPermissions) && p.requestedPermissions.length > 0) ? p.requestedPermissions : (p.missingPermissions || []),
                 added: p.addedPermissions || [],
               });
             });
-            actions.appendChild(approveBtn.btn);
+            ap(actions, approveBtn.btn);
           }
           if (hasCfg) {
-            var cfgToggle = makeBtn("y7nt-btn y7nt-btn-sm", "", expandedConfigs.has(p.slug) ? "收起配置" : "配置");
-            cfgToggle.btn.addEventListener("click", function () {
+            var cfgToggle = makeBtn(BT + "sm", "", expandedConfigs.has(p.slug) ? "收起配置" : "配置");
+            on(cfgToggle.btn, "click", function () {
               if (expandedConfigs.has(p.slug)) expandedConfigs.delete(p.slug);
               else expandedConfigs.add(p.slug);
               renderList(true);
             });
-            actions.appendChild(cfgToggle.btn);
+            ap(actions, cfgToggle.btn);
           }
           var sw = el("setting-switch");
           var enabled = !p.disabled;
-          safeToggleAttr(sw, "is-active", enabled);
+          safeToggleAttr(sw, ACT, enabled);
           if (p.replacedByShim && p.virtual) {
             safeToggleAttr(sw, "is-disabled", true);
           } else {
-            sw.addEventListener("click", function () {
+            on(sw, "click", function () {
               if (sw.hasAttribute("is-disabled")) return;
-              var nextEnabled = !sw.hasAttribute("is-active");
+              var nextEnabled = !sw.hasAttribute(ACT);
               ctrl.togglePlugin(p, nextEnabled);
             });
           }
-          actions.appendChild(sw);
+          ap(actions, sw);
 
           if (!p.virtual) {
-            var del = makeBtn("y7nt-btn y7nt-btn-sm y7nt-btn-danger-ghost", TRASH_SVG, "删除");
-            del.btn.addEventListener("click", function () {
+            var del = makeBtn(BT + "sm y7nt-btn-danger-ghost", TRASH_SVG, "删除");
+            on(del.btn, "click", function () {
               pendingDeletePlugin = p;
               modalTargetName.textContent = p.name || p.slug;
               modalTargetSlug.textContent = p.slug;
-              safeToggleAttr(deleteDataSwitch, "is-active", false);
+              safeToggleAttr(deleteDataSwitch, ACT, false);
               deleteDataRow.classList.remove("is-armed");
-              safeToggleAttr(deleteModal, "is-active", true);
+              safeToggleAttr(deleteModal, ACT, true);
             });
-            actions.appendChild(del.btn);
+            ap(actions, del.btn);
           }
 
-          cardTop.appendChild(tile);
-          cardTop.appendChild(main);
-          cardTop.appendChild(actions);
+          ap(cardTop, tile, main, actions);
           if (hasCfg) {
-            card.appendChild(cardTop);
+            ap(card, cardTop);
             if (expandedConfigs.has(p.slug)) {
               var cfgWrap = el("div", "y7nt-cfg-wrap");
-              cfgWrap.setAttribute("data-config-for", p.slug);
+              sa(cfgWrap, "data-config-for", p.slug);
               var cfgVals = p.configValues && typeof p.configValues === "object" ? p.configValues : {};
               for (var ci = 0; ci < cfgFields.length; ci++) {
                 (function (f) {
                   var d = f.def;
                   var row = el("div", "y7nt-cfg-row");
                   var lblBox = el("div", "y7nt-policy-text");
-                  lblBox.appendChild(el("div", "y7nt-policy-title", d.title || d.label || f.key));
-                  if (d.description) lblBox.appendChild(el("div", "y7nt-policy-desc", d.description));
-                  row.appendChild(lblBox);
+                  ap(lblBox, el("div", "y7nt-policy-title", d.title || d.label || f.key));
+                  if (d.description) ap(lblBox, el("div", "y7nt-policy-desc", d.description));
+                  ap(row, lblBox);
                   var curVal = Object.prototype.hasOwnProperty.call(cfgVals, f.key) ? cfgVals[f.key] : d.default;
-                  if (Array.isArray(d.enum)) {
+                  var ctrlWrap = el("div", "y7nt-cfg-ctrl");
+                  var errEl = el("div", "y7nt-cfg-err");
+                  errEl.style.display = "none";
+                  function setCfgErr(msg) {
+                    errEl.textContent = msg || "";
+                    errEl.style.display = msg ? "block" : "none";
+                  }
+                  if (isA(d.enum)) {
                     var sel = el("select", "y7nt-cfg-select");
-                    sel.setAttribute("data-cfg-key", f.key);
+                    sa(sel, "data-cfg-key", f.key);
+                    var mIdx = d.enum.indexOf(curVal);
                     for (var ei = 0; ei < d.enum.length; ei++) {
                       var ov = String(d.enum[ei]);
                       var opt = el("option", "", ov);
-                      opt.value = ov;
-                      if (String(curVal) === ov) opt.selected = true;
-                      sel.appendChild(opt);
+                      opt.value = String(ei);
+                      if (mIdx === ei || (mIdx < 0 && String(curVal) === ov)) opt.selected = true;
+                      ap(sel, opt);
                     }
-                    sel.addEventListener("change", function () {
-                      void ctrl.setPluginConfig(p.slug, f.key, sel.value);
+                    on(sel, "change", function () {
+                      var idx = parseInt(sel.value, 10);
+                      setCfgErr("");
+                      void ctrl.setPluginConfig(p.slug, f.key, idx >= 0 && idx < d.enum.length ? d.enum[idx] : sel.value);
                     });
-                    row.appendChild(sel);
+                    ap(ctrlWrap, sel);
                   } else if (d.type === "boolean") {
                     var csw = el("setting-switch");
-                    csw.setAttribute("data-cfg-key", f.key);
-                    safeToggleAttr(csw, "is-active", Boolean(curVal));
-                    csw.addEventListener("click", function () {
-                      var nv = !csw.hasAttribute("is-active");
-                      safeToggleAttr(csw, "is-active", nv);
+                    sa(csw, "data-cfg-key", f.key);
+                    safeToggleAttr(csw, ACT, Boolean(curVal));
+                    on(csw, "click", function () {
+                      var nv = !csw.hasAttribute(ACT);
+                      safeToggleAttr(csw, ACT, nv);
+                      setCfgErr("");
                       void ctrl.setPluginConfig(p.slug, f.key, nv);
                     });
-                    row.appendChild(csw);
+                    ap(ctrlWrap, csw);
+                  } else if (d.type === "array" || d.type === "object") {
+                    var isObj = d.type === "object";
+                    var ta = el("textarea", isObj ? "y7nt-cfg-textarea y7nt-cfg-json" : "y7nt-cfg-textarea");
+                    sa(ta, "data-cfg-key", f.key);
+                    sa(ta, "placeholder", isObj ? "{}" : "每行或逗号分隔");
+                    if (isObj) {
+                      try { ta.value = curVal && typeof curVal === "object" && !isA(curVal) ? JSON.stringify(curVal, null, 2) : "{}"; } catch (_je) { ta.value = "{}"; }
+                    } else {
+                      ta.value = isA(curVal) ? curVal.join("\\n") : "";
+                    }
+                    on(ta, "change", function () {
+                      if (isObj) {
+                        var po;
+                        try { po = JSON.parse(String(ta.value || "{}")); } catch (_pe) { setCfgErr("JSON 格式错误"); return; }
+                        if (!po || typeof po !== "object" || isA(po)) { setCfgErr("需为 JSON 对象"); return; }
+                        setCfgErr("");
+                        void ctrl.setPluginConfig(p.slug, f.key, po);
+                      } else {
+                        var arr = String(ta.value || "").split(/[\\r\\n,]+/).map(function (s) { return s.trim(); }).filter(Boolean);
+                        setCfgErr("");
+                        void ctrl.setPluginConfig(p.slug, f.key, arr);
+                      }
+                    });
+                    ap(ctrlWrap, ta);
                   } else if (d.type === "number" || d.type === "integer") {
                     var ninp = el("input", "y7nt-cfg-input");
                     ninp.type = "number";
-                    ninp.setAttribute("data-cfg-key", f.key);
+                    sa(ninp, "data-cfg-key", f.key);
+                    if (typeof d.minimum === "number") sa(ninp, "min", String(d.minimum));
+                    if (typeof d.maximum === "number") sa(ninp, "max", String(d.maximum));
+                    sa(ninp, "step", typeof d.multipleOf === "number" ? String(d.multipleOf) : (d.type === "integer" ? "1" : "any"));
                     ninp.value = curVal !== undefined && curVal !== null ? String(curVal) : "";
-                    ninp.addEventListener("change", function () {
-                      var parsed = d.type === "integer" ? parseInt(ninp.value, 10) : parseFloat(ninp.value);
-                      if (Number.isFinite(parsed)) void ctrl.setPluginConfig(p.slug, f.key, parsed);
+                    on(ninp, "change", function () {
+                      var num = Number(ninp.value);
+                      if (!String(ninp.value).trim() || !Number.isFinite(num)) { setCfgErr("请输入有效数字"); return; }
+                      if (d.type === "integer" && !Number.isInteger(num)) { setCfgErr("请输入整数"); return; }
+                      if (typeof d.minimum === "number" && num < d.minimum) { setCfgErr("不能小于 " + d.minimum); return; }
+                      if (typeof d.maximum === "number" && num > d.maximum) { setCfgErr("不能大于 " + d.maximum); return; }
+                      setCfgErr("");
+                      void ctrl.setPluginConfig(p.slug, f.key, num);
                     });
-                    row.appendChild(ninp);
+                    ap(ctrlWrap, ninp);
                   } else {
                     var tinp = el("input", "y7nt-cfg-input");
                     tinp.type = d.secret === true ? "password" : "text";
-                    tinp.setAttribute("data-cfg-key", f.key);
+                    sa(tinp, "data-cfg-key", f.key);
                     tinp.value = curVal !== undefined && curVal !== null ? String(curVal) : "";
-                    tinp.addEventListener("change", function () {
+                    on(tinp, "change", function () {
+                      setCfgErr("");
                       void ctrl.setPluginConfig(p.slug, f.key, tinp.value);
                     });
-                    row.appendChild(tinp);
+                    ap(ctrlWrap, tinp);
                   }
-                  cfgWrap.appendChild(row);
+                  ap(ctrlWrap, errEl);
+                  ap(row, ctrlWrap);
+                  ap(cfgWrap, row);
                 })(cfgFields[ci]);
               }
-              card.appendChild(cfgWrap);
+              ap(card, cfgWrap);
             }
           }
-          listEl.appendChild(card);
+          ap(listEl, card);
         })(matched[mi]);
       }
     }
@@ -2710,20 +2765,22 @@ export function serializeSettingsUiSource(): string {
     function sync() {
       ctrl.syncBanners(restartBanner, noticeBanner);
       var st = ctrl.store.state;
-      var conflicts = st && Array.isArray(st.conflicts) ? st.conflicts : [];
+      var conflicts = st && isA(st.conflicts) ? st.conflicts : [];
       if (conflicts.length > 0) {
-        activeConflictVnextId = conflicts[0].vnextId || "";
-        var names = [];
+        var grp = {};
+        var order = [];
         for (var ci = 0; ci < conflicts.length; ci++) {
           var c = conflicts[ci];
-          if (c && c.vnextId === activeConflictVnextId) {
-            names.push(c.replacesName || c.replacesSlug);
-          }
+          if (!c || !c.vnextId) continue;
+          if (!grp[c.vnextId]) { grp[c.vnextId] = { n: c.vnextName || c.vnextId, t: [] }; order.push(c.vnextId); }
+          var tn = c.replacesName || c.replacesSlug;
+          if (tn && grp[c.vnextId].t.indexOf(tn) < 0) grp[c.vnextId].t.push(tn);
         }
-        conflictText.textContent = "检测到替代冲突：" + (conflicts[0].vnextName || activeConflictVnextId) + " 与旧插件 " + names.join("、") + " 同时启用";
+        activeConflictVnextIds = order;
+        conflictText.textContent = "检测到替代冲突：" + order.map(function (id) { return grp[id].n + " ↔ " + grp[id].t.join("、"); }).join("；") + " 同时启用";
         conflictBanner.classList.add("is-visible");
       } else {
-        activeConflictVnextId = "";
+        activeConflictVnextIds = [];
         conflictBanner.classList.remove("is-visible");
       }
       syncFilterPills();
@@ -2731,59 +2788,55 @@ export function serializeSettingsUiSource(): string {
     }
 
     ctrl.subscribe(sync);
-    view.appendChild(root);
+    ap(view, root);
     sync();
   }
 
   function createPermissionModal(hostRoot, ctrl) {
     var modal = el("setting-modal");
-    modal.setAttribute("data-title", "权限授权确认");
-    modal.setAttribute("data-modal", "permissions");
+    sa(modal, "data-title", "权限授权确认");
+    sa(modal, "data-modal", "permissions");
     var body = el("div", "y7nt-modal-body");
     var target = el("div", "y7nt-modal-target");
     var tName = el("strong", "", "");
     var tMeta = el("span", "", "");
     var tTier = el("span", "y7nt-badge", "");
-    target.appendChild(tName);
-    target.appendChild(el("span", "", " "));
-    target.appendChild(tMeta);
-    target.appendChild(el("span", "", " "));
-    target.appendChild(tTier);
+    ap(target, tName, el("span", "", " "), tMeta, el("span", "", " "), tTier);
 
     var permList = el("div", "y7nt-perm-list");
     var kernelLabel = el("label", "y7nt-perm-check");
     var kernelBox = el("input");
     kernelBox.type = "checkbox";
-    kernelBox.setAttribute("data-confirm-kernel", "1");
-    kernelLabel.appendChild(kernelBox);
-    kernelLabel.appendChild(el("span", "", "我已知晓内核权限风险（允许访问底层 wrapper.node / Bot 服务），同意为此插件授予内核权限。"));
+    sa(kernelBox, "data-confirm-kernel", "1");
+    ap(kernelLabel, kernelBox, el("span", "", "我已知晓内核权限风险（允许访问底层 wrapper.node / Bot 服务），同意为此插件授予内核权限。"));
 
     var actions = el("div", "y7nt-modal-actions");
     var cancelBtn = makeBtn("y7nt-btn", "", "取消");
-    var confirmBtn = makeBtn("y7nt-btn y7nt-btn-primary", "", "同意授权");
-    confirmBtn.btn.setAttribute("data-perm-confirm", "1");
-    actions.appendChild(cancelBtn.btn);
-    actions.appendChild(confirmBtn.btn);
+    var confirmBtn = makeBtn(BT + "primary", "", "同意授权");
+    sa(confirmBtn.btn, "data-perm-confirm", "1");
+    ap(actions, cancelBtn.btn, confirmBtn.btn);
 
-    body.appendChild(target);
-    body.appendChild(permList);
-    body.appendChild(kernelLabel);
-    body.appendChild(actions);
-    modal.appendChild(body);
-    hostRoot.appendChild(modal);
+    ap(body, target, permList, kernelLabel, actions);
+    ap(modal, body);
+    ap(hostRoot, modal);
 
     var activeReq = null;
     function close() {
       activeReq = null;
-      safeToggleAttr(modal, "is-active", false);
+      safeToggleAttr(modal, ACT, false);
     }
-    kernelBox.addEventListener("change", function () {
+    on(modal, "click", function (ev) { if (ev && ev.target === modal) close(); });
+    on(modal, "close", function () { activeReq = null; });
+    if (typeof MutationObserver === "function") {
+      try { new MutationObserver(function () { if (!modal.hasAttribute(ACT)) activeReq = null; }).observe(modal, { attributes: true, attributeFilter: [ACT] }); } catch (_mo) {}
+    }
+    on(kernelBox, "change", function () {
       if (activeReq && activeReq.tier === "kernel") {
         confirmBtn.btn.disabled = !kernelBox.checked;
       }
     });
-    cancelBtn.btn.addEventListener("click", close);
-    confirmBtn.btn.addEventListener("click", function () {
+    on(cancelBtn.btn, "click", close);
+    on(confirmBtn.btn, "click", function () {
       if (!activeReq) return;
       if (activeReq.tier === "kernel" && !kernelBox.checked) return;
       var req = activeReq;
@@ -2793,8 +2846,8 @@ export function serializeSettingsUiSource(): string {
 
     ctrl.setApprovalHandler(function (req) {
       activeReq = req;
-      var perms = Array.isArray(req.permissions) ? req.permissions : [];
-      var addedSet = new Set(Array.isArray(req.added) ? req.added : []);
+      var perms = isA(req.permissions) ? req.permissions : [];
+      var addedSet = new Set(isA(req.added) ? req.added : []);
       var tier = req.tier || "elevated";
       for (var i = 0; i < perms.length; i++) {
         if (getPermMeta(perms[i]).tier === "kernel") tier = "kernel";
@@ -2812,22 +2865,19 @@ export function serializeSettingsUiSource(): string {
         var item = el("div", "y7nt-perm-item");
         var left = el("div", "y7nt-policy-text");
         var titleRow = el("div", "y7nt-pill-row");
-        titleRow.appendChild(el("strong", "", pm.label));
-        titleRow.appendChild(el("span", "y7nt-badge y7nt-badge-mono", p));
+        ap(titleRow, el("strong", "", pm.label), el("span", BG + "mono", p));
         if (addedSet.has(p)) {
-          titleRow.appendChild(el("span", "y7nt-badge y7nt-badge-danger", "新增"));
+          ap(titleRow, el("span", BG + "danger", "新增"));
         }
-        left.appendChild(titleRow);
-        left.appendChild(el("div", "y7nt-policy-desc", pm.desc));
-        item.appendChild(left);
-        item.appendChild(el("span", tierBadgeClass(pm.tier), tierLabel(pm.tier)));
-        permList.appendChild(item);
+        ap(left, titleRow, el("div", "y7nt-policy-desc", pm.desc));
+        ap(item, left, el("span", tierBadgeClass(pm.tier), tierLabel(pm.tier)));
+        ap(permList, item);
       }
 
       kernelBox.checked = false;
       kernelLabel.style.display = tier === "kernel" ? "flex" : "none";
       confirmBtn.btn.disabled = tier === "kernel";
-      safeToggleAttr(modal, "is-active", true);
+      safeToggleAttr(modal, ACT, true);
     });
   }
 
@@ -2842,88 +2892,121 @@ export function serializeSettingsUiSource(): string {
     // 1. Header
     var header = el("div", "y7nt-plugins-header");
     var headerMain = el("div", "y7nt-plugins-header-main");
-    headerMain.appendChild(el("div", "y7nt-hero-title", "插件商店"));
-    headerMain.appendChild(el("div", "y7nt-hero-sub", "Y7NT 官方 Manifest vNext 插件（SHA-256 校验）与 LLQQNT v4 社区列表"));
+    ap(headerMain, el("div", "y7nt-hero-title", "插件商店"), el("div", "y7nt-hero-sub", "官方仓库 Manifest vNext 插件（SHA-256 校验）与 LLQQNT v4 社区列表"));
     var headerBtns = el("div", "y7nt-btn-group");
     var checkUpdBtn = makeBtn("y7nt-btn", REFRESH_SVG, "检查更新");
-    var refreshBtn = makeBtn("y7nt-btn y7nt-btn-primary", REFRESH_SVG, "刷新列表");
-    checkUpdBtn.btn.addEventListener("click", function () { void ctrl.checkMarketUpdates(true); });
-    refreshBtn.btn.addEventListener("click", function () { void ctrl.loadMarketList(true); });
-    headerBtns.appendChild(checkUpdBtn.btn);
-    headerBtns.appendChild(refreshBtn.btn);
-    header.appendChild(headerMain);
-    header.appendChild(headerBtns);
-    root.appendChild(header);
+    var refreshBtn = makeBtn(BT + "primary", REFRESH_SVG, "刷新列表");
+    on(checkUpdBtn.btn, "click", function () { void ctrl.checkMarketUpdates(true); });
+    on(refreshBtn.btn, "click", function () { void ctrl.loadMarketList(true); });
+    ap(headerBtns, checkUpdBtn.btn, refreshBtn.btn);
+    ap(header, headerMain, headerBtns);
+    ap(root, header);
 
     // 2. Banners
     var updateBanner = makeBanner("y7nt-banner-info", INFO_SVG);
-    updateBanner.bar.setAttribute("data-banner", "market-updates");
+    sa(updateBanner.bar, "data-banner", "market-updates");
     var restartBanner = makeBanner("", WARNING_SVG);
     var noticeBanner = makeBanner("y7nt-banner-info", INFO_SVG);
-    root.appendChild(updateBanner.bar);
-    root.appendChild(restartBanner.bar);
-    root.appendChild(noticeBanner.bar);
+    ap(root, updateBanner.bar, restartBanner.bar, noticeBanner.bar);
 
-    // 3. Mirror & Auto-check settings strip
     var settingsCard = el("div", "y7nt-card y7nt-market-settings");
     var mirrorWrap = el("div", "y7nt-market-mirror");
-    mirrorWrap.appendChild(el("span", "y7nt-meta-key", "镜像前缀"));
+    ap(mirrorWrap, el("span", "y7nt-meta-key", "GitHub 访问方式"));
+    var presetDefs = PRESET_DEFS;
+    var presetSel = el("select", "y7nt-cfg-select");
+    sa(presetSel, "data-market-preset", "1");
+    for (var pi = 0; pi < presetDefs.length; pi++) {
+      var pOpt = el("option", "", presetDefs[pi][1]);
+      pOpt.value = presetDefs[pi][0];
+      ap(presetSel, pOpt);
+    }
     var mirrorInput = el("input", "y7nt-market-input");
     mirrorInput.type = "text";
-    mirrorInput.setAttribute("placeholder", "可选，如 https://ghproxy.example/");
-    mirrorInput.setAttribute("data-market-mirror", "1");
-    var saveMirrorBtn = makeBtn("y7nt-btn y7nt-btn-sm", "", "保存");
-    saveMirrorBtn.btn.addEventListener("click", function () {
-      void ctrl.saveMarketSettings({ mirrorPrefix: mirrorInput.value.trim() });
+    sa(mirrorInput, "placeholder", "https://your-mirror.example/");
+    sa(mirrorInput, "data-market-mirror", "1");
+    mirrorInput.style.display = "none";
+    var customDraftActive = false;
+    var saveMirrorBtn = makeBtn(BT + "sm", "", "保存");
+    function getPresetUrl(key) {
+      for (var k = 0; k < presetDefs.length; k++) if (presetDefs[k][0] === key) return presetDefs[k][2];
+      return "";
+    }
+    function saveMirrorNow(np, prefix) {
+      return ctrl.saveMarketSettings({ mirrorPreset: np, mirrorPrefix: prefix, autoFallbackMirror: autoFallbackSw.hasAttribute(ACT) });
+    }
+    on(presetSel, "change", function () {
+      var np = presetSel.value || "direct";
+      customDraftActive = np === "custom";
+      mirrorInput.style.display = customDraftActive ? "inline-block" : "none";
+      if (customDraftActive) return mirrorInput.focus && mirrorInput.focus();
+      var nu = getPresetUrl(np);
+      mirrorInput.value = nu;
+      saveMirrorNow(np, nu);
     });
-    mirrorWrap.appendChild(mirrorInput);
-    mirrorWrap.appendChild(saveMirrorBtn.btn);
+    on(saveMirrorBtn.btn, "click", function () {
+      var np = presetSel.value || "direct";
+      customDraftActive = false;
+      saveMirrorNow(np, np === "custom" ? mirrorInput.value.trim() : getPresetUrl(np));
+    });
+    ap(mirrorWrap, presetSel, mirrorInput, saveMirrorBtn.btn);
+
+    var fallbackWrap = el("div", "y7nt-router-row");
+    ap(fallbackWrap, el("span", "y7nt-meta-key", "直连失败自动回退加速镜像（仍强制 SHA-256 校验）"));
+    var autoFallbackSw = el("setting-switch");
+    sa(autoFallbackSw, "data-market-autofallback", "1");
+    on(autoFallbackSw, "click", function () {
+      var next = !autoFallbackSw.hasAttribute(ACT);
+      safeToggleAttr(autoFallbackSw, ACT, next);
+      void ctrl.saveMarketSettings({ autoFallbackMirror: next });
+    });
+    ap(fallbackWrap, autoFallbackSw);
 
     var autoWrap = el("div", "y7nt-router-row");
-    autoWrap.appendChild(el("span", "y7nt-meta-key", "每日静默检查官方更新"));
+    ap(autoWrap, el("span", "y7nt-meta-key", "每日静默检查官方仓库更新"));
     var autoSw = el("setting-switch");
-    autoSw.setAttribute("data-market-autoupdate", "1");
-    autoSw.addEventListener("click", function () {
-      var next = !autoSw.hasAttribute("is-active");
-      safeToggleAttr(autoSw, "is-active", next);
+    sa(autoSw, "data-market-autoupdate", "1");
+    on(autoSw, "click", function () {
+      var next = !autoSw.hasAttribute(ACT);
+      safeToggleAttr(autoSw, ACT, next);
       void ctrl.saveMarketSettings({ autoCheckUpdates: next });
     });
-    autoWrap.appendChild(autoSw);
-    settingsCard.appendChild(mirrorWrap);
-    settingsCard.appendChild(autoWrap);
-    root.appendChild(settingsCard);
+    ap(autoWrap, autoSw);
+    var mirrorStatus = el("div", "y7nt-market-status");
+    sa(mirrorStatus, "data-market-status", "1");
+    mirrorStatus.style.display = "none";
+    ap(settingsCard, mirrorWrap, fallbackWrap, autoWrap, mirrorStatus);
+    ap(root, settingsCard);
 
     // 4. Source tabs + search + category pills
     var toolbar = el("div", "y7nt-toolbar");
     var srcTabs = el("div", "y7nt-src-tabs");
     var srcBtns = {};
-    var srcDefs = [["official", "Y7NT 官方"], ["community-v4", "LLQQNT 社区"]];
+    var srcDefs = [["official", "官方仓库"], ["community-v4", "LLQQNT 社区"]];
     for (var si = 0; si < srcDefs.length; si++) {
       (function (k, label) {
         var b = el("button", "y7nt-filter-pill" + (k === sourceFilter ? " is-active" : ""), label);
         b.type = "button";
-        b.setAttribute("data-source", k);
-        b.addEventListener("click", function () {
+        sa(b, "data-source", k);
+        on(b, "click", function () {
           sourceFilter = k;
           render();
         });
-        srcTabs.appendChild(b);
+        ap(srcTabs, b);
         srcBtns[k] = b;
       })(srcDefs[si][0], srcDefs[si][1]);
     }
     var searchBox = el("div", "y7nt-search-box");
-    searchBox.appendChild(svgSpan("y7nt-search-icon", SEARCH_SVG));
+    ap(searchBox, svgSpan("y7nt-search-icon", SEARCH_SVG));
     var searchInput = el("input", "y7nt-search-input");
     searchInput.type = "search";
-    searchInput.setAttribute("placeholder", "搜索商店插件...");
-    searchInput.addEventListener("input", function () {
+    sa(searchInput, "placeholder", "搜索商店插件...");
+    on(searchInput, "input", function () {
       searchQuery = String(searchInput.value || "");
       render();
     });
-    searchBox.appendChild(searchInput);
-    toolbar.appendChild(srcTabs);
-    toolbar.appendChild(searchBox);
-    root.appendChild(toolbar);
+    ap(searchBox, searchInput);
+    ap(toolbar, srcTabs, searchBox);
+    ap(root, toolbar);
 
     var catBar = el("div", "y7nt-filter-bar");
     var catBtns = {};
@@ -2940,28 +3023,33 @@ export function serializeSettingsUiSource(): string {
       (function (k, label) {
         var b = el("button", "y7nt-filter-pill" + (k === catFilter ? " is-active" : ""), label);
         b.type = "button";
-        b.setAttribute("data-category", k);
-        b.addEventListener("click", function () {
+        sa(b, "data-category", k);
+        on(b, "click", function () {
           catFilter = k;
           render();
         });
-        catBar.appendChild(b);
+        ap(catBar, b);
         catBtns[k] = b;
       })(catDefs[ci][0], catDefs[ci][1]);
     }
-    root.appendChild(catBar);
+    ap(root, catBar);
 
     // 5. Store cards container
     var listEl = el("div", "y7nt-plugin-list");
-    root.appendChild(listEl);
+    ap(root, listEl);
 
     function render() {
       ctrl.syncBanners(restartBanner, noticeBanner);
       var ms = ctrl.store.marketSettings || {};
-      if (mirrorInput.value !== ms.mirrorPrefix && (typeof document === "undefined" || document.activeElement !== mirrorInput)) {
-        mirrorInput.value = ms.mirrorPrefix || "";
-      }
-      safeToggleAttr(autoSw, "is-active", ms.autoCheckUpdates !== false);
+      var cp = ms.mirrorPreset || (ms.mirrorPrefix ? "custom" : "direct");
+      if (!customDraftActive && (typeof document === "undefined" || document.activeElement !== presetSel)) presetSel.value = cp;
+      mirrorInput.style.display = (customDraftActive || presetSel.value === "custom" || cp === "custom") ? "inline-block" : "none";
+      if (!customDraftActive && mirrorInput.value !== ms.mirrorPrefix && (typeof document === "undefined" || document.activeElement !== mirrorInput)) mirrorInput.value = ms.mirrorPrefix || "";
+      safeToggleAttr(autoFallbackSw, ACT, ms.autoFallbackMirror !== false);
+      safeToggleAttr(autoSw, ACT, ms.autoCheckUpdates !== false);
+      var am = ctrl.store.marketActiveMirror;
+      mirrorStatus.textContent = am ? ((ctrl.store.marketFallbackUsed ? "已自动回退至：" : "当前生效通道：") + am) : "";
+      mirrorStatus.style.display = am ? "block" : "none";
 
       var updMap = {};
       var updates = ctrl.store.marketUpdates || [];
@@ -2977,20 +3065,18 @@ export function serializeSettingsUiSource(): string {
         updateBanner.bar.classList.remove("is-visible");
       }
 
-      for (var sk in srcBtns) srcBtns[sk].classList.toggle("is-active", sk === sourceFilter);
-      for (var ck in catBtns) catBtns[ck].classList.toggle("is-active", ck === catFilter);
+      for (var sk in srcBtns) srcBtns[sk].classList.toggle(ACT, sk === sourceFilter);
+      for (var ck in catBtns) catBtns[ck].classList.toggle(ACT, ck === catFilter);
 
       listEl.textContent = "";
       if (ctrl.store.marketLoading) {
-        listEl.appendChild(el("div", "y7nt-empty", "正在加载插件商店..."));
+        ap(listEl, el("div", "y7nt-empty", "正在加载插件商店..."));
         return;
       }
       if (ctrl.store.marketError) {
         var errBox = el("div", "y7nt-empty-state");
-        errBox.appendChild(svgSpan("", EMPTY_SVG));
-        errBox.appendChild(el("div", "y7nt-empty-title", ctrl.store.marketError === "market-unavailable" ? "插件商店模块未加载" : "加载失败"));
-        errBox.appendChild(el("div", "y7nt-empty-desc", ctrl.store.marketError === "market-unavailable" ? "当前运行环境未包含 @y7nt/plugin-market，请确认安装包完整后重试。" : ctrl.store.marketError));
-        listEl.appendChild(errBox);
+        ap(errBox, svgSpan("", EMPTY_SVG), el("div", "y7nt-empty-title", ctrl.store.marketError === "market-unavailable" ? "插件商店模块未加载" : "加载失败"), el("div", "y7nt-empty-desc", ctrl.store.marketError === "market-unavailable" ? "当前运行环境未包含 @y7nt/plugin-market，请确认安装包完整后重试。" : ctrl.store.marketError));
+        ap(listEl, errBox);
         return;
       }
 
@@ -3018,51 +3104,50 @@ export function serializeSettingsUiSource(): string {
 
       if (shown.length === 0) {
         var emptyBox = el("div", "y7nt-empty-state");
-        emptyBox.appendChild(svgSpan("", EMPTY_SVG));
-        emptyBox.appendChild(el("div", "y7nt-empty-title", "暂无匹配插件"));
-        emptyBox.appendChild(el("div", "y7nt-empty-desc", "可切换来源标签、调整分类筛选或点击“刷新列表”。"));
-        listEl.appendChild(emptyBox);
+        ap(emptyBox, svgSpan("", EMPTY_SVG), el("div", "y7nt-empty-title", "暂无匹配插件"), el("div", "y7nt-empty-desc", "可切换来源标签、调整分类筛选或点击“刷新列表”。"));
+        ap(listEl, emptyBox);
         return;
       }
 
       for (var mi = 0; mi < shown.length; mi++) {
         (function (e) {
           var card = el("div", "y7nt-plugin-card");
-          card.setAttribute("data-market-id", e.id);
+          sa(card, "data-market-id", e.id);
           var tile = el("div", "y7nt-plugin-tile " + hashTileClass(e.id, false));
           tile.textContent = getMonogram(e.name, e.id);
 
           var main = el("div", "y7nt-plugin-main");
           var head = el("div", "y7nt-plugin-head");
-          head.appendChild(el("span", "y7nt-plugin-name", e.name || e.id));
-          head.appendChild(el("span", "y7nt-badge y7nt-badge-mono", "v" + (e.version || "0.0.0")));
+          ap(head, el("span", "y7nt-plugin-name", e.name || e.id), el("span", BG + "mono", "v" + (e.version || "0.0.0")));
           var isOfficial = (e.source || "official") === "official";
-          head.appendChild(el("span", isOfficial ? "y7nt-badge y7nt-badge-brand" : "y7nt-badge", isOfficial ? "Y7NT 官方" : "LLQQNT 社区"));
-          if (e.tier) head.appendChild(el("span", tierBadgeClass(e.tier), tierLabel(e.tier)));
-          if (e.archived) head.appendChild(el("span", "y7nt-badge y7nt-badge-danger", "已归档"));
-          var risks = Array.isArray(e.risks) ? e.risks : [];
+          ap(head, el("span", isOfficial ? BG + "brand" : "y7nt-badge", isOfficial ? "官方仓库" : "LLQQNT 社区"));
+          if (e.tier === "elevated" || e.tier === "kernel") {
+            ap(head, el("span", tierBadgeClass(e.tier), tierLabel(e.tier)));
+          }
+          if (e.archived) ap(head, el("span", BG + "danger", "已归档"));
+          var risks = isA(e.risks) ? e.risks : [];
           for (var ri = 0; ri < risks.length; ri++) {
-            head.appendChild(el("span", "y7nt-badge y7nt-badge-warn", String(risks[ri])));
+            ap(head, el("span", BG + "warn", String(risks[ri])));
           }
           var upd = updMap[e.id];
           if (upd) {
-            head.appendChild(el("span", "y7nt-badge y7nt-badge-brand", "可更新 v" + upd.latestVersion));
-            if (upd.requiresReapproval) head.appendChild(el("span", "y7nt-badge y7nt-badge-danger", "需重审"));
+            ap(head, el("span", BG + "brand", "可更新 v" + upd.latestVersion));
+            if (upd.requiresReapproval) ap(head, el("span", BG + "danger", "需重审"));
           }
-          main.appendChild(head);
-          if (e.description) main.appendChild(el("div", "y7nt-plugin-desc", e.description));
+          ap(main, head);
+          if (e.description) ap(main, el("div", "y7nt-plugin-desc", e.description));
           var metaLine = el("div", "y7nt-plugin-meta");
-          metaLine.appendChild(el("span", "", "id: " + e.id));
-          if (e.category) metaLine.appendChild(el("span", "", "· " + e.category));
-          if (installedMap[e.id]) metaLine.appendChild(el("span", "", "· 已安装 v" + (installedMap[e.id].version || "0.0.0")));
-          main.appendChild(metaLine);
+          ap(metaLine, el("span", "", "id: " + e.id));
+          if (e.category) ap(metaLine, el("span", "", "· " + e.category));
+          if (installedMap[e.id]) ap(metaLine, el("span", "", "· 已安装 v" + (installedMap[e.id].version || "0.0.0")));
+          ap(main, metaLine);
 
           var actions = el("div", "y7nt-plugin-actions");
           var busy = installingIds.has(e.id);
           var actLabel = busy ? "安装中..." : (upd ? "更新" : (installedMap[e.id] ? "重装" : "安装"));
-          var instBtn = makeBtn("y7nt-btn y7nt-btn-sm " + (upd || !installedMap[e.id] ? "y7nt-btn-primary" : ""), "", actLabel);
+          var instBtn = makeBtn(BT + "sm " + (upd || !installedMap[e.id] ? "y7nt-btn-primary" : ""), "", actLabel);
           instBtn.btn.disabled = busy;
-          instBtn.btn.addEventListener("click", function () {
+          on(instBtn.btn, "click", function () {
             installingIds.add(e.id);
             render();
             void ctrl.installFromMarket(e).then(function () {
@@ -3070,18 +3155,16 @@ export function serializeSettingsUiSource(): string {
               render();
             });
           });
-          actions.appendChild(instBtn.btn);
+          ap(actions, instBtn.btn);
 
-          card.appendChild(tile);
-          card.appendChild(main);
-          card.appendChild(actions);
-          listEl.appendChild(card);
+          ap(card, tile, main, actions);
+          ap(listEl, card);
         })(shown[mi]);
       }
     }
 
     ctrl.subscribe(render);
-    view.appendChild(root);
+    ap(view, root);
     render();
   }
 
@@ -3403,11 +3486,18 @@ export function serializeSettingsUiSource(): string {
       if (!entry || !entry.slug) return;
       registryEntries.set(entry.slug, entry);
       if (entry.module) {
-        if (typeof entry.module.onVueComponentMount === "function") {
-          vueMountListeners.add(entry.module.onVueComponentMount);
-        }
-        if (typeof entry.module.onVueComponentUnmount === "function") {
-          vueUnmountListeners.add(entry.module.onVueComponentUnmount);
+        if (typeof entry.module.onVueComponentMount === "function") vueMountListeners.add(entry.module.onVueComponentMount);
+        if (typeof entry.module.onVueComponentUnmount === "function") vueUnmountListeners.add(entry.module.onVueComponentUnmount);
+        var actSet = __root.__y7ntActivatedRenderers || (__root.__y7ntActivatedRenderers = new Set());
+        if (!actSet.has(entry.slug)) {
+          var actT = typeof entry.module.activate === "function" ? entry.module : (entry.module.default && typeof entry.module.default.activate === "function" ? entry.module.default : null);
+          if (actT) {
+            actSet.add(entry.slug);
+            try {
+              var ar = actT.activate();
+              if (ar && typeof ar.then === "function") ar.catch(function (ae) { console.error("[Y7NT]", entry.slug, ae); });
+            } catch (ae) { console.error("[Y7NT]", entry.slug, ae); }
+          }
         }
       }
       maybeInstallVueProxyHook();
@@ -3453,7 +3543,7 @@ export function serializeSettingsUiSource(): string {
     },
   };
 
-  var __pendingBeforeMount = Array.isArray(__root.__y7ntPendingPlugins)
+  var __pendingBeforeMount = isA(__root.__y7ntPendingPlugins)
     ? __root.__y7ntPendingPlugins.splice(0, __root.__y7ntPendingPlugins.length)
     : [];
 

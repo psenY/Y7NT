@@ -1,148 +1,148 @@
-# Changelog
+# 更新日志（Changelog）
 
-All notable changes to Y7NT are documented in this file.
+本文件记录 Y7NT 的全部重要变更。
 
-The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+格式遵循 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)，版本号遵循[语义化版本规范（SemVer）](https://semver.org/spec/v2.0.0.html)。
 
 ## [Unreleased]
 
-## [0.10.0] - 2026-12-31
+## [0.10.1] - 2026-12-31
 
-Milestones 1–3 release: **3-tier Permission Manager**, **dual-track Manifest vNext + LLQQNT v4 loader**, **built-in `@y7nt/plugin-market`**, **3-tab Settings UI**, CLI permission/store tooling, and companion official plugin repository **[`psenY/Y7NT-Plugins`](https://github.com/psenY/Y7NT-Plugins)** (**6 Manifest vNext plugins**, led by **`y7nt-bot-onebot11`**). Verified with **`230` automated tests** (`220` workspace + `10` examples, `0` failures).
+Wave B 体验、安全透明度、跨仓库兼容性与全文档中文化维护版本。已通过 **`237` 项自动化测试**（`227` 工作区 + `10` 示例，`0` 失败）。
 
 ### Added
-- **3-Tier Permission Manager (`@y7nt/sdk`, `@y7nt/core`, `@y7nt/cli`):**
-  - Classified permissions into **Tier 0 `safe`** (`fs:plugin-data`, `storage:global`, `window:observe`, `preload:register`, `scheme:register`, `ipc:observe`), **Tier 1 `elevated`** (`ipc:transform`, `window:control`, `network:external`, `router:http`, `router:ws`, `storage:account`), and **Tier 2 `kernel`** (`native:read`, `native:listener`, `native:service`).
-  - Added `PermissionManager` (`packages/core/src/runtime/permission-manager.ts`) persisting atomic grants to `<profile>/configs/y7nt-permissions.json` (`schemaVersion: 1`) with safe plugin-ID validation, `pending-approval` gating, and automatic **`pending-reapproval`** when a plugin upgrade requests new elevated or kernel permissions.
-  - Added `classifyManifestTier()`, `classifyPermissionTier()`, `getRequiredApprovalPermissions()`, and `getPermissionDescription()` helpers plus Milestone 1 Manifest vNext fields (`category`, `replaces`, `securityProfile`, `configSchema` enhancements) in `@y7nt/sdk`.
-- **Dual-Track vNext + v4 Loader & Selective Kernel Activation (`@y7nt/core`):**
-  - Launcher and `compat-loader.ts` discover both native Manifest vNext (`manifestVersion: 2`) and legacy LiteLoaderQQNT `manifest_version: 4` plugins side by side.
-  - **Selective kernel activation:** Tier 2 `kernel` plugins keep default `securityProfile: "safe"` untouched until explicitly authorized, activating native kernel access only for approved plugins.
-  - **`replaces` conflict detection:** Flags installed legacy/conflicting plugins replaced by a vNext plugin and supports one-click disablement from the Settings UI and safe opt-in replacement during market installation.
-  - **Declarative `configSchema` UI:** Renders plugin settings forms dynamically in the Settings UI from Manifest vNext `configSchema` definitions (with `secret` masking and prototype-pollution guards).
-- **Built-in Plugin Market (`@y7nt/plugin-market` — 7th workspace package):**
-  - Dual-source registry client supporting the **official `psenY/Y7NT-Plugins` registry** (`registry.json`) and the **community LiteLoaderQQNT v4 registry**, with HTTPS enforcement (loopback allowed for tests), redirect caps (`5`), ETag/TTL disk caching (`y7nt-market-cache.json`, `6 h` default), and optional HTTPS GitHub **mirror prefix** rewriting.
-  - **Daily silent official update checks** (`24 h` interval, unref'd single-shot scheduling) persisted in `y7nt-market.json`.
-  - Safe ZIP installer with mandatory **SHA-256 verification** against official registry checksums, Zip-Slip / symlink rejection, atomic staged swap, and `replaces` conflict gating.
-- **3-Tab Settings UI (`packages/core/src/electron/settings-ui.ts`, `settings-ui-styles.ts`):**
-  - Expanded from 2 pages to **3 tabs**: **`Y7NT 信息`**, **`插件管理`**, and **`插件商店`**.
-  - Added permission badges & approval/revoke modals (safe/elevated/kernel descriptions), `replaces` conflict warning + one-click disable, declarative `configSchema` rendering, store browsing/search/mirror/update checks, and one-click official install.
-  - Measured size after ES2020 tokenizer compaction: **`107,797 B` raw / `29,128 B` gz** (`cold 32.85 ms`, `cached 0.0010 ms`).
-- **CLI Permission & Official Store Commands (`@y7nt/cli`):**
-  - Added `y7nt plugin permissions <id>`, `y7nt plugin grant <id> [--all | --perm <p>]`, and `y7nt plugin revoke <id> [--all | --perm <p>]`.
-  - Extended `y7nt plugin install` to accept **`official/<id>`** with `--mirror <url>` and `--registry <url>` flags (plus SHA-256 verification and post-install permission approval reminders).
-  - Updated `y7nt status` and `y7nt plugin list` to report active elevated/kernel permission grant counts and IDs.
-- **Companion Official Plugin Repository — `psenY/Y7NT-Plugins` (6 Manifest vNext Plugins):**
-  - **`y7nt-bot-onebot11`** (`bot` / `kernel`) — **Primary recommended Bot protocol plugin** implementing **OneBot v11** (replacing Milky as the default recommendation).
-  - **`y7nt-essentials`** (`safe` / `elevated`) — Core daily desktop enhancements.
-  - **`y7nt-anti-recall`** (`safe` / `elevated`) — Anti-recall protection.
-  - **`y7nt-style-studio`** (`safe` / `safe` Tier 0) — Theme & visual customization studio.
-  - **`y7nt-devtools`** (`safe` / `safe` Tier 0) — Safe developer inspection tools.
-  - **`y7nt-utilities`** (`safe` / `elevated`) — On-demand QR decode, opt-in translation, and safe quick-save helpers.
+- **GitHub 访问方式预设与直连失败自动回退（`@y7nt/plugin-market`, `@y7nt/cli`, `@y7nt/core`）：**
+  - 新增 `direct`（直连 GitHub）、`gh-proxy`（`https://gh-proxy.com/`）、`ghfast`（`https://ghfast.top/`）、`ghproxy-net`（`https://ghproxy.net/`）以及自定义 HTTPS 前缀（`custom` / `--mirror <url>`）预设，统一改写 `github.com`、`raw.githubusercontent.com`、`codeload.github.com`、`objects.githubusercontent.com` 且避免重复拼接前缀。
+  - 新增 `autoFallbackMirror`（默认开启，CLI 支持 `--no-auto-fallback-mirror`），在网络错误、超时、`5xx`、`408`、`429` 时自动按序回退至其余预设并反馈 `usedMirror`/`fallbackUsed`；**始终在回退循环外强制执行 SHA-256 校验**，哈希缺失或不匹配立即终止（Fail-Closed）。
+  - 设置面板 **`插件商店`** 将原裸输入框升级为「GitHub 访问方式」下拉选择与「直连失败自动回退加速镜像（仍强制 SHA-256 校验）」开关。
+- **全文档中文优先：** 将根目录 `README.md`、`SECURITY.md`、`CHANGELOG.md`、`docs/` 全部文档及 `examples/` 示例说明统一为中文优先表达，并在文档与 `@y7nt/sdk` 中导出 `PERMISSION_TIER_LABELS`（Tier 0 标注为 `标准权限（无需额外授权）`）。
 
 ### Changed
-- Shifted primary Bot protocol recommendation in docs to **OneBot v11 (`y7nt-bot-onebot11`)**; `@y7nt/bot-milky` (**Milky v1.3.0**, 42 actions, 12 events) remains maintained as an optional legacy/compatibility protocol package.
-- Updated `y7nt init` templates and runtime/UI version constants (`Y7NT_VERSION`, `Y7NT_UI_VERSION`), root and all **7 workspace packages** (plus internal `@y7nt/*` pins and `package-lock.json`) to **`0.10.0`**.
-- Updated `audit:compliance`, `build.mjs`, and `typecheck.mjs` to cover all 7 workspace packages including `@y7nt/plugin-market`.
+- **统一「官方仓库」文案：** 清理源码、设置面板、文档与更新日志中的「Y7NT 官方」表述，统一为「官方仓库」/「官方插件仓库」。
+- **移除默认「安全」背书徽标：** 不再给普通插件、Tier 0 插件或第三方 LLQQNT v4 插件默认贴绿色「安全」徽标，也不再向 v4 记录写入伪造的 `permissionTier: "safe"` / `permissionStatus: "approved"`（CLI 返回中性 `tier: "v4-legacy"`、`status: "not-applicable"`）；UI 仅在需要额外权限（`扩展权限`/`内核权限`/`待授权`/`需重审`）或检测到具体风险时显示对应徽标。
+- **商店缓存与元数据严谨化（`@y7nt/plugin-market`）：** 严格分离权限层级 `entry.tier` 与 `securityProfile`，透传 `author`/`license`/`homepage`，修复跨镜像切换时的 `canonicalUrl` 缓存键、重定向时剥离 `If-None-Match`、10 MiB JSON 体积上限，并避免离线回退错误推进 `lastCheckedAt`。
+- **版本同步：** 根包、全部 **7 个工作区包**（含内部 `@y7nt/*` 依赖与 `package-lock.json`）、`Y7NT_VERSION`、`Y7NT_UI_VERSION` 与 `@y7nt/plugin-market` manifest 统一升级至 **`0.10.1`**。
+
+### Fixed
+- **跨仓库 vNext 渲染器激活（`preload-bundle.ts`, `settings-ui.ts`）：** 通过 `globalThis.__y7ntActivatedRenderers` 保证每窗口仅执行一次 `mod.activate?.()` / `mod.default?.activate?.()`，并隔离同步/异步异常。
+- **`deleting_plugins.remove_data`（`compat-loader.ts`, `@y7nt/cli`）：** 完整兼容 `{ delete_self, delete_data, remove_data }` 字段。
+- **防伪造（Anti-Spoofing）安装校验（`@y7nt/plugin-market`, `compat-loader.ts`, `settings-ui.ts`）：** `install()` / `installById()` 强制核验官方仓库条目（拒绝篡改 `zipUrl`/`sha256` 及伪装为 `community-v4` 的官方插件 ID），设置面板仅传递规范化插件 ID。
+- **声明式 `configSchema` 表单增强（`settings-ui.ts`）：** 支持 `array`（逗号/换行分隔）、`object`（JSON 校验与行内错误提示）、带类型索引的 `enum`（`string`/`number`/`boolean`）、`integer`/`number` 范围与步长校验及输入框焦点保持。
+- **实时 `ctx.config.onChange`（`plugin-manager.ts`, `launcher.ts`）：** 新增 `notifyConfigChange()`，确保 `onSetPluginConfig` 更新内存缓存并安全触发插件监听器。
+- **`multicast-hub` 服务名规范化（`multicast-hub.ts`）：** `normalizeServiceName()` 首字母大写归一化，确保 `msg`、`msgService`、`NodeIKernelMsgService`、`getMsgService` 统一映射为 `MsgService`。
+- **CLI `revoke` / `grant` 与生命周期边界（`@y7nt/cli`, `launcher.ts`, `plugin-manager.ts`）：** 对不存在插件执行 `revoke` 或 `grant --perm` 时返回错误并 **exit 1**；避免为 Tier 0 无 `--perm` 写入空授权；部分撤销状态与 `PermissionManager` 对齐（`pending-reapproval`）；为未打包的 `preload`/`renderer` 扩展权限插件授权时标记 `requiresRestart: true` 并恢复挂起依赖；修复 `reloadPlugin` 对已禁用状态的尊重与激活失败保留 `suspendedBy`。
+- **设置面板弹窗与多冲突提示（`settings-ui.ts`）：** 修复弹窗关闭清理 `activeReq`、`computeListSignature` 状态键完整度及多冲突插件去重显示与一键禁用。
+- **设置面板与测试：** 经 ES2020 tokenizer 压缩后 `settings-ui` 实测 **`106,965 B` raw / `30,714 B` gz**（严守 `< 110 KB raw` / `< 30 KiB gz` 预算），全部 **`237`** 项自动化测试通过（`227` 工作区 + `10` 示例）。
+
+## [0.10.0] - 2026-12-31
+
+Milestones 1–3 正式发布：**三级权限管理器**、**Manifest vNext + LLQQNT v4 双轨加载器**、**内置 `@y7nt/plugin-market` 插件商店**、**三标签页设置面板**、CLI 权限与商店工具，以及配套官方插件仓库 **[`psenY/Y7NT-Plugins`](https://github.com/psenY/Y7NT-Plugins)**（**6 个 Manifest vNext 插件**，以 **`y7nt-bot-onebot11`** 为主力首选）。已通过 **`230` 项自动化测试**（`220` 工作区 + `10` 示例，`0` 失败）。
+
+### Added
+- **三级权限管理器（`@y7nt/sdk`, `@y7nt/core`, `@y7nt/cli`）：**
+  - 将权限划分为 **Tier 0 `标准权限（无需额外授权）`**（`fs:plugin-data`, `storage:global`, `window:observe`, `preload:register`, `scheme:register`, `ipc:observe`）、**Tier 1 `扩展权限`**（`ipc:transform`, `window:control`, `network:external`, `router:http`, `router:ws`, `storage:account`）与 **Tier 2 `内核权限`**（`native:read`, `native:listener`, `native:service`）。
+  - 新增 `PermissionManager`（`packages/core/src/runtime/permission-manager.ts`），将授权原子写入 `<profile>/configs/y7nt-permissions.json`（`schemaVersion: 1`），支持安全插件 ID 校验、`待授权`（`pending-approval`）拦截，以及插件升级新增敏感权限时自动切为 **`需重审`（`pending-reapproval`）**。
+  - 在 `@y7nt/sdk` 中新增 `classifyManifestTier()`、`classifyPermissionTier()`、`getRequiredApprovalPermissions()`、`getPermissionDescription()` 以及 Manifest vNext 扩展字段（`category`、`replaces`、`securityProfile`、`configSchema` 增强）。
+- **Manifest vNext + v4 双轨加载器与选择性内核激活（`@y7nt/core`）：**
+  - 启动器与 `compat-loader.ts` 支持并行发现原生 Manifest vNext（`manifestVersion: 2`）与传统 LiteLoaderQQNT `manifest_version: 4` 插件。
+  - **选择性内核激活：** 在用户显式授权 `内核权限` 插件前，默认 `securityProfile: "safe"` 保持不变；仅对已授权的内核插件按需启用内核能力。
+  - **`replaces` 冲突检测：** 当 vNext 插件声明替代某个已安装的传统/冲突插件时，在设置面板标记冲突并提供一键禁用，并在商店安装前进行确认拦截。
+  - **声明式 `configSchema` 设置表单：** 根据 Manifest vNext 的 `configSchema` 自动渲染原生设置控件（支持 `secret` 脱敏与防原型污染守卫）。
+- **内置插件商店（`@y7nt/plugin-market` —— 第 7 个工作区包）：**
+  - 双源注册表客户端，同时支持**官方插件仓库 `psenY/Y7NT-Plugins`**（`registry.json`）与 **LLQQNT v4 社区列表**，强制 HTTPS（本地回环测试例外）、重定向限制（`5`）、ETag/TTL 磁盘缓存（`y7nt-market-cache.json`，默认 `6 h`）以及 GitHub 加速镜像前缀改写。
+  - **每日静默更新检查**（`24 h` 周期，unref 单次调度），状态持久化于 `y7nt-market.json`。
+  - 加固 ZIP 安装器：官方插件仓库归档强制 **SHA-256 校验**、Zip-Slip/符号链接拒绝、同级目录原子交换以及 `replaces` 冲突门控。
+- **三标签页设置面板（`packages/core/src/electron/settings-ui.ts`, `settings-ui-styles.ts`）：**
+  - 由原 2 页扩展为 **3 个标签页**：**`Y7NT 信息`**、**`插件管理`** 与 **`插件商店`**。
+  - 新增权限徽标与授权/撤销弹窗、`replaces` 冲突警示与一键禁用、声明式 `configSchema` 表单、商店浏览/搜索/镜像配置/更新检查及一键安装。
+  - 经 ES2020 tokenizer 压缩后实测体积：**`107,797 B` raw / `29,128 B` gz**（`cold 32.85 ms`, `cached 0.0010 ms`）。
+- **CLI 权限与官方插件仓库命令（`@y7nt/cli`）：**
+  - 新增 `y7nt plugin permissions <id>`、`y7nt plugin grant <id> [--all | --perm <p>]`、`y7nt plugin revoke <id> [--all | --perm <p>]`。
+  - 扩展 `y7nt plugin install` 支持 **`official/<id>`** 以及 `--mirror <url>`、`--registry <url>` 参数（含强制 SHA-256 校验与安装后权限授权提示）。
+  - 更新 `y7nt status` 与 `y7nt plugin list`，展示已授权扩展/内核权限数量及 ID。
+- **配套官方插件仓库 —— `psenY/Y7NT-Plugins`（6 个 Manifest vNext 插件）：**
+  - **`y7nt-bot-onebot11`**（`bot` / `内核权限`）—— **主力首选 Bot 协议插件（OneBot v11）**，替代 Milky 作为默认推荐方案。
+  - **`y7nt-essentials`**（`safe` / `扩展权限`）—— 日常桌面增强套件。
+  - **`y7nt-anti-recall`**（`safe` / `扩展权限`）—— 防撤回消息保护。
+  - **`y7nt-style-studio`**（`safe` / `标准权限（无需额外授权）`）—— 主题与视觉样式工坊。
+  - **`y7nt-devtools`**（`safe` / `标准权限（无需额外授权）`）—— 开发者调试与性能检查面板。
+  - **`y7nt-utilities`**（`safe` / `扩展权限`）—— 按需二维码识别、可选翻译与便捷保存工具。
+
+### Changed
+- 文档中的主力 Bot 协议推荐切换至 **OneBot v11（`y7nt-bot-onebot11`）**；`@y7nt/bot-milky`（**Milky v1.3.0**，42 actions、12 events）作为可选兼容协议包保留维护。
+- 更新 `y7nt init` 模板与运行时/UI 版本常量（`Y7NT_VERSION`、`Y7NT_UI_VERSION`），将根包及全部 **7 个工作区包**（含内部 `@y7nt/*` 依赖与 `package-lock.json`）统一升级至 **`0.10.0`**。
+- 更新 `audit:compliance`、`build.mjs` 与 `typecheck.mjs`，覆盖包括 `@y7nt/plugin-market` 在内的全部 7 个工作区包。
 
 ## [0.9.0] - 2026-12-31
 
-Consolidates Waves 2–6 hardening, features, reliability polish, and CI integration (**210 tests total**: `200` workspace + `10` examples, `0` failures).
+汇总 Waves 2–6 加固、功能扩展、可靠性打磨与 CI 集成（总计 **210 项测试**：`200` 工作区 + `10` 示例，`0` 失败）。
 
-### Wave 6 — Reliability, POSIX/Syscall Polish & Deterministic Tests
-- Eliminated `existsSync` TOCTOU races in `scheme-registry.ts`, `local-protocol.ts`, and `router.ts` (direct `statSync`/`realpathSync` with `ENOENT`/`ENOTDIR` handling and case-sensitive POSIX / case-insensitive `win32` containment checks).
-- Validated and parsed `manifest.json` **before** deactivating the running plugin in `PluginManager.reload()` so malformed reloads never kill a live plugin.
-- Guarded `window-tracker.ts` against attaching/removing listeners on already-destroyed `WebContents`.
-- Made `hashProfileRoot()` / `resolveDaemonPipePath()` case-preserving on POSIX while keeping case-insensitive hashing on `win32` (`@y7nt/daemon`).
-- Fixed case-insensitive `win32` zip destination containment in CLI `validateZipEntryName()`.
-- Replaced fragile sleep-based assertions with deterministic `waitFor()` helpers across test suites (`200/200` workspace + `10/10` examples).
+### Wave 6 — 可靠性、POSIX/系统调用打磨与确定性测试
+- 消除 `scheme-registry.ts`、`local-protocol.ts` 与 `router.ts` 中的 `existsSync` TOCTOU 竞态（直接采用 `statSync`/`realpathSync` 处理 `ENOENT`/`ENOTDIR`，POSIX 区分大小写、`win32` 忽略大小写）。
+- `PluginManager.reload()` 在停用当前运行插件**之前**先行解析校验 `manifest.json`，避免错误重载杀死在线插件。
+- `window-tracker.ts` 增加守卫，防止在已销毁的 `WebContents` 上绑定或移除监听器。
+- `@y7nt/daemon` 中 `hashProfileRoot()` / `resolveDaemonPipePath()` 在 POSIX 保留大小写、在 `win32` 忽略大小写。
+- 修复 CLI `validateZipEntryName()` 在 `win32` 上的大小写不敏感路径包含检查。
+- 将测试套件中脆弱的 sleep 断言替换为确定性 `waitFor()` 辅助函数（`200/200` 工作区 + `10/10` 示例）。
 
-### Wave 5 — ES2020 Tokenizer Compactor, Live Slow-Call Wiring, Boot Polish & SDK SSE Contracts
-- Upgraded `settings-ui-compact.ts` to a full zero-dependency ES2020 tokenizer compactor (regex/template/ASI-safe): Settings UI shrunk to **`82,306 B` raw / `22,181 B` gz** (~82 KB / ~22 KB).
-- Wired live `slowCalls` tracking into plugin cards and polished boot helpers (`bootstrap-adapter.ts`, `process-guard.ts`, `profile.ts`, `updater-watch.ts`, `compat-loader.ts`, `electron-bridge.ts`).
-- Exported `SseConnection`, `SseHandler`, `SseRouteOptions`, and optional `PluginRouter.sse?` in `@y7nt/sdk` matching `HostRouter`.
-- Wired `npm run test:examples` into the **4-job CI matrix** (Node 22 + 24 × Ubuntu + Windows).
+### Wave 5 — ES2020 Tokenizer 压缩器、实时慢调用接入、启动优化与 SDK SSE 契约
+- `settings-ui-compact.ts` 升级为完整零依赖 ES2020 tokenizer 压缩器（兼容正则、模板字符串与 ASI）：设置面板压缩至 **`82,306 B` raw / `22,181 B` gz**。
+- 将实时 `slowCalls` 统计接入插件卡片，并打磨启动辅助模块（`bootstrap-adapter.ts`、`process-guard.ts`、`profile.ts`、`updater-watch.ts`、`compat-loader.ts`、`electron-bridge.ts`）。
+- 在 `@y7nt/sdk` 中导出 `SseConnection`、`SseHandler`、`SseRouteOptions` 与可选 `PluginRouter.sse?`，对齐 `HostRouter`。
+- 将 `npm run test:examples` 接入 **四矩阵 CI**（Node 22 + 24 × Ubuntu + Windows）。
 
-### Wave 4 — Milky v1.3.0 Completion, Router SSE/WS, CLI Power Tools & Examples
-- **Milky v1.3.0 (`@y7nt/bot-milky`):**
-  - Expanded from 32 → **42 actions** (+10: `get_user_profile`, `get_friend_requests`, `set_group_member_special_title`, `get_group_announcements`, `send_group_announcement`, `rename_group_file_folder`, `delete_group_file_folder`, `move_group_file`, `get_forwarded_messages`, `get_resource_temp_url`; `accept_friend_request` supports `is_filtered`; `get_login_info` `nickname` falls back to `""`).
-  - Expanded from 7 → **12 event types** (+5: `bot_offline`, `group_admin_change`, `group_mute`, `group_whole_mute`, `group_name_change`) with dedup and safe field parsing.
-  - Added **SSE `/event`** endpoint (`/api/plugins/bot-milky/event`) with keepalive `: ping` timer, disconnect/`ctx.effect` cleanup, and `writableLength`/`bufferedAmount` backpressure guard (1 MiB).
-  - Hardened **WS transport** with feature-detected optional `ping()`/`onPong()` keepalive, `readyState` checks, and `bufferedAmount` backpressure guard (4 MiB, closes `1008`).
-- **Router SSE/WS & Security Hardening (`@y7nt/core`, `@y7nt/sdk`):**
-  - Implemented RFC 6455 `WsConnection` `bufferedAmount`, `readyState`, `ping()`, `pong()`, and `onPong()` (with 125 B control frame guard) plus `HostRouter.sse()` (`text/event-stream`, CRLF-safe `event`/`id`, multiline `data:`, auto-close on `close()`).
-  - Replaced length-dependent Bearer check with fixed 32-byte **SHA-256 digest** `crypto.timingSafeEqual` in `timingSafeEqualToken()`.
-  - Hardened `readRequestBody` with early `Content-Length` check and **streaming `413` body limit** (`Connection: close`), plus `headersTimeout`/`requestTimeout`/`keepAliveTimeout` options.
-  - Added **prototype-pollution schema guards** (`__proto__`/`constructor`/`prototype` rejection) in `manifest-validator.ts` (depth cap `16`) and `settings-registry.ts`, plus `fiber-scope.ts` parent cleanup, `preload-registry.ts` empty-string partition fix, and `scheme-registry.ts` `maxEntries <= 0` guard.
-- **Preload Bundle Slimming (`@y7nt/core/launcher`):**
-  - Slimmed generated preload bundle with lossless runtime hydration (default omission, `_PP` omission, prefix codec for non-`__rendererEntries` fields, template compaction): empty lazy bundle `10,676 B` → **`9,870 B`** (**−7.6%**); live 7-plugin bundle **`32,390 B`**.
-- **CLI Power Tools & Real-Profile Paths (`@y7nt/cli`):**
-  - Fixed `doctor` and `status` to resolve real `<profile>/configs/` and `<profile>/logs/` directories first (with `data/` fallback) and redact nested `router.token`.
-  - Added **`y7nt config <list|get|set|reset>`** (strict key allowlist, atomic writes, explicit warning when enabling `bot` profile).
-  - Added **`y7nt logs [--lines N] [--level INFO|WARN|ERROR] [--json]`** (bounded 2 MiB tail reader, redacts `Bearer`, `"token":"..."`, `token=`, and `authorization:` before output).
-  - Added **`y7nt plugin audit [--profile <dir>] [--json]`** (read-only compatibility and perf-risk scanner over `<profile>/plugins/`).
-- **Developer Examples & CI (`examples/`, `.github/workflows/ci.yml`):**
-  - Added 3 runnable zero-dependency MIT starter projects under `examples/` (`hello-gui-plugin`, `echo-bot-milky`, `native-event-plugin`) plus `examples/examples.test.mjs` (**10/10** passing).
-  - Added `"test:examples": "node --test examples/examples.test.mjs"` to root `package.json` and wired it into `.github/workflows/ci.yml` after `npm test`.
+### Wave 4 — Milky v1.3.0 补完、路由 SSE/WS、CLI 工具增强与示例工程
+- **Milky v1.3.0（`@y7nt/bot-milky`）：**
+  - action 从 32 扩展至 **42**（新增 `get_user_profile`、`get_friend_requests`、`set_group_member_special_title`、`get_group_announcements`、`send_group_announcement`、`rename_group_file_folder`、`delete_group_file_folder`、`move_group_file`、`get_forwarded_messages`、`get_resource_temp_url`；`accept_friend_request` 支持 `is_filtered`；`get_login_info` 中 `nickname` 默认回退为 `""`）。
+  - 事件从 7 类扩展至 **12 类**（新增 `bot_offline`、`group_admin_change`、`group_mute`、`group_whole_mute`、`group_name_change`，含去重与安全字段解析）。
+  - 新增 **SSE `/event`** 端点（`/api/plugins/bot-milky/event`），支持 `: ping` 心跳、断连/`ctx.effect` 清理与 `1 MiB` 背压保护。
+  - 加固 **WS 传输**：特性探测可选 `ping()`/`onPong()` 心跳、`readyState` 校验与 `4 MiB` 背压断开（`1008`）。
+- **路由 SSE/WS 与安全加固（`@y7nt/core`, `@y7nt/sdk`）：**
+  - 实现 RFC 6455 `WsConnection` 的 `bufferedAmount`、`readyState`、`ping()`、`pong()`、`onPong()`（125 B 控制帧保护）以及 `HostRouter.sse()`。
+  - 将长度相关的 Bearer 校验替换为固定 32 字节 **SHA-256 摘要** `crypto.timingSafeEqual`。
+  - `readRequestBody` 增加早期 `Content-Length` 校验与**流式 `413` 请求体限制**（`Connection: close`）以及超时选项。
+  - `manifest-validator.ts`（深度上限 `16`）与 `settings-registry.ts` 增加原型污染防护；修复 `fiber-scope.ts`、`preload-registry.ts` 与 `scheme-registry.ts` 边界问题。
+- **预加载包瘦身（`@y7nt/core/launcher`）：** 空懒加载包从 `10,676 B` 降至 **`9,870 B`**（**−7.6%**）；7 插件实测 **`32,390 B`**。
+- **CLI 工具增强（`@y7nt/cli`）：** 修正 `doctor`/`status` 优先读取 `<profile>/configs/` 与 `<profile>/logs/`；新增 **`y7nt config <list|get|set|reset>`**、脱敏 **`y7nt logs`** 与只读 **`y7nt plugin audit`**。
+- **示例工程与 CI（`examples/`, `.github/workflows/ci.yml`）：** 新增 3 个可运行零依赖 MIT 示例及 `examples/examples.test.mjs`（**10/10**）。
 
-### Wave 2 & Wave 3 — Zero-Wildcard IPC, Security Hardening, E2E Chaos Suite & Release Hygiene
-- Eliminated the permanent wildcard `"*"` IPC observer in `compat-ipc`; added zero-allocation `IpcPacketPredicate` (`1.40 ms / 10k` unmatched Wave 2 baseline, `1.75 ms` measured in v0.9.0; `6.00 ms / 10k` 50-plugin/100-`cmdName` Wave 2 baseline, `7.14 ms` measured in v0.9.0).
-- Evaluated `setBackgroundThrottling(role !== "main" && role !== "chat")` dynamically on `dom-ready`/`did-navigate`, switched `rendererCssBoost` to non-clipping `contain: style;`, expanded lightweight window guards, lazy-served `y7nt://internal/settings-ui.js`, and added byte-equals / SHA-256 skip-write checks.
-- Added bounded `BootLogger` (2,000-line cap + 2 MB `.1` rotation), O(1) `LogStore` ring buffer, capped `PluginWatchdog` (`maxPlugins = 256`), rolling `windowMs` `HDRHistogram` preserving `bootMax`, and `randomUUID()` async atomic writes with `writeGeneration` guards.
-- Enforced `isSafePluginSlug()`, sibling-dir staged atomic installs with rollback, `resolveRealPathWithAncestors()`, `safeOpenExternal()` allowlist, deterministic `compareSemver()` duplicate-slug resolution, topology warnings, hardened `.zip` extraction (`5,000` entries / `256 MB` caps, fail-closed `python3 zipfile` and 9-column `unzip -Z -l`), `local://` `Range` (`206`/`416`) / `HEAD` / extended media MIME + `corsEnabled: true`, and `ShadowRoot.host` traversal in `vue-hook.ts`.
-- Hardened `@y7nt/daemon` (POSIX `0o700`/`0o600` UDS + live-probe stale check, `maxMetaBytes`/`maxFrameBytes`/pre-auth/`maxConnections` limits, `isValidFileRef()`, `writeFrameVectored()`, duplicate `instanceId` eviction fix, graceful shutdown timeout), `@y7nt/core/bridge` (continuous backoff+jitter reconnect, `connectingPromise`, heartbeat watchdog, coalesced frames, fail-soft encoding), and native kernel hook (`onSessionOffline` teardown, same-UIN re-login reset, non-caching failed `init()`, unsubscribe disposers, `dlopen-hook` isolation, `multicast-hub` cleanup).
-- Added Wave 3 E2E hardening/chaos suite, per-package `LICENSE` files, clean tarballs (`npm run check:pack`), and 4-job Node 22+24 × Ubuntu+Windows CI matrix.
-- Fixed `parseFlags()` with per-command boolean flags, added `--version`/`-v`, updated `y7nt init` templates to dynamic `>=${Y7NT_VERSION}` / `^${Y7NT_VERSION}` (`0.9.0`) and `typescript: "^7.1.2"`, and added `y7nt doctor --profile`, `y7nt status`, and `y7nt plugin list|enable|disable|install|remove`.
-- Added Settings UI keyboard nav (`/` & `Esc`), ARIA modals, drag-and-drop install zone, richer plugin cards (`thumb`, `authors`, safe `repository`, `dependencies`, `慢调用 N/5`), sanitized `复制诊断信息` export, and signature-deduped rendering.
-- Bumped root and all 6 workspace packages (plus internal `@y7nt/*` dependencies and runtime/UI version constants) to `0.9.0`.
+### Wave 2 & Wave 3 — 零通配符 IPC、安全加固、混沌 E2E 与发布规范
+- 移除 `compat-ipc` 常驻通配符 `"*"` 观察器，新增零分配 `IpcPacketPredicate`。
+- 基于 `dom-ready`/`did-navigate` 动态评估 `setBackgroundThrottling`，`rendererCssBoost` 改用非裁剪 `contain: style;`；懒加载 `y7nt://internal/settings-ui.js` 并支持字节比对/SHA-256 跳过写入。
+- 新增有界 `BootLogger`（2,000 行缓冲 + 2 MB `.1` 轮转）、O(1) `LogStore` 环形缓冲、上限 256 的 `PluginWatchdog`、保留 `bootMax` 的滑动窗口 `HDRHistogram` 以及 `randomUUID()` 异步原子写。
+- 强制 `isSafePluginSlug()`、同级目录原子暂存安装与回滚、`resolveRealPathWithAncestors()`、`safeOpenExternal()` 白名单、`compareSemver()` 去重、拓扑警告、加固 ZIP 解压、`local://` `Range`（`206`/`416`）/`HEAD`/扩展媒体 MIME + `corsEnabled: true` 以及 `ShadowRoot.host` 遍历。
+- 加固 `@y7nt/daemon`、`@y7nt/core/bridge` 与原生内核 hook。
+- 新增 Wave 3 混沌加固 E2E 套件、各包独立 `LICENSE`、`npm run check:pack` 与四矩阵 CI。
+- 修复 `parseFlags()`、新增 `--version`/`-v`、更新 `y7nt init` 模板、完善设置面板快捷键（`/` 与 `Esc`）、ARIA 弹窗、拖拽安装、富卡片（含 `慢调用 N/5`）与脱敏 `复制诊断信息`。
 
 ## [0.8.0] - 2026-12-31
 
-Commit `5ae0308`:
-- Fixed Ubuntu CI compatibility issues.
-- Applied fixes discovered from the official **89-plugin LiteLoaderQQNT registry audit** (84 exist, 82 v4, 0 `.node`, 2 `.wasm`, 8 `thumbnail` alias, 1 `euphony` duplicate slug resolved by semver).
-- Redesigned the Y7NT Settings UI into a clean 2-page layout (`Y7NT 信息` / `插件管理`) with modular styles (`settings-ui-styles.ts`).
-- Bumped all workspace packages to `0.8.0`.
+Commit `5ae0308`：修复 Ubuntu CI 兼容性；应用 **89 款官方 LiteLoaderQQNT 插件列表审计**发现的修复（84 存在、82 v4、0 `.node`、2 `.wasm`、8 `thumbnail` 别名、1 `euphony` 重名）；设置面板重构为双页布局；全包升级至 `0.8.0`。
 
 ## [0.7.0] - 2026-12-31
 
-Commit `a2d7987`:
-- Achieved LiteLoaderQQNT manifest v4 spec parity.
-- Added standalone `vue-hook` registry support.
-- Added `local://root` and `local://profile` protocol authority resolution.
-- Introduced the 15-plugin local ecosystem audit harness (`scripts/compat-ecosystem-audit.mjs`).
+Commit `a2d7987`：对齐 LiteLoaderQQNT manifest v4 规范；支持独立 `vue-hook` 注册表；支持 `local://root` 与 `local://profile`；引入 15 款本地插件审计脚手架（`scripts/compat-ecosystem-audit.mjs`）。
 
 ## [0.6.1] - 2026-12-31
 
-Commit `d92fd2f`:
-- Restored lazy Settings UI and plugin injection on QQNT `#/blank` window pool.
-- Added `bypassCSP` and CORS support for `y7nt://` scheme.
+Commit `d92fd2f`：恢复 QQNT `#/blank` 窗口池上的设置面板与插件懒注入；为 `y7nt://` 协议增加 `bypassCSP` 与 CORS 支持。
 
 ## [0.6.0] - 2026-12-31
 
-Commit `8969862`:
-- Introduced default strict **`safe` security profile** (zero `wrapper.node` hook, zero TCP port on GUI profiles) and persistent `y7nt-config.json`.
-- Implemented O(1) indexed `compat-ipc` dispatch, lazy `y7nt://internal/settings-ui.js` preload bundle, and live Event-Loop / per-plugin profiler (`perf-profiler.ts`) with slow-call auto-throttling.
+Commit `8969862`：引入默认严格 **`safe` 安全模式**与持久化 `y7nt-config.json`；实现 O(1) 索引 `compat-ipc` 分发、懒加载 `y7nt://internal/settings-ui.js` 与带慢调用自动限流的实时性能剖析器。
 
 ## [0.5.1] - 2026-12-31
 
-Commit `68a2c8e`:
-- Attached live `wrapper.node` engine/session via shadow-target proxies and dual `dlopen` export patching in `@y7nt/core` and `@y7nt/bot-milky`.
+Commit `68a2c8e`：在 `@y7nt/core` 与 `@y7nt/bot-milky` 中通过影子代理与双重 `dlopen` 导出补丁挂载在线 `wrapper.node` 引擎/会话。
 
 ## [0.5.0] - 2026-12-31
 
-Commit `235bc52`:
-- Added **`@y7nt/daemon`** (E1 split-process Named-Pipe / UDS daemon) with binary framing (`FRAME_JSON`, `FRAME_BINARY`, `FRAME_FILE_REF`), CSPRNG handshake auth, multi-QQ routing, and zero-QQ-restart HMR.
-- Added thin in-QQ daemon bridge (`@y7nt/core/bridge`) and `y7nt daemon start|status|stop` CLI commands.
+Commit `235bc52`：新增 **`@y7nt/daemon`** 分进程守护进程（二进制帧、CSPRNG 握手、多 QQ 路由、零重启 QQ HMR）、`@y7nt/core/bridge` 瘦桥与 `y7nt daemon start|status|stop`。
 
 ## [0.2.0] - 2026-12-31
 
-Commits `3a69bd0`, `e5879b7`, `940db5c`, `436bcdb`:
-- Added live Electron 40 QQNT `launcher.cjs` with frozen/getter-only native object support and fixed CLI CJS entry.
-- Added Y7NT Settings panel, 12 `setting-*` web components, and renderer hook registry.
-- Added real N-API-safe `wrapper.node` interception, `raw-protocol` helpers, stealth/UI fixes, and CLI `migrate` / `launch --zero-disk` commands.
+Commits `3a69bd0`, `e5879b7`, `940db5c`, `436bcdb`：新增 Electron 40 QQNT `launcher.cjs`、Y7NT 设置面板与 12 个 `setting-*` 组件、N-API 安全 `wrapper.node` 拦截、`raw-protocol` 辅助模块以及 CLI `migrate` / `launch --zero-disk`。
 
 ## [0.1.0] - 2026-12-31
 
-Commit `b585786`:
-- Initial clean-room MIT release of the 5-layer Y7NT monorepo (`@y7nt/sdk`, `@y7nt/core`, `@y7nt/compat-liteloader-v4`, `@y7nt/bot-milky`, `@y7nt/cli`) with zero external runtime dependencies and automated compliance auditing (`scripts/audit-compliance.mjs`).
+Commit `b585786`：Y7NT 五层架构 monorepo 首个净室 MIT 版本（`@y7nt/sdk`, `@y7nt/core`, `@y7nt/compat-liteloader-v4`, `@y7nt/bot-milky`, `@y7nt/cli`），零外部运行时依赖并配备 `scripts/audit-compliance.mjs` 合规审计。

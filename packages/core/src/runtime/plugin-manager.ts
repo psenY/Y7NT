@@ -110,6 +110,7 @@ interface ManagedPluginRecord {
   programmaticHooks?: PluginLifecycleHooks;
   scope?: FiberScope;
   context?: PluginContext;
+  syncConfig?: (next: Record<string, unknown>) => void;
   isolates: Map<string, AccountIsolateStore>;
 }
 
@@ -180,7 +181,12 @@ async function atomicWriteJsonAsync(
   }
 }
 
-function createFileConfigApi(configDir: string, manifest: ManifestVNext): PluginConfigApi {
+interface ManagedConfigApi {
+  api: PluginConfigApi;
+  syncFromHost(next: Record<string, unknown>): void;
+}
+
+function createFileConfigApi(configDir: string, manifest: ManifestVNext): ManagedConfigApi {
   const filePath = join(configDir, "config.json");
   const listeners = new Set<(next: Record<string, unknown>, prev: Record<string, unknown>) => void>();
 
@@ -207,23 +213,29 @@ function createFileConfigApi(configDir: string, manifest: ManifestVNext): Plugin
     await atomicWriteJsonAsync(configDir, filePath, data);
   };
 
-  return {
+  const notifyListeners = (prev: Record<string, unknown>): void => {
+    for (const listener of [...listeners]) {
+      try {
+        listener({ ...data }, { ...prev });
+      } catch {
+        // Isolate listener error so one plugin cannot break config updates.
+      }
+    }
+  };
+
+  const api: PluginConfigApi = {
     get: () => ({ ...data }),
     async set(next) {
       const prev = data;
       data = { ...next };
       await persist();
-      for (const listener of [...listeners]) {
-        listener({ ...data }, { ...prev });
-      }
+      notifyListeners(prev);
     },
     async patch(partial) {
       const prev = data;
       data = { ...data, ...partial };
       await persist();
-      for (const listener of [...listeners]) {
-        listener({ ...data }, { ...prev });
-      }
+      notifyListeners(prev);
       return { ...data };
     },
     onChange(handler) {
@@ -231,6 +243,15 @@ function createFileConfigApi(configDir: string, manifest: ManifestVNext): Plugin
       return () => {
         listeners.delete(handler);
       };
+    },
+  };
+
+  return {
+    api,
+    syncFromHost(next) {
+      const prev = data;
+      data = { ...defaults, ...next };
+      notifyListeners(prev);
     },
   };
 }
@@ -466,7 +487,9 @@ export class PluginManager {
     const pluginId = record.manifest.id;
     const paths = this.createPaths(pluginId, record.pluginDir);
     const logger = createScopedLogger(pluginId, this.logs);
-    const config = createFileConfigApi(paths.configDir, record.manifest);
+    const managedConfig = createFileConfigApi(paths.configDir, record.manifest);
+    record.syncConfig = managedConfig.syncFromHost;
+    const config = managedConfig.api;
     const pluginRouter = this.router.createPluginRouter(pluginId);
 
     const services: PluginServiceRegistry = {
@@ -643,6 +666,7 @@ export class PluginManager {
       record.hooks = undefined;
       record.context = undefined;
       record.scope = undefined;
+      record.syncConfig = undefined;
       record.state = nextState;
       record.suspendedBy = suspendedBy;
       logger.info(`Unloaded plugin "${record.manifest.id}" -> ${nextState}`);
@@ -747,6 +771,38 @@ export class PluginManager {
   }
 
   /**
+   * Synchronizes an externally updated config.json object into a running
+   * plugin's in-memory cache and fires its `ctx.config.onChange` listeners.
+   */
+  notifyConfigChange(pluginId: string, next: Record<string, unknown>): boolean {
+    const record = this.plugins.get(pluginId);
+    if (!record || !record.syncConfig) return false;
+    record.syncConfig(next);
+    return true;
+  }
+
+  /**
+   * Restores any dependents that were suspended when `pluginId` stopped,
+   * provided `pluginId` is currently active.
+   */
+  async restoreSuspendedDependents(pluginId: string): Promise<string[]> {
+    const record = this.plugins.get(pluginId);
+    if (!record || record.state !== "active") return [];
+    const restored: string[] = [];
+    const graph = this.getDependencyGraph();
+    for (const m of graph.order) {
+      const depRecord = this.plugins.get(m.id);
+      if (!depRecord || depRecord.disabled || depRecord.state !== "suspended") continue;
+      if (depRecord.suspendedBy !== pluginId) continue;
+      const depState = await this.activateRecord(depRecord);
+      if (depState === "active") {
+        restored.push(m.id);
+      }
+    }
+    return restored;
+  }
+
+  /**
    * Re-enables a disabled plugin and restores any dependents suspended by it
    * in topological order.
    */
@@ -757,19 +813,9 @@ export class PluginManager {
     record.disabled = false;
     const nextState = await this.activateRecord(record);
 
-    const restored: string[] = [];
-    if (nextState === "active") {
-      const graph = this.getDependencyGraph();
-      for (const m of graph.order) {
-        const depRecord = this.plugins.get(m.id);
-        if (!depRecord || depRecord.disabled || depRecord.state !== "suspended") continue;
-        if (depRecord.suspendedBy !== pluginId) continue;
-        const depState = await this.activateRecord(depRecord);
-        if (depState === "active") {
-          restored.push(m.id);
-        }
-      }
-    }
+    const restored = nextState === "active"
+      ? await this.restoreSuspendedDependents(pluginId)
+      : [];
 
     return { enabled: pluginId, restored };
   }
@@ -784,6 +830,9 @@ export class PluginManager {
   }> {
     const record = this.plugins.get(pluginId);
     if (!record) throw new Error(`Plugin "${pluginId}" not found`);
+    if (record.disabled) {
+      return { reloaded: pluginId, restoredDependents: [], state: record.state };
+    }
 
     // Read, parse, and validate manifest.json before deactivating the running plugin.
     let nextManifest: ManifestVNext | undefined;
@@ -860,7 +909,20 @@ export class PluginManager {
     }
 
     this.watchdog.reset(pluginId);
-    const nextState = await this.activateRecord(record);
+    let nextState: PluginState;
+    try {
+      nextState = await this.activateRecord(record);
+    } catch (err) {
+      // If reactivation throws, keep dependents suspended with a clear pointer to `pluginId`
+      // and surface the error without losing state consistency.
+      for (const depId of activeDepsInOrder) {
+        const depRecord = this.plugins.get(depId);
+        if (depRecord && !depRecord.disabled && depRecord.state === "suspended") {
+          depRecord.suspendedBy = pluginId;
+        }
+      }
+      throw err;
+    }
 
     const restoredDependents: string[] = [];
     if (nextState === "active") {

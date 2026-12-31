@@ -845,8 +845,8 @@ describe("settings-ui/injector-and-hooks", () => {
     });
   }
 
-  it("uses Y7NT_UI_VERSION = 0.10.0 and reads dynamic bootMeta.version", async () => {
-    assert.equal(Y7NT_UI_VERSION, "0.10.0");
+  it("uses Y7NT_UI_VERSION = 0.10.1 and reads dynamic bootMeta.version", async () => {
+    assert.equal(Y7NT_UI_VERSION, "0.10.1");
 
     const env = createMockDomEnv({
       hash: "",
@@ -1638,7 +1638,7 @@ describe("preload-bundle/v061-blank-pool-and-pending-registry", () => {
     const env = createMockDomEnv({
       hash: "#/setting/settings/common",
       pathname: "/renderer/index.html",
-      bootMeta: { version: "0.10.0", installVueHelper: false },
+      bootMeta: { version: "0.10.1", installVueHelper: false },
     });
     const dom = env.buildSettingsDom();
 
@@ -2273,7 +2273,9 @@ describe("settings-ui/m1-3tab-permissions-and-market", () => {
     numInput.value = "3001";
     numInput.dispatchEvent({ type: "change", target: numInput });
     const enumSel = cfgWrap.querySelector('[data-cfg-key="mode"]');
-    enumSel.value = "http";
+    const httpOpt = [...enumSel.children].find((o) => o.textContent === "http");
+    assert.ok(httpOpt, "enum option 'http' should exist");
+    enumSel.value = httpOpt.value;
     enumSel.dispatchEvent({ type: "change", target: enumSel });
     const boolSw = cfgWrap.querySelector('[data-cfg-key="enabled"]');
     boolSw.click();
@@ -2307,15 +2309,31 @@ describe("settings-ui/m1-3tab-permissions-and-market", () => {
     assert.ok(updBanner && updBanner.classList.contains("is-visible"));
     assert.ok(view.textContent.includes("Y7NT Anti-Recall"));
 
-    // Save mirror prefix & toggle auto-update
+    // GitHub access preset selector, custom mirror prefix & autoFallbackMirror / auto-update toggles
+    const presetSel = view.querySelector('[data-market-preset="1"]');
+    assert.ok(presetSel, "GitHub access preset <select> should exist");
+    const presetValues = [...presetSel.children].map((o) => o.value);
+    assert.deepEqual(presetValues, ["direct", "gh-proxy", "ghfast", "ghproxy-net", "custom"]);
+    presetSel.value = "gh-proxy";
+    presetSel.dispatchEvent({ type: "change", target: presetSel });
+    await new Promise((r) => setImmediate(r));
+    assert.ok(calls.some((c) => c.ch === "y7nt:market:setSettings" && c.args[0].mirrorPreset === "gh-proxy" && c.args[0].mirrorPrefix === "https://gh-proxy.com/"));
+
+    presetSel.value = "custom";
+    presetSel.dispatchEvent({ type: "change", target: presetSel });
     const mirrorInput = view.querySelector('[data-market-mirror="1"]');
+    assert.equal(mirrorInput.style.display, "inline-block");
     mirrorInput.value = "https://ghproxy.example/";
     const saveMirror = [...view.querySelectorAll("button")].find((b) => b.textContent === "保存");
     saveMirror.click();
+    const autoFallbackSw = view.querySelector('[data-market-autofallback="1"]');
+    assert.ok(autoFallbackSw, "autoFallbackMirror toggle should exist");
+    autoFallbackSw.click();
     const autoSw = view.querySelector('[data-market-autoupdate="1"]');
     autoSw.click();
     await new Promise((r) => setImmediate(r));
-    assert.ok(calls.some((c) => c.ch === "y7nt:market:setSettings" && c.args[0].mirrorPrefix === "https://ghproxy.example/"));
+    assert.ok(calls.some((c) => c.ch === "y7nt:market:setSettings" && c.args[0].mirrorPreset === "custom" && c.args[0].mirrorPrefix === "https://ghproxy.example/"));
+    assert.ok(calls.some((c) => c.ch === "y7nt:market:setSettings" && c.args[0].autoFallbackMirror === false));
     assert.ok(calls.some((c) => c.ch === "y7nt:market:setSettings" && c.args[0].autoCheckUpdates === false));
 
     // Switch to community-v4 -> see archived / setInterval / sendSync chips
@@ -2335,8 +2353,209 @@ describe("settings-ui/m1-3tab-permissions-and-market", () => {
     await new Promise((r) => setImmediate(r));
     await new Promise((r) => setImmediate(r));
     await new Promise((r) => setImmediate(r));
-    assert.ok(calls.some((c) => c.ch === "y7nt:market:install" && c.args[0].id === "y7nt-anti-recall"));
+    assert.ok(calls.some((c) => c.ch === "y7nt:market:install" && c.args[0] === "y7nt-anti-recall"));
     assert.equal(permModal.hasAttribute("is-active"), true, "market install of Tier 1/2 must auto-open approval modal");
     assert.equal(permModal.querySelector('[data-perm-confirm="1"]').disabled, false, "Tier 1 does not require kernel checkbox");
+  });
+
+  it("removes 'Y7NT 官方' and default green '安全' badges, supports array/object/typed-enum/integer schema, and activates vNext renderer modules once", async () => {
+    const src = serializeSettingsUiSource();
+    assert.equal(src.includes("Y7NT 官方"), false, "source must not contain 'Y7NT 官方'");
+    assert.equal(src.includes("Y7NT官方"), false, "source must not contain 'Y7NT官方'");
+    assert.equal(src.includes("全部插件运行在安全沙箱"), false, "source must not claim v4 plugins are sandboxed");
+    assert.ok(src.includes("官方仓库"));
+    assert.ok(src.includes("LLQQNT v4 第三方插件不受 Manifest vNext 权限沙箱限制"));
+
+    const calls = [];
+    const statePayload = {
+      ok: true,
+      mode: "gui",
+      safeMode: false,
+      version: "0.10.1",
+      profile: "C:\\test-profile",
+      versions: { node: "22.0.0", electron: "40.0.0" },
+      plugins: [
+        {
+          slug: "vnext-tier0",
+          name: "Tier0 Plugin",
+          version: "1.0.0",
+          pluginFormat: "vnext",
+          permissionTier: "safe",
+          permissionStatus: "approved",
+          disabled: false,
+          configSchema: {
+            urls: { type: "array", title: "URLs", default: ["ws://a"] },
+            extra: { type: "object", title: "Extra", default: { k: 1 } },
+            retryCount: { type: "integer", title: "Retries", default: 2, minimum: 0, maximum: 10 },
+            level: { type: "enum", title: "Level", enum: [1, 2, 3], default: 2 },
+          },
+          configValues: {
+            urls: ["ws://a"],
+            extra: { k: 1 },
+            retryCount: 2,
+            level: 2,
+          },
+        },
+        {
+          slug: "legacy-v4",
+          name: "Legacy Community",
+          version: "1.0.0",
+          pluginFormat: "v4",
+          disabled: false,
+        },
+      ],
+      conflicts: [
+        { vnextId: "vnext-a", vnextName: "Alpha", replacesSlug: "old-1", replacesName: "Old One" },
+        { vnextId: "vnext-a", vnextName: "Alpha", replacesSlug: "old-1", replacesName: "Old One" },
+        { vnextId: "vnext-b", vnextName: "Beta", replacesSlug: "old-2", replacesName: "Old Two" },
+      ],
+      permissions: { kernelGrantsActive: false, grants: [] },
+    };
+
+    const marketEntries = [
+      {
+        source: "official",
+        id: "y7nt-tier0",
+        name: "Tier0 Store Plugin",
+        version: "1.0.0",
+        tier: "safe",
+        category: "utility",
+      },
+      {
+        source: "community-v4",
+        id: "comm-v4",
+        name: "Community V4 Plugin",
+        version: "1.0.0",
+        tier: "community",
+        category: "utility",
+      },
+    ];
+
+    const y7ntBridge = {
+      version: "0.10.1",
+      mode: "gui",
+      invoke: async (ch, ...args) => {
+        calls.push({ ch, args });
+        if (ch === "y7nt:settings:getState") return statePayload;
+        if (ch === "y7nt:market:list" || ch === "y7nt:market:refresh") {
+          return {
+            ok: true,
+            entries: marketEntries,
+            official: { usedMirror: "https://gh-proxy.com/", fallbackUsed: true },
+          };
+        }
+        if (ch === "y7nt:market:getSettings") {
+          return { ok: true, settings: { autoCheckUpdates: true, mirrorPreset: "direct", mirrorPrefix: "", autoFallbackMirror: true } };
+        }
+        if (ch === "y7nt:market:checkUpdates") return { ok: true, updates: [] };
+        if (ch === "y7nt:settings:setPluginConfig") return { ok: true };
+        return { ok: true };
+      },
+      settings: {
+        getState: async () => statePayload,
+        setPluginConfig: async (id, k, v) => {
+          calls.push({ ch: "y7nt:settings:setPluginConfig", args: [id, k, v] });
+          return { ok: true };
+        },
+      },
+    };
+
+    const env = createMockDomEnv({ hash: "#/setting/settings/common" });
+    env.sandbox.y7nt = y7ntBridge;
+    vm.runInNewContext(src, env.sandbox, { filename: "y7nt-settings-ui.test.js" });
+    const sandbox = env.sandbox;
+    const dom = env.buildSettingsDom();
+    sandbox.__y7ntRendererRegistry.mountSettingsNow();
+
+    // vNext renderer activation (once-per-window guard + error isolation)
+    let actCount = 0;
+    let defActCount = 0;
+    sandbox.__y7ntRendererRegistry.register({
+      slug: "r-direct",
+      module: { activate() { actCount += 1; } },
+    });
+    sandbox.__y7ntRendererRegistry.register({
+      slug: "r-direct",
+      module: { activate() { actCount += 1; } },
+    });
+    sandbox.__y7ntRendererRegistry.register({
+      slug: "r-default",
+      module: { default: { activate() { defActCount += 1; } } },
+    });
+    sandbox.__y7ntRendererRegistry.register({
+      slug: "r-throws",
+      module: { activate() { throw new Error("boom"); } },
+    });
+    assert.equal(actCount, 1);
+    assert.equal(defActCount, 1);
+
+    // Wait for initial state refresh
+    const view = dom.mainContent.querySelector(".y7nt-setting-view");
+    const pluginsTab = dom.settingTab.querySelector('.y7nt-nav-bar .nav-item[data-slug="y7nt-plugins"]');
+    pluginsTab.click();
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+
+    // Zero green "安全" badge on Tier 0 or v4 installed cards
+    const okBadges = [...view.querySelectorAll(".y7nt-badge-ok")].map((el) => el.textContent);
+    assert.equal(okBadges.includes("安全"), false, "installed cards must not render default green '安全' badge");
+
+    // Conflict banner shows ALL conflicted vNext plugins and dedupes target names
+    const conflictBanner = view.querySelector('[data-banner="conflicts"]');
+    assert.ok(conflictBanner && conflictBanner.classList.contains("is-visible"));
+    assert.ok(conflictBanner.textContent.includes("Alpha"));
+    assert.ok(conflictBanner.textContent.includes("Beta"));
+    assert.equal(conflictBanner.textContent.split("Old One").length - 1, 1, "duplicate target name must be deduped");
+
+    // Config schema: array, object, typed enum, integer
+    const cfgToggle = [...view.querySelectorAll("button")].find((b) => b.textContent === "配置");
+    cfgToggle.click();
+    const cfgWrap = view.querySelector('[data-config-for="vnext-tier0"]');
+    const arrTa = cfgWrap.querySelector('[data-cfg-key="urls"]');
+    assert.equal(arrTa.tagName, "TEXTAREA");
+    arrTa.value = "ws://one, ws://two\n\nws://three";
+    arrTa.dispatchEvent({ type: "change", target: arrTa });
+
+    const objTa = cfgWrap.querySelector('[data-cfg-key="extra"]');
+    assert.equal(objTa.tagName, "TEXTAREA");
+    objTa.value = "{bad json";
+    objTa.dispatchEvent({ type: "change", target: objTa });
+    objTa.value = '{"nested":true}';
+    objTa.dispatchEvent({ type: "change", target: objTa });
+
+    const intInp = cfgWrap.querySelector('[data-cfg-key="retryCount"]');
+    assert.equal(intInp.getAttribute("min"), "0");
+    assert.equal(intInp.getAttribute("max"), "10");
+    assert.equal(intInp.getAttribute("step"), "1");
+    intInp.value = "2.5";
+    intInp.dispatchEvent({ type: "change", target: intInp });
+    intInp.value = "5";
+    intInp.dispatchEvent({ type: "change", target: intInp });
+
+    const lvlSel = cfgWrap.querySelector('[data-cfg-key="level"]');
+    const opt3 = [...lvlSel.children].find((o) => o.textContent === "3");
+    lvlSel.value = opt3.value;
+    lvlSel.dispatchEvent({ type: "change", target: lvlSel });
+    await new Promise((r) => setImmediate(r));
+
+    assert.ok(calls.some((c) => c.ch === "y7nt:settings:setPluginConfig" && c.args[1] === "urls" && JSON.stringify(c.args[2]) === '["ws://one","ws://two","ws://three"]'));
+    assert.ok(calls.some((c) => c.ch === "y7nt:settings:setPluginConfig" && c.args[1] === "extra" && c.args[2].nested === true));
+    assert.ok(!calls.some((c) => c.ch === "y7nt:settings:setPluginConfig" && c.args[1] === "retryCount" && c.args[2] === 2.5));
+    assert.ok(calls.some((c) => c.ch === "y7nt:settings:setPluginConfig" && c.args[1] === "retryCount" && c.args[2] === 5));
+    assert.ok(calls.some((c) => c.ch === "y7nt:settings:setPluginConfig" && c.args[1] === "level" && c.args[2] === 3));
+
+    // Store cards: "官方仓库" badge, fallback mirror status, zero "安全" badge on official Tier 0 or community-v4
+    const marketTab = dom.settingTab.querySelector('.y7nt-nav-bar .nav-item[data-slug="y7nt-market"]');
+    marketTab.click();
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+    assert.ok(view.textContent.includes("官方仓库"));
+    assert.equal(view.textContent.includes("Y7NT 官方"), false);
+    assert.equal(view.querySelectorAll(".y7nt-badge-ok").length, 0, "store Tier 0 card must not have green '安全' badge");
+    const statusEl = view.querySelector('[data-market-status="1"]');
+    assert.ok(statusEl && statusEl.textContent.includes("https://gh-proxy.com/"));
+
+    view.querySelector('[data-source="community-v4"]').click();
+    assert.equal(view.querySelectorAll(".y7nt-badge-ok").length, 0, "community-v4 store card must not have green '安全' badge");
   });
 });
