@@ -573,13 +573,22 @@ describe("launcher/hot-reload-coordinator", () => {
     assert.ok(linuxSpec.args.includes("--no-sandbox"));
   });
 
-  it("sender guard permits local/y7nt/file/headless and rejects remote http/https origins", () => {
+  it("sender guard permits local/y7nt/app/file/headless and rejects remote/unsafe origins", () => {
     assert.equal(isHostIpcSenderAllowed({}), true);
     assert.equal(isHostIpcSenderAllowed({ senderFrame: { url: "local://root/settings.html" } }), true);
     assert.equal(isHostIpcSenderAllowed({ senderFrame: { url: "y7nt://internal/settings.html" } }), true);
+    assert.equal(isHostIpcSenderAllowed({ senderFrame: { url: "app://./renderer/index.html#/setting" } }), true);
+    assert.equal(isHostIpcSenderAllowed({ senderFrame: { url: "appimg://thumb/abc.png" } }), true);
+    assert.equal(isHostIpcSenderAllowed({ senderFrame: { url: "application://./main.html" } }), true);
+    assert.equal(isHostIpcSenderAllowed({ senderFrame: { url: "qqnt://renderer/index.html" } }), true);
     assert.equal(isHostIpcSenderAllowed({ senderFrame: { url: "file:///app/index.html" } }), true);
     assert.equal(isHostIpcSenderAllowed({ senderFrame: { url: "https://evil.example/page" } }), false);
-    assert.equal(isHostIpcSenderAllowed({ senderFrame: { url: "http://evil.example/page" } }), false);
+    assert.equal(isHostIpcSenderAllowed({ senderFrame: { url: "http://127.0.0.1:8080/" } }), false);
+    assert.equal(isHostIpcSenderAllowed({ senderFrame: { url: "data:text/html,<script>alert(1)</script>" } }), false);
+    assert.equal(isHostIpcSenderAllowed({ senderFrame: { url: "blob:https://evil.example/id" } }), false);
+    assert.equal(isHostIpcSenderAllowed({ senderFrame: { url: "javascript:alert(1)" } }), false);
+    assert.equal(isHostIpcSenderAllowed({ senderFrame: { url: "ws://127.0.0.1:8080/" } }), false);
+    assert.equal(isHostIpcSenderAllowed({ senderFrame: { url: "wss://evil.example/" } }), false);
   });
 
   it("wires live launcher IPCs, replaces getRouterToken with copyRouterToken, blocks remote senders, and keeps safe mode at 0 TCP ports", async () => {
@@ -615,10 +624,25 @@ describe("launcher/hot-reload-coordinator", () => {
       assert.equal(mock.ipcHandlers.has("y7nt:vnext:renderer-manifest"), true);
       assert.equal(mock.ipcHandlers.has("y7nt:vnext:renderer-ack"), true);
 
-      // Remote sender rejected
+      // QQNT app:// sender allowed
       const getState = mock.ipcHandlers.get("y7nt:settings:getState");
-      const blocked = await getState({ senderFrame: { url: "https://attacker.example/" } });
-      assert.deepEqual(blocked, { ok: false, error: "forbidden-sender" });
+      const allowedApp = await getState({ senderFrame: { url: "app://./renderer/index.html#/setting" } });
+      assert.equal(allowedApp.ok, undefined);
+      assert.ok(allowedApp.y7ntVersion);
+
+      // Remote sender rejected twice -> deduped WARN boot log line without query leak
+      const blocked1 = await getState({ senderFrame: { url: "https://attacker.example/steal?token=SECRET123#frag" } });
+      const blocked2 = await getState({ senderFrame: { url: "https://attacker.example/other?token=SECRET456" } });
+      assert.deepEqual(blocked1, { ok: false, error: "forbidden-sender" });
+      assert.deepEqual(blocked2, { ok: false, error: "forbidden-sender" });
+      const bootLogPath = join(profileDir, "logs", "boot.log");
+      if (existsSync(bootLogPath)) {
+        const bootLog = readFileSync(bootLogPath, "utf8");
+        const matches = bootLog.match(/Blocked host IPC "y7nt:settings:getState" from disallowed sender \(https:/g) || [];
+        assert.equal(matches.length, 1, `expected deduped WARN log, got ${matches.length}`);
+        assert.equal(bootLog.includes("SECRET123"), false, "boot log must not leak query string");
+        assert.equal(bootLog.includes("SECRET456"), false, "boot log must not leak query string");
+      }
 
       // copyRouterToken does not return raw token
       const copyRes = await mock.ipcHandlers.get("y7nt:settings:copyRouterToken")({});

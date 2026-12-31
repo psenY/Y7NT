@@ -38,7 +38,7 @@ import {
 } from "./settings-ui-styles";
 import { compactSettingsUiSource } from "./settings-ui-compact";
 
-export const Y7NT_UI_VERSION = "1.1.0";
+export const Y7NT_UI_VERSION = "1.1.1";
 
 export const SETTING_ELEMENT_TAGS = [
   "setting-section",
@@ -63,7 +63,7 @@ let _cachedSettingsUiSource: string | null = null;
  * Returns a self-contained ES2020 IIFE script safe for execution in the
  * Electron renderer main world. Registers all 12 `setting-*` custom elements,
  * installs `globalThis.__y7ntRendererRegistry` + the leak-free Vue component
- * hook proxy, and mounts the 3-page Y7NT v1.1.0 Settings UI (`Y7NT 信息`,
+ * hook proxy, and mounts the 3-page Y7NT v1.1.1 Settings UI (`Y7NT 信息`,
  * `插件管理`, and `插件商店`) on both `#/setting` and `/setting/settings/*` routes.
  */
 export function serializeSettingsUiSource(): string {
@@ -888,7 +888,7 @@ export function serializeSettingsUiSource(): string {
   }
 
   // -------------------------------------------------------------------------
-  // 3. Y7NT v1.1.0 Settings UI (3-page: Y7NT 信息 + 插件管理 + 插件商店)
+  // 3. Y7NT v1.1.1 Settings UI (3-page: Y7NT 信息 + 插件管理 + 插件商店)
   // -------------------------------------------------------------------------
 
   var PERM_INFO = {
@@ -1695,7 +1695,12 @@ export function serializeSettingsUiSource(): string {
       }
       store.errorMsg = "";
       return api.getState().then(function (state) {
-        if (!state) return;
+        if (!state || state.ok === false) {
+          store.errorMsg = "读取状态失败: " + (state && state.error ? state.error : "未知错误");
+          showToast("danger", store.errorMsg);
+          notify();
+          return;
+        }
         store.state = state;
         store.plugins = isA(state.plugins) ? state.plugins.slice() : [];
         if (state.perf) {
@@ -1707,7 +1712,7 @@ export function serializeSettingsUiSource(): string {
           var perfApi = __root.y7nt && __root.y7nt.perf;
           if (perfApi && isFn(perfApi.getMetrics)) {
             Promise.resolve(perfApi.getMetrics()).then(function (metrics) {
-              if (metrics) {
+              if (metrics && metrics.ok !== false) {
                 store.perf = metrics;
                 notify();
               }
@@ -2588,9 +2593,10 @@ export function serializeSettingsUiSource(): string {
         verVal.textContent = "Y7NT v" + yv + (state.mode ? " (" + state.mode + ")" : "");
         var v = state.versions || {};
         envVal.textContent =
-          "Electron " + (v.electron || "?") +
+          ctrl.store.errorMsg ||
+          ("Electron " + (v.electron || "?") +
           " · Chromium " + (v.chrome || "?") +
-          " · Node " + (v.node || "?");
+          " · Node " + (v.node || "?"));
         profileLink.textContent = state.profile || "";
         sa(profileLink, "data-value", "profile");
 

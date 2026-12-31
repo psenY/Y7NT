@@ -748,4 +748,44 @@ describe("w3-ui/features-and-a11y", () => {
     await env.flush();
     assert.equal(relaunchCalls, 1);
   });
+
+  it("refreshState handles { ok: false, error: 'forbidden-sender' } without overwriting store.state", async () => {
+    const env = createDom();
+    const goodState = {
+      y7ntVersion: "1.1.1",
+      mode: "gui",
+      securityProfile: "safe",
+      versions: { electron: "40.0.0", chrome: "132.0.0", node: "22.0.0" },
+      plugins: [{ slug: "kept-plugin", name: "Kept Plugin", version: "1.0.0", pluginFormat: "vnext" }],
+    };
+    env.setState(goodState);
+    env.sandbox.y7nt.perf = {
+      getMetrics: async () => ({ ok: false, error: "forbidden-sender" }),
+    };
+    env.mountDom();
+    env.run();
+    await env.flush();
+
+    // Verify good state rendered
+    env.document.querySelector('[data-slug="y7nt-plugins"]').click();
+    await env.flush();
+    const pvBefore = env.document.querySelector(".y7nt_plugins_view");
+    assert.ok(pvBefore.textContent.includes("Kept Plugin"));
+
+    // Now simulate forbidden-sender on refresh via settings.getState
+    env.setState({ ok: false, error: "forbidden-sender" });
+    // Trigger refreshState through the togglePlugin -> refreshState flow
+    const vnCard = pvBefore.querySelector('.y7nt-plugin-card[data-slug="kept-plugin"]');
+    vnCard.querySelector("setting-switch").click();
+    await env.flush();
+
+    const toastText = env.document.querySelector(".y7nt-toast-stack").textContent;
+    assert.ok(toastText.includes("读取状态失败: forbidden-sender"), `expected forbidden-sender toast, got: ${toastText}`);
+    const pvAfter = env.document.querySelector(".y7nt_plugins_view");
+    assert.ok(pvAfter.textContent.includes("Kept Plugin"), "store.state/plugins must not be overwritten on error");
+    env.document.querySelector('[data-slug="y7nt"]').click();
+    await env.flush();
+    const infoText = env.document.querySelector(".y7nt_config_view").textContent;
+    assert.ok(infoText.includes("读取状态失败: forbidden-sender"), `expected errorMsg in info view, got: ${infoText}`);
+  });
 });

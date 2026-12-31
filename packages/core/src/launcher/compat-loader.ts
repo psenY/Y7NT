@@ -1552,6 +1552,7 @@ export interface CompatLoaderBridgeOptions {
   rawElectron?: LauncherElectronModuleLike;
   reqFn?: NodeRequire;
   runtimeState: RuntimeStateController;
+  logBoot?: BootLogger;
   getRouterToken: () => string | undefined;
   getMilkyStatus: () => { loaded: boolean; version: string; actionsCount: number };
   addCleanup: (fn: () => void) => void;
@@ -1654,6 +1655,7 @@ export function installCompatLoaderBridge(
     rawElectron,
     reqFn,
     runtimeState,
+    logBoot,
     getRouterToken,
     getMilkyStatus,
     addCleanup,
@@ -2579,12 +2581,45 @@ export function installCompatLoaderBridge(
         // Ignore duplicate/unsupported handler registration
       }
     };
+    const blockedHostIpcLogKeys = new Set<string>();
+    const describeBlockedSender = (event: unknown): { protocol: string; sanitized: string } => {
+      const rawUrl =
+        event && typeof event === "object"
+          ? (event as { senderFrame?: { url?: unknown } | null }).senderFrame?.url
+          : undefined;
+      if (typeof rawUrl !== "string" || rawUrl.length === 0) {
+        return { protocol: "unknown:", sanitized: "<empty>" };
+      }
+      try {
+        const parsed = new URL(rawUrl);
+        if (parsed.protocol === "data:" || parsed.protocol === "javascript:" || parsed.protocol === "blob:") {
+          return { protocol: parsed.protocol, sanitized: `${parsed.protocol}<redacted>` };
+        }
+        return {
+          protocol: parsed.protocol,
+          sanitized: `${parsed.protocol}//${parsed.host}${parsed.pathname}`.slice(0, 200),
+        };
+      } catch {
+        const colon = rawUrl.indexOf(":");
+        const proto = colon > 0 && colon <= 24 ? rawUrl.slice(0, colon + 1).toLowerCase() : "invalid:";
+        return { protocol: proto, sanitized: `<unparseable:${proto}>` };
+      }
+    };
     const addHostHandle = (
       channel: string,
       fn: (event: unknown, ...args: unknown[]) => unknown,
     ) => {
       addHandle(channel, (ev, ...args) => {
         if (!isHostIpcSenderAllowed(ev)) {
+          const sender = describeBlockedSender(ev);
+          const dedupeKey = `${channel}\0${sender.protocol}`;
+          if (!blockedHostIpcLogKeys.has(dedupeKey)) {
+            blockedHostIpcLogKeys.add(dedupeKey);
+            logBoot?.(
+              "WARN",
+              `Blocked host IPC "${channel}" from disallowed sender (${sender.protocol} ${sender.sanitized})`,
+            );
+          }
           return { ok: false, error: "forbidden-sender" };
         }
         return fn(ev, ...args);

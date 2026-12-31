@@ -282,6 +282,10 @@ const UNSAFE_IDS = new Set(["__proto__", "constructor", "prototype"]);
 const ALLOWED_HOST_IPC_SCHEMES = new Set([
   "local:",
   "y7nt:",
+  "app:",
+  "appimg:",
+  "application:",
+  "qqnt:",
   "file:",
   "devtools:",
   "about:",
@@ -422,8 +426,10 @@ export function buildRendererUrl(
 
 /**
  * Lightweight host-IPC sender guard: rejects untrusted remote `http://` / `https://`
- * frames while permitting local host schemes (`local:`, `y7nt:`, `file:`, `devtools:`,
- * `about:`) and headless/unit-test calls without `senderFrame`.
+ * (and `data:` / `blob:` / `javascript:` / `ws:` / `wss:`) frames while permitting
+ * local host & QQNT renderer schemes (`local:`, `y7nt:`, `app:`, `appimg:`,
+ * `application:`, `qqnt:`, `file:`, `devtools:`, `about:`) and headless/unit-test
+ * calls without `senderFrame`.
  */
 export function isHostIpcSenderAllowed(event: unknown): boolean {
   if (!event || typeof event !== "object") return true;

@@ -6,6 +6,18 @@
 
 ## [Unreleased]
 
+## [1.1.1] - 2027-01-01
+
+紧急修复版：修复真实 QQNT `9.9.33-51728` 使用 `app://./renderer/index.html#/setting` 加载设置页时被宿主 IPC 来源白名单拦截的问题，并强化拒绝日志与设置页错误状态处理。
+
+### Fixed
+- **允许 QQNT 渲染器协议访问宿主 IPC（`packages/core/src/launcher/hot-reload.ts`）：** 在 `ALLOWED_HOST_IPC_SCHEMES` 中新增 `app:`、`appimg:`、`application:`、`qqnt:`（同时继续严格拒绝 `http:`、`https:`、`data:`、`blob:`、`javascript:`、`ws:`、`wss:`），并更新 JSDoc 说明。
+- **拒绝来源去重告警日志（`packages/core/src/launcher/compat-loader.ts`, `packages/core/src/launcher.ts`）：** `addHostHandle` 在 `!isHostIpcSenderAllowed(ev)` 时按 `channel + protocol` 去重输出脱敏后的 `WARN` 启动日志（剥离查询参数/片段并对 `data:`/`javascript:`/`blob:` 脱敏），避免未来 QQNT 协议变化时静默失败。
+- **设置页 `refreshState` 错误处理（`packages/core/src/electron/settings-ui.ts`）：** 当 `getState()` 返回空值或 `{ ok: false }` 时写入 `store.errorMsg`、弹出 danger Toast 并保留已有 `store.state` 不被覆盖；同时忽略 `perfApi.getMetrics()` 返回的 `{ ok: false }` 错误对象。
+
+### Verified
+- 新增 `hr-coordinator.test.mjs` 协议白名单/黑名单回归测试及 `w3-ui.test.mjs` `forbidden-sender` 状态保留回归测试。
+
 ## [1.1.0] - 2026-12-31
 
 Y7NT **插件热重载正式版**：引入 **`HotReloadCoordinator`** 原子协调器、**零预加载（Zero-Preload）Manifest vNext 架构**与 **`y7nt://plugins/<id>/`** 显式路由、**4 码 `待重启` 原因分类与设置面板热重载 UX**、开发者 **`y7nt plugin reload`** 与 **`y7nt dev --watch`** 工作流，并通过全量 **301/301** 测试、**91/91** `Y7NT-Plugins` 测试及 **9/9** 50 周期浸泡泄漏门禁验证。

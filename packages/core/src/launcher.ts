@@ -1502,6 +1502,7 @@ export function startLiveLauncher(
       rawElectron,
       reqFn,
       runtimeState,
+      logBoot,
       getRouterToken: () => currentRouterToken,
       getMilkyStatus: () => milkyStatus,
       addCleanup,

@@ -16,7 +16,7 @@ usage() {
 用法: install.sh [选项]
 
 选项:
-  --version <ver>       指定版本（默认 latest，例如 1.1.0 或 v1.1.0）
+  --version <ver>       指定版本（默认 latest，例如 1.1.1 或 v1.1.1）
   --mirror <preset|url> 下载镜像（direct|gh-proxy|ghfast|ghproxy-net 或 https:// 前缀）
   --install-dir <dir>   安装目录（默认 ~/.local/share/y7nt）
   --profile <dir>       传递给 y7nt setup 的配置目录
