@@ -609,7 +609,7 @@ describe("launcher/full-live-boot", () => {
       assert.equal(milkyBody.status, "ok");
       assert.ok(Array.isArray(milkyBody.data?.actions) && milkyBody.data.actions.length > 0);
 
-      // Runtime JSON assertions (truthful flags: only wrapperLoaded is true when session unattached)
+      // Runtime JSON assertions (post-onSessionInitComplete fallback attached engine; session stays false without getNTWrapperSession)
       const runtimeJson = JSON.parse(readFileSync(readyState.runtimePath, "utf8"));
       assert.equal(runtimeJson.pid, process.pid);
       assert.equal(runtimeJson.mode, "gui");
@@ -617,7 +617,7 @@ describe("launcher/full-live-boot", () => {
       assert.equal(runtimeJson.router.port, readyState.router.port);
       assert.equal(runtimeJson.router.token, readyState.router.token);
       assert.equal(runtimeJson.wrapperLoaded, true);
-      assert.equal(runtimeJson.engineAttached, false);
+      assert.equal(runtimeJson.engineAttached, true);
       assert.equal(runtimeJson.sessionAttached, false);
       assert.equal(runtimeJson.wrapperHooked, false);
       assert.ok(runtimeJson.loadedCompatPlugins.includes("lite-tools"));
@@ -960,7 +960,7 @@ describe("launcher/settings-ipc-and-bundle", () => {
       const state = await getState({});
       const stateJson = JSON.stringify(state);
       assert.equal(stateJson.includes(readyState.router.token), false, "getState must NEVER leak raw Bearer token");
-      assert.equal(state.y7ntVersion, "0.5.0");
+      assert.equal(state.y7ntVersion, "0.5.1");
       assert.equal(state.wrapperLoaded, false);
       assert.equal(state.engineAttached, false);
       assert.equal(state.sessionAttached, false);
@@ -1124,7 +1124,7 @@ describe("launcher/v02-truthful-flags-and-vue-gating", () => {
       const bundleCode = readFileSync(handle.bundlePath, "utf8");
       assert.ok(bundleCode.includes("__y7ntBootMeta"));
       assert.ok(bundleCode.includes('"installVueHelper":false'));
-      assert.ok(bundleCode.includes('"version":"0.5.0"'));
+      assert.ok(bundleCode.includes('"version":"0.5.1"'));
       assert.equal(bundleCode.includes("__y7ntVueMountRegistry"), false);
     } finally {
       await handle.dispose();
@@ -1240,6 +1240,133 @@ describe("launcher/v02-truthful-flags-and-vue-gating", () => {
       assert.equal(seenLogins.length, 2);
       assert.equal(seenLogins[1].uid, "u_xyz789");
       assert.equal(seenLogins[1].uin, "123456789");
+    } finally {
+      await handle.dispose();
+      rmSync(profileDir, { recursive: true, force: true });
+    }
+  });
+
+  it("refreshes runtime JSON via lifecycle listeners, attaches existing singletons in emitLogin, and resolves uin via UixConvert.getUin([uid])", async () => {
+    const profileDir = makeTempDir("y7nt-singleton-fallback-");
+    const mock = createMockElectron();
+    const fakeCache = { electron: { exports: mock.electronModule } };
+    const fakeRequire = (id) => (id === "electron" ? fakeCache.electron.exports : require(id));
+    fakeRequire.resolve = (id) => (id === "electron" ? "electron" : require.resolve(id));
+    fakeRequire.cache = fakeCache;
+
+    class RealEngine {}
+    const rawEngine = new RealEngine();
+    Object.defineProperty(RealEngine, "get", {
+      value: () => rawEngine,
+      writable: false,
+      enumerable: false,
+      configurable: false,
+    });
+
+    const uixSvc = {
+      getUin: async (uids) =>
+        new Map(uids.map((u) => [u, u === "u_map_user" ? "333444555" : ""])),
+    };
+    class RealSession {
+      getMsgService() {
+        return {};
+      }
+      getBuddyService() {
+        return {};
+      }
+      getGroupService() {
+        return {};
+      }
+      getUixConvertService() {
+        return uixSvc;
+      }
+    }
+    const rawSession = new RealSession();
+    Object.defineProperty(RealSession, "getNTWrapperSession", {
+      value: (id) => (id === "nt_1" ? rawSession : undefined),
+      writable: false,
+      enumerable: false,
+      configurable: false,
+    });
+
+    const rawExports = {};
+    Object.defineProperty(rawExports, "NodeIQQNTWrapperEngine", {
+      value: RealEngine,
+      writable: false,
+      enumerable: false,
+      configurable: false,
+    });
+    Object.defineProperty(rawExports, "NodeIQQNTWrapperSession", {
+      value: RealSession,
+      writable: false,
+      enumerable: false,
+      configurable: false,
+    });
+
+    const fakeProcess = {
+      dlopen(mod) {
+        mod.exports = rawExports;
+      },
+    };
+
+    const handle = startLiveLauncher({
+      process: {
+        execPath: "C:\\Program Files\\Tencent\\QQNT\\QQ.exe",
+        argv: ["QQ.exe"],
+        processType: "browser",
+      },
+      profileOverride: profileDir,
+      resourcesPath: profileDir,
+      chainToQQ: false,
+      enableMilky: false,
+      requireFn: fakeRequire,
+      dlopenTarget: fakeProcess,
+    });
+
+    try {
+      const readyState = await handle.ready;
+      const mod = {};
+      fakeProcess.dlopen(mod, "C:\\QQ\\resources\\app\\wrapper.node");
+
+      // Boot log must contain safe descriptor diagnostics (w=0,c=0) and zero secrets.
+      const bootLog = readFileSync(handle.bootLogPath, "utf8");
+      assert.equal(bootLog.includes("canAssignExports=true"), true);
+      assert.equal(bootLog.includes("NodeIQQNTWrapperEngine(w=0,c=0)"), true);
+      assert.equal(bootLog.includes("getNTWrapperSession(w=0,c=0)"), true);
+      assert.equal(bootLog.includes(readyState.router.token), false);
+
+      // Before emitLogin: wrapperLoaded is true, engine/session not yet attached.
+      assert.equal(handle.wrapperLoaded(), true);
+      assert.equal(handle.engineAttached(), false);
+      assert.equal(handle.sessionAttached(), false);
+      assert.equal(handle.wrapperHooked(), false);
+
+      // emitLogin without uinOverride triggers tryAttachExistingSingletons AND UixConvert.getUin([uid]).
+      const seenLogins = [];
+      handle.host.native.api.onLifecycle("onLogin", (identity) => {
+        seenLogins.push(identity);
+      });
+      await handle.emitLogin("u_map_user");
+
+      assert.equal(handle.engineAttached(), true);
+      assert.equal(handle.sessionAttached(), true);
+      assert.equal(handle.wrapperHooked(), true);
+      assert.equal(seenLogins.length, 1);
+      assert.equal(seenLogins[0].uid, "u_map_user");
+      assert.equal(seenLogins[0].uin, "333444555");
+
+      const runtimeJson = JSON.parse(readFileSync(readyState.runtimePath, "utf8"));
+      assert.equal(runtimeJson.wrapperLoaded, true);
+      assert.equal(runtimeJson.engineAttached, true);
+      assert.equal(runtimeJson.sessionAttached, true);
+      assert.equal(runtimeJson.wrapperHooked, true);
+
+      // Also verify plain Record return shape from UixConvert.getUin([uid]).
+      uixSvc.getUin = (uids) => ({ [uids[0]]: "666777888" });
+      await handle.emitLogin("u_obj_user");
+      assert.equal(seenLogins.length, 2);
+      assert.equal(seenLogins[1].uid, "u_obj_user");
+      assert.equal(seenLogins[1].uin, "666777888");
     } finally {
       await handle.dispose();
       rmSync(profileDir, { recursive: true, force: true });

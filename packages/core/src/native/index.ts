@@ -260,7 +260,40 @@ export interface NativeKernelHost {
     session: NodeIQQNTWrapperSessionLike,
     identity?: string | Partial<AccountIdentity>,
   ): SessionProxyWrapper;
+  tryAttachExistingSingletons(options?: {
+    sessionId?: string;
+    uin?: string;
+    uid?: string;
+  }): { engineAttached: boolean; sessionAttached: boolean };
   dispose(): void;
+}
+
+function looksLikeKernelSession(
+  value: unknown,
+): value is NodeIQQNTWrapperSessionLike {
+  if (!value || typeof value !== "object") {
+    return false;
+  }
+  const rec = value as Record<string, unknown>;
+  if (
+    typeof rec.getMsgService === "function" ||
+    typeof rec.getBuddyService === "function" ||
+    typeof rec.getGroupService === "function"
+  ) {
+    return true;
+  }
+  let cursor: object | null = rec;
+  while (cursor && cursor !== Object.prototype) {
+    for (const key of Object.getOwnPropertyNames(cursor)) {
+      if (key.startsWith("get") && key.endsWith("Service") && key.length > 10) {
+        if (typeof rec[key] === "function") {
+          return true;
+        }
+      }
+    }
+    cursor = Object.getPrototypeOf(cursor);
+  }
+  return false;
 }
 
 /**
@@ -399,6 +432,66 @@ export function createNativeKernelHost(
     return wrapped;
   };
 
+  const tryAttachExistingSingletons = (
+    fallbackOptions: { sessionId?: string; uin?: string; uid?: string } = {},
+  ): { engineAttached: boolean; sessionAttached: boolean } => {
+    const rawWrapper = relay.activeWrapper;
+    let engineAttachedNow = false;
+    let sessionAttachedNow = false;
+
+    if (!wrappedEngine) {
+      try {
+        const engineCtor = rawWrapper?.NodeIQQNTWrapperEngine;
+        const getEngine = engineCtor?.get;
+        if (typeof getEngine === "function") {
+          const rawEngine = (getEngine as () => unknown).call(engineCtor);
+          if (rawEngine && typeof rawEngine === "object") {
+            attachEngine(rawEngine as NodeIQQNTWrapperEngineLike);
+            engineAttachedNow = true;
+          }
+        }
+      } catch (err) {
+        options.onWarn?.(
+          "tryAttachExistingSingletons failed to attach NodeIQQNTWrapperEngine",
+          { error: err instanceof Error ? err.message : String(err) },
+        );
+      }
+    }
+
+    if (!sessionWrapper) {
+      try {
+        const sessionCtor = rawWrapper?.NodeIQQNTWrapperSession as
+          | { getNTWrapperSession?: (sessionId: string) => unknown }
+          | undefined;
+        const getSession = sessionCtor?.getNTWrapperSession;
+        if (typeof getSession === "function") {
+          const sessionId = fallbackOptions.sessionId ?? "nt_1";
+          const rawSession = getSession.call(sessionCtor, sessionId);
+          if (looksLikeKernelSession(rawSession)) {
+            const identity: Partial<AccountIdentity> = {};
+            if (fallbackOptions.uin) identity.uin = fallbackOptions.uin;
+            if (fallbackOptions.uid) identity.uid = fallbackOptions.uid;
+            attachSession(
+              rawSession,
+              Object.keys(identity).length > 0 ? identity : undefined,
+            );
+            sessionAttachedNow = true;
+          }
+        }
+      } catch (err) {
+        options.onWarn?.(
+          "tryAttachExistingSingletons failed to attach NodeIQQNTWrapperSession",
+          { error: err instanceof Error ? err.message : String(err) },
+        );
+      }
+    }
+
+    return {
+      engineAttached: engineAttachedNow,
+      sessionAttached: sessionAttachedNow,
+    };
+  };
+
   const installDlopenHook = (
     hookOptions: Omit<InstallDlopenHookOptions, "relay"> = {},
   ): DlopenHookDisposer => {
@@ -497,6 +590,7 @@ export function createNativeKernelHost(
     attachWrapper,
     attachEngine,
     attachSession,
+    tryAttachExistingSingletons,
     dispose,
   };
 }

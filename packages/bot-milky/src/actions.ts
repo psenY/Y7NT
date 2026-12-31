@@ -120,6 +120,45 @@ function parseSafeUin(value: unknown): number {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
 }
 
+function hasWrappedListKey(
+  raw: unknown,
+  candidateKeys: readonly string[],
+): boolean {
+  if (Array.isArray(raw)) {
+    return true;
+  }
+  if (!raw || typeof raw !== "object") {
+    return false;
+  }
+  const rec = raw as Record<string, unknown>;
+  return candidateKeys.some((key) => Array.isArray(rec[key]));
+}
+
+function isArgc3MismatchError(err: unknown): boolean {
+  if (!err || typeof err !== "object") {
+    return false;
+  }
+  const rec = err as {
+    kind?: unknown;
+    expectedArgc?: unknown;
+    rawMessage?: unknown;
+    message?: unknown;
+  };
+  if (rec.kind === "argc-mismatch" && rec.expectedArgc === 3) {
+    return true;
+  }
+  if (rec.expectedArgc === 3) {
+    return true;
+  }
+  const text =
+    typeof rec.rawMessage === "string"
+      ? rec.rawMessage
+      : typeof rec.message === "string"
+        ? rec.message
+        : "";
+  return /3\s+arguments?|argc\s*==\s*3/i.test(text);
+}
+
 function extractWrappedList(
   raw: unknown,
   candidateKeys: readonly string[],
@@ -260,16 +299,51 @@ function buildActionDefinitions(): MilkyActionDefinition[] {
         requireLoggedIn(ctx);
         const buddySvc = requireService(ctx, "Buddy");
         const noCache = Boolean(params.no_cache);
-        const method =
-          typeof buddySvc.raw.getBuddyListV2 === "function"
-            ? "getBuddyListV2"
-            : "getBuddyList";
-        const raw = await callNativeMethod<unknown>(buddySvc, method, [noCache]);
-        const list = extractWrappedList(
-          raw,
-          ["buddyList", "buddyV2List", "friends", "data", "list"],
+        const buddyListKeys = [
           "buddyList",
-        );
+          "buddyV2List",
+          "friends",
+          "data",
+          "list",
+        ] as const;
+        const hasV1 = typeof buddySvc.raw.getBuddyList === "function";
+        const hasV2 = typeof buddySvc.raw.getBuddyListV2 === "function";
+
+        let raw: unknown;
+        if (hasV1) {
+          raw = await callNativeMethod<unknown>(buddySvc, "getBuddyList", [
+            noCache,
+          ]);
+          if (!hasWrappedListKey(raw, buddyListKeys) && hasV2) {
+            raw = await callNativeMethod<unknown>(buddySvc, "getBuddyListV2", [
+              noCache,
+              0,
+              "",
+            ]);
+          }
+        } else if (hasV2) {
+          try {
+            raw = await callNativeMethod<unknown>(buddySvc, "getBuddyListV2", [
+              noCache,
+            ]);
+          } catch (err) {
+            if (isArgc3MismatchError(err)) {
+              raw = await callNativeMethod<unknown>(
+                buddySvc,
+                "getBuddyListV2",
+                [noCache, 0, ""],
+              );
+            } else {
+              throw err;
+            }
+          }
+        } else {
+          raw = await callNativeMethod<unknown>(buddySvc, "getBuddyList", [
+            noCache,
+          ]);
+        }
+
+        const list = extractWrappedList(raw, buddyListKeys, "buddyList");
         return {
           friends: list.map((item) =>
             ntqqFriendToMilky((item ?? {}) as Record<string, unknown>),

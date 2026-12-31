@@ -1056,6 +1056,199 @@ describe("native/napi-unwrap-safety & dlopen assignment", () => {
 
     host.dispose();
   });
+
+  it("intercepts napi_default=0 (non-writable, non-enumerable, non-configurable) wrapper exports and static methods via shadow-target Proxy while preserving raw identity and instanceof", () => {
+    const { createNativeKernelHost, resetNativeRelayForTests } = nativeMod;
+    resetNativeRelayForTests();
+
+    class NapiEngine {
+      initWithDeskTopConfig() {
+        return { ok: true };
+      }
+    }
+    const rawEngine = new NapiEngine();
+    Object.defineProperty(NapiEngine, "get", {
+      value: () => rawEngine,
+      writable: false,
+      enumerable: false,
+      configurable: false,
+    });
+
+    class NapiSession {
+      getMsgService() {
+        return {};
+      }
+      getBuddyService() {
+        return {};
+      }
+      getGroupService() {
+        return {};
+      }
+    }
+    const rawSession = new NapiSession();
+    Object.defineProperty(NapiSession, "getNTWrapperSession", {
+      value: (id) => (id === "nt_1" ? rawSession : undefined),
+      writable: false,
+      enumerable: false,
+      configurable: false,
+    });
+    Object.defineProperty(NapiSession, "create", {
+      value: () => rawSession,
+      writable: false,
+      enumerable: false,
+      configurable: false,
+    });
+
+    const rawExports = {};
+    Object.defineProperty(rawExports, "NodeIQQNTWrapperEngine", {
+      value: NapiEngine,
+      writable: false,
+      enumerable: false,
+      configurable: false,
+    });
+    Object.defineProperty(rawExports, "NodeIQQNTWrapperSession", {
+      value: NapiSession,
+      writable: false,
+      enumerable: false,
+      configurable: false,
+    });
+
+    const host = createNativeKernelHost();
+    const fakeProc = {
+      dlopen(m) {
+        m.exports = rawExports;
+      },
+    };
+    host.installDlopenHook({ target: fakeProc });
+
+    const mod = {};
+    fakeProc.dlopen(mod, "C:\\QQ\\resources\\app\\wrapper.node");
+
+    // Proxy replaced module.exports, and relay.activeWrapper kept rawExports.
+    assert.notEqual(mod.exports, rawExports);
+    assert.equal(host.relay.activeWrapper, rawExports);
+    assert.equal(mod.exports, host.api.wrapper);
+
+    // Own descriptors on wrapped proxy must never throw ES Proxy invariant errors.
+    assert.doesNotThrow(() => Object.getOwnPropertyDescriptor(mod.exports, "NodeIQQNTWrapperEngine"));
+    assert.doesNotThrow(() => Object.getOwnPropertyDescriptor(mod.exports, "NodeIQQNTWrapperSession"));
+    assert.doesNotThrow(() => Object.getOwnPropertyNames(mod.exports));
+    assert.doesNotThrow(() => Object.getOwnPropertyNames(mod.exports.NodeIQQNTWrapperEngine));
+    assert.doesNotThrow(() => Object.getOwnPropertyNames(mod.exports.NodeIQQNTWrapperSession));
+
+    // Shadow-target Proxy intercepts napi_default=0 static methods and returns RAW instances.
+    const gotEngine = mod.exports.NodeIQQNTWrapperEngine.get();
+    assert.equal(gotEngine, rawEngine);
+    assert.equal(rawEngine instanceof mod.exports.NodeIQQNTWrapperEngine, true);
+    assert.equal(host.isEngineAttached, true);
+    assert.equal(host.getRawEngine(), rawEngine);
+
+    const gotSession = mod.exports.NodeIQQNTWrapperSession.getNTWrapperSession("nt_1");
+    assert.equal(gotSession, rawSession);
+    assert.equal(rawSession instanceof mod.exports.NodeIQQNTWrapperSession, true);
+    assert.equal(host.isSessionAttached, true);
+    assert.equal(host.getRawSession(), rawSession);
+    assert.ok(host.api.listServices().includes("MsgService"));
+
+    host.dispose();
+  });
+
+  it("performs dual assignment (in-place AND module.exports) in dlopen-hook while keeping relay.activeWrapper raw", () => {
+    const { installDlopenHook, resetNativeRelayForTests } = nativeMod;
+    resetNativeRelayForTests();
+
+    const origEngine = { get: () => ({ id: "e" }) };
+    const wrappedEngine = { get: () => ({ id: "e-wrapped" }) };
+    const rawExports = { NodeIQQNTWrapperEngine: origEngine };
+    const wrappedExports = { NodeIQQNTWrapperEngine: wrappedEngine };
+
+    const relay = nativeMod.getNativeRelay();
+    const fakeProc = {
+      dlopen(m) {
+        m.exports = rawExports;
+      },
+    };
+    const dispose = installDlopenHook({
+      target: fakeProc,
+      relay,
+      wrapExports: () => wrappedExports,
+    });
+
+    const mod = {};
+    fakeProc.dlopen(mod, "C:\\QQ\\resources\\app\\wrapper.node");
+    // Both module.exports AND rawExports.NodeIQQNTWrapperEngine were updated.
+    assert.equal(mod.exports, wrappedExports);
+    assert.equal(rawExports.NodeIQQNTWrapperEngine, wrappedEngine);
+    // relay.activeWrapper stays strictly equal to rawExports.
+    assert.equal(relay.activeWrapper, rawExports);
+
+    dispose();
+  });
+
+  it("tryAttachExistingSingletons attaches engine and valid session, ignores stubs, and catches native errors", () => {
+    const { createNativeKernelHost, resetNativeRelayForTests } = nativeMod;
+    resetNativeRelayForTests();
+
+    const rawEngine = { initWithDeskTopConfig: () => ({ ok: true }) };
+    const rawSession = {
+      getMsgService: () => ({}),
+      getBuddyService: () => ({}),
+    };
+    const stubSession = { notASession: true };
+
+    const rawExports = {
+      NodeIQQNTWrapperEngine: {
+        get: () => rawEngine,
+      },
+      NodeIQQNTWrapperSession: {
+        getNTWrapperSession: (id) => (id === "nt_1" ? rawSession : stubSession),
+      },
+    };
+
+    const host = createNativeKernelHost();
+    host.relay.activeWrapper = rawExports;
+
+    // Stub session must NOT be attached as a real session.
+    const rStub = host.tryAttachExistingSingletons({ sessionId: "stub_id" });
+    assert.deepEqual(rStub, { engineAttached: true, sessionAttached: false });
+    assert.equal(host.isEngineAttached, true);
+    assert.equal(host.isSessionAttached, false);
+
+    // Real session on nt_1 attaches cleanly; engine is already attached.
+    const rReal = host.tryAttachExistingSingletons({
+      sessionId: "nt_1",
+      uid: "u_123",
+    });
+    assert.deepEqual(rReal, { engineAttached: false, sessionAttached: true });
+    assert.equal(host.isSessionAttached, true);
+    assert.equal(host.getRawSession(), rawSession);
+
+    // Throwing native getters are caught safely and warned.
+    const warnings = [];
+    const hostErr = createNativeKernelHost({
+      onWarn: (msg) => warnings.push(msg),
+    });
+    hostErr.relay.activeWrapper = {
+      NodeIQQNTWrapperEngine: {
+        get: () => {
+          throw new Error("engine boom");
+        },
+      },
+      NodeIQQNTWrapperSession: {
+        getNTWrapperSession: () => {
+          throw new Error("session boom");
+        },
+      },
+    };
+    assert.doesNotThrow(() => {
+      const rErr = hostErr.tryAttachExistingSingletons({ sessionId: "nt_1" });
+      assert.deepEqual(rErr, { engineAttached: false, sessionAttached: false });
+    });
+    assert.equal(warnings.length, 2);
+
+    host.dispose();
+    hostErr.dispose();
+  });
 });
 
 describe("native/raw-protocol", () => {

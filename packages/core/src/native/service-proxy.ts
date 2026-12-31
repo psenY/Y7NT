@@ -789,11 +789,6 @@ export function wrapSessionProxy(
   return recordProxy(rawSession, wrapper, "session", relay);
 }
 
-function isNonConfigurableReadOnlyData(target: object, prop: PropertyKey): boolean {
-  const desc = Reflect.getOwnPropertyDescriptor(target, prop);
-  return Boolean(desc && !desc.configurable && !desc.writable && "value" in desc);
-}
-
 function wrapEngineCtorProxy(
   engineCtor: NonNullable<WrapperExports["NodeIQQNTWrapperEngine"]>,
   options: ServiceProxyOptions & {
@@ -803,45 +798,94 @@ function wrapEngineCtorProxy(
     ) => void;
   },
 ): NonNullable<WrapperExports["NodeIQQNTWrapperEngine"]> {
-  return new Proxy(engineCtor, {
-    get(target, prop) {
-      if (isNonConfigurableReadOnlyData(target, prop)) {
-        return Reflect.get(target, prop, target);
-      }
-      if (prop === "get") {
-        const origGet = Reflect.get(target, prop, target);
-        if (typeof origGet !== "function") {
-          return origGet;
-        }
-        return function y7ntWrappedEngineGet(this: unknown, ...args: unknown[]) {
-          const rawEngine = (origGet as (...a: unknown[]) => unknown).apply(
-            target,
-            args,
-          ) as NodeIQQNTWrapperEngineLike;
-          if (rawEngine && typeof rawEngine === "object") {
-            const engineProxy = wrapEngineProxy(rawEngine, options);
-            options.onEngine?.(engineProxy, rawEngine);
+  const origCtor = engineCtor as unknown as Record<PropertyKey, unknown>;
+  const shadow = function Y7ntNativeCtorShadow() {};
+  if ("prototype" in origCtor) {
+    shadow.prototype = origCtor.prototype;
+  }
+
+  const proxy: NonNullable<WrapperExports["NodeIQQNTWrapperEngine"]> = new Proxy(
+    shadow as unknown as NonNullable<WrapperExports["NodeIQQNTWrapperEngine"]>,
+    {
+      get(_shadow, prop) {
+        if (prop === "get") {
+          const origGet = Reflect.get(origCtor, prop, origCtor);
+          if (typeof origGet !== "function") {
+            return origGet;
           }
-          // CRITICAL: return the RAW N-API instance so C++ napi_unwrap NEVER fails.
-          return rawEngine;
-        };
-      }
-      return Reflect.get(target, prop, target);
+          return function y7ntWrappedEngineGet(this: unknown, ...args: unknown[]) {
+            const rawEngine = (origGet as (...a: unknown[]) => unknown).apply(
+              origCtor,
+              args,
+            ) as NodeIQQNTWrapperEngineLike;
+            if (rawEngine && typeof rawEngine === "object") {
+              const engineProxy = wrapEngineProxy(rawEngine, options);
+              options.onEngine?.(engineProxy, rawEngine);
+            }
+            // CRITICAL: return the RAW N-API instance so C++ napi_unwrap NEVER fails.
+            return rawEngine;
+          };
+        }
+        if (prop === "prototype") {
+          return Reflect.get(origCtor, "prototype", origCtor);
+        }
+        return Reflect.get(origCtor, prop, origCtor);
+      },
+      construct(_shadow, argArray, newTarget) {
+        const rawEngine = Reflect.construct(
+          origCtor as unknown as new (...args: unknown[]) => NodeIQQNTWrapperEngineLike,
+          argArray,
+          ((newTarget as unknown) === proxy ? origCtor : newTarget) as unknown as new (
+            ...args: unknown[]
+          ) => unknown,
+        );
+        if (rawEngine && typeof rawEngine === "object") {
+          const engineProxy = wrapEngineProxy(rawEngine, options);
+          options.onEngine?.(engineProxy, rawEngine);
+        }
+        // CRITICAL: return the RAW N-API instance so C++ napi_unwrap NEVER fails.
+        return rawEngine;
+      },
+      apply(_shadow, thisArg, argArray) {
+        return Reflect.apply(
+          origCtor as unknown as (...args: unknown[]) => unknown,
+          thisArg === proxy ? origCtor : thisArg,
+          argArray,
+        );
+      },
+      getPrototypeOf() {
+        return Reflect.getPrototypeOf(origCtor);
+      },
+      has(_shadow, prop) {
+        const shadowDesc = Reflect.getOwnPropertyDescriptor(shadow, prop);
+        if (shadowDesc && !shadowDesc.configurable) {
+          return true;
+        }
+        return Reflect.has(origCtor, prop);
+      },
+      ownKeys() {
+        return [
+          ...new Set([
+            ...Reflect.ownKeys(shadow),
+            ...Reflect.ownKeys(origCtor),
+          ]),
+        ];
+      },
+      getOwnPropertyDescriptor(_shadow, prop) {
+        const shadowDesc = Reflect.getOwnPropertyDescriptor(shadow, prop);
+        if (shadowDesc && !shadowDesc.configurable) {
+          return shadowDesc;
+        }
+        const desc = Reflect.getOwnPropertyDescriptor(origCtor, prop);
+        if (!desc) {
+          return undefined;
+        }
+        return { ...desc, configurable: true };
+      },
     },
-    construct(target, argArray, newTarget) {
-      const rawEngine = Reflect.construct(
-        target as unknown as new (...args: unknown[]) => NodeIQQNTWrapperEngineLike,
-        argArray,
-        newTarget,
-      );
-      if (rawEngine && typeof rawEngine === "object") {
-        const engineProxy = wrapEngineProxy(rawEngine, options);
-        options.onEngine?.(engineProxy, rawEngine);
-      }
-      // CRITICAL: return the RAW N-API instance so C++ napi_unwrap NEVER fails.
-      return rawEngine;
-    },
-  });
+  );
+
+  return proxy;
 }
 
 function wrapSessionCtorProxy(
@@ -853,12 +897,15 @@ function wrapSessionCtorProxy(
     ) => void;
   },
 ): NonNullable<WrapperExports["NodeIQQNTWrapperSession"]> {
-  const interceptFactory = (
-    target: object,
-    orig: (...args: unknown[]) => unknown,
-  ) =>
+  const origCtor = sessionCtor as unknown as Record<PropertyKey, unknown>;
+  const shadow = function Y7ntNativeCtorShadow() {};
+  if ("prototype" in origCtor) {
+    shadow.prototype = origCtor.prototype;
+  }
+
+  const interceptFactory = (orig: (...args: unknown[]) => unknown) =>
     function y7ntWrappedSessionFactory(this: unknown, ...args: unknown[]) {
-      const rawSession = orig.apply(target, args) as NodeIQQNTWrapperSessionLike;
+      const rawSession = orig.apply(origCtor, args) as NodeIQQNTWrapperSessionLike;
       if (rawSession && typeof rawSession === "object") {
         const sessionWrapper = wrapSessionProxy(rawSession, options);
         options.onSession?.(sessionWrapper, rawSession);
@@ -867,39 +914,83 @@ function wrapSessionCtorProxy(
       return rawSession;
     };
 
-  return new Proxy(sessionCtor, {
-    get(target, prop) {
-      if (isNonConfigurableReadOnlyData(target, prop)) {
-        return Reflect.get(target, prop, target);
-      }
-      if (prop === "create" || prop === "getNTWrapperSession") {
-        const orig = Reflect.get(target, prop, target);
-        if (typeof orig !== "function") {
-          return orig;
+  const proxy: NonNullable<WrapperExports["NodeIQQNTWrapperSession"]> = new Proxy(
+    shadow as unknown as NonNullable<WrapperExports["NodeIQQNTWrapperSession"]>,
+    {
+      get(_shadow, prop) {
+        if (prop === "create" || prop === "getNTWrapperSession") {
+          const orig = Reflect.get(origCtor, prop, origCtor);
+          if (typeof orig !== "function") {
+            return orig;
+          }
+          return interceptFactory(orig as (...args: unknown[]) => unknown);
         }
-        return interceptFactory(target, orig as (...args: unknown[]) => unknown);
-      }
-      return Reflect.get(target, prop, target);
+        if (prop === "prototype") {
+          return Reflect.get(origCtor, "prototype", origCtor);
+        }
+        return Reflect.get(origCtor, prop, origCtor);
+      },
+      construct(_shadow, argArray, newTarget) {
+        const rawSession = Reflect.construct(
+          origCtor as unknown as new (...args: unknown[]) => NodeIQQNTWrapperSessionLike,
+          argArray,
+          ((newTarget as unknown) === proxy ? origCtor : newTarget) as unknown as new (
+            ...args: unknown[]
+          ) => unknown,
+        );
+        if (rawSession && typeof rawSession === "object") {
+          const sessionWrapper = wrapSessionProxy(rawSession, options);
+          options.onSession?.(sessionWrapper, rawSession);
+        }
+        // CRITICAL: return the RAW N-API instance so C++ napi_unwrap NEVER fails.
+        return rawSession;
+      },
+      apply(_shadow, thisArg, argArray) {
+        return Reflect.apply(
+          origCtor as unknown as (...args: unknown[]) => unknown,
+          thisArg === proxy ? origCtor : thisArg,
+          argArray,
+        );
+      },
+      getPrototypeOf() {
+        return Reflect.getPrototypeOf(origCtor);
+      },
+      has(_shadow, prop) {
+        const shadowDesc = Reflect.getOwnPropertyDescriptor(shadow, prop);
+        if (shadowDesc && !shadowDesc.configurable) {
+          return true;
+        }
+        return Reflect.has(origCtor, prop);
+      },
+      ownKeys() {
+        return [
+          ...new Set([
+            ...Reflect.ownKeys(shadow),
+            ...Reflect.ownKeys(origCtor),
+          ]),
+        ];
+      },
+      getOwnPropertyDescriptor(_shadow, prop) {
+        const shadowDesc = Reflect.getOwnPropertyDescriptor(shadow, prop);
+        if (shadowDesc && !shadowDesc.configurable) {
+          return shadowDesc;
+        }
+        const desc = Reflect.getOwnPropertyDescriptor(origCtor, prop);
+        if (!desc) {
+          return undefined;
+        }
+        return { ...desc, configurable: true };
+      },
     },
-    construct(target, argArray, newTarget) {
-      const rawSession = Reflect.construct(
-        target as unknown as new (...args: unknown[]) => NodeIQQNTWrapperSessionLike,
-        argArray,
-        newTarget,
-      );
-      if (rawSession && typeof rawSession === "object") {
-        const sessionWrapper = wrapSessionProxy(rawSession, options);
-        options.onSession?.(sessionWrapper, rawSession);
-      }
-      // CRITICAL: return the RAW N-API instance so C++ napi_unwrap NEVER fails.
-      return rawSession;
-    },
-  });
+  );
+
+  return proxy;
 }
 
 /**
- * Safely wraps `wrapper.node` exports with a `Proxy` (never shallow-spreading
- * C++ class constructors or non-enumerable native exports).
+ * Safely wraps `wrapper.node` exports with a shadow-target `Proxy` (never
+ * shallow-spreading C++ class constructors or bypassing `napi_default = 0`
+ * non-configurable read-only native descriptors).
  *
  * Calls to `NodeIQQNTWrapperEngine.get()` / `new NodeIQQNTWrapperEngine()` and
  * `NodeIQQNTWrapperSession.create()` / `getNTWrapperSession()` / `new ...`
@@ -939,18 +1030,55 @@ export function wrapWrapperExports(
       ? wrapSessionCtorProxy(origSessionCtor, options)
       : undefined;
 
-  const wrapped = new Proxy(rawExports, {
-    get(target, prop) {
-      if (isNonConfigurableReadOnlyData(target, prop)) {
-        return Reflect.get(target, prop, target);
-      }
+  const shadow = Object.create(null) as WrapperExports;
+  const wrapped = new Proxy(shadow, {
+    get(_shadow, prop) {
       if (prop === "NodeIQQNTWrapperEngine" && proxiedEngineCtor) {
         return proxiedEngineCtor;
       }
       if (prop === "NodeIQQNTWrapperSession" && proxiedSessionCtor) {
         return proxiedSessionCtor;
       }
-      return Reflect.get(target, prop, target);
+      return Reflect.get(rawExports, prop, rawExports);
+    },
+    set(_shadow, prop, value) {
+      return Reflect.set(rawExports, prop, value, rawExports);
+    },
+    has(_shadow, prop) {
+      return Reflect.has(rawExports, prop);
+    },
+    ownKeys() {
+      return Reflect.ownKeys(rawExports);
+    },
+    getPrototypeOf() {
+      return Reflect.getPrototypeOf(rawExports);
+    },
+    defineProperty(_shadow, prop, descriptor) {
+      return Reflect.defineProperty(rawExports, prop, descriptor);
+    },
+    deleteProperty(_shadow, prop) {
+      return Reflect.deleteProperty(rawExports, prop);
+    },
+    getOwnPropertyDescriptor(_shadow, prop) {
+      const desc = Reflect.getOwnPropertyDescriptor(rawExports, prop);
+      if (!desc) {
+        return undefined;
+      }
+      if (
+        prop === "NodeIQQNTWrapperEngine" &&
+        proxiedEngineCtor &&
+        "value" in desc
+      ) {
+        return { ...desc, value: proxiedEngineCtor, configurable: true };
+      }
+      if (
+        prop === "NodeIQQNTWrapperSession" &&
+        proxiedSessionCtor &&
+        "value" in desc
+      ) {
+        return { ...desc, value: proxiedSessionCtor, configurable: true };
+      }
+      return { ...desc, configurable: true };
     },
   });
 

@@ -15,6 +15,7 @@ import type { RuntimeMode } from "@y7nt/sdk";
 
 import {
   FRAMEWORK_BUNDLE_PRELOAD_ID,
+  canAssignExports,
   createDaemonBridge,
   createY7NTHost,
   serializeSettingsUiSource,
@@ -133,6 +134,17 @@ export interface LiveLauncherHandle {
   readonly ready: Promise<LiveLauncherReadyState | undefined>;
   emitLogin(uid: string, uin?: string | number): Promise<void>;
   dispose(): Promise<void>;
+}
+
+function describeNativePropFlags(obj: unknown, key: string): string {
+  if (!obj || (typeof obj !== "object" && typeof obj !== "function")) {
+    return `${key}=missing`;
+  }
+  const desc = Object.getOwnPropertyDescriptor(obj, key);
+  if (!desc) {
+    return `${key}=absent`;
+  }
+  return `${key}(w=${desc.writable ? "1" : "0"},c=${desc.configurable ? "1" : "0"})`;
 }
 
 export function startLiveLauncher(
@@ -262,11 +274,74 @@ export function startLiveLauncher(
   const emitLogin = async (uid: string, uinOverride?: string | number): Promise<void> => {
     if (!uid || loginEmittedUids.has(uid)) return;
     loginEmittedUids.add(uid);
-    const resolvedUin =
+    const sameCapturedUid =
+      !capturedSessionIdentity?.uid || capturedSessionIdentity.uid === uid;
+    const sameCurrentUid =
+      !host.native?.api.currentAccount?.uid ||
+      host.native.api.currentAccount.uid === uid;
+    let resolvedUin =
       parseNumericUin(uinOverride) ||
-      parseNumericUin(capturedSessionIdentity?.uin) ||
-      parseNumericUin(host.native?.api.currentAccount?.uin) ||
+      (sameCapturedUid ? parseNumericUin(capturedSessionIdentity?.uin) : "") ||
+      (sameCurrentUid ? parseNumericUin(host.native?.api.currentAccount?.uin) : "") ||
       "";
+
+    if (!host.native?.isEngineAttached || !host.native?.isSessionAttached) {
+      try {
+        const attached = host.native?.tryAttachExistingSingletons({
+          sessionId: "nt_1",
+          uin: resolvedUin || undefined,
+          uid,
+        });
+        if (attached && (attached.engineAttached || attached.sessionAttached)) {
+          logBoot(
+            "INFO",
+            `Layer 1 singleton fallback attached (engine=${attached.engineAttached}, session=${attached.sessionAttached})`,
+          );
+          runtimeState.refresh();
+        }
+      } catch (err) {
+        logBoot(
+          "WARN",
+          `Layer 1 singleton fallback error: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+
+    if (!resolvedUin && host.native?.api.session) {
+      try {
+        const uixSvc = host.native.api.getService("UixConvert");
+        if (uixSvc && typeof uixSvc.raw.getUin === "function") {
+          const uinRes = await uixSvc.call<unknown>("getUin", [[uid]]);
+          let candidate: unknown;
+          if (uinRes instanceof Map) {
+            candidate = uinRes.get(uid);
+          } else if (uinRes && typeof uinRes === "object") {
+            const rec = uinRes as Record<string, unknown>;
+            if (rec.uinInfo instanceof Map) {
+              candidate = rec.uinInfo.get(uid);
+            } else if (rec.uinInfo && typeof rec.uinInfo === "object") {
+              candidate = (rec.uinInfo as Record<string, unknown>)[uid];
+            } else {
+              candidate = rec[uid];
+            }
+          }
+          resolvedUin = parseNumericUin(candidate);
+          if (resolvedUin) {
+            capturedSessionIdentity = { uin: resolvedUin, uid };
+            logBoot(
+              "INFO",
+              `Resolved numeric uin=${resolvedUin} for uid=${uid} via UixConvert.getUin`,
+            );
+          }
+        }
+      } catch (err) {
+        logBoot(
+          "WARN",
+          `Failed to resolve uin via UixConvert.getUin: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+
     logBoot(
       "INFO",
       `Detected login session for uid=${uid}${resolvedUin ? ` uin=${resolvedUin}` : ""}`,
@@ -302,11 +377,48 @@ export function startLiveLauncher(
   emitLoginRef = emitLogin;
 
   try {
+    if (host.native) {
+      const offEngineInit = host.native.api.onLifecycle(
+        "onWrapperEngineInit",
+        () => {
+          logBoot("INFO", "Layer 1 attached NodeIQQNTWrapperEngine");
+          runtimeState.refresh();
+        },
+      );
+      const offSessionCreated = host.native.api.onLifecycle(
+        "onSessionCreated",
+        () => {
+          logBoot(
+            "INFO",
+            `Layer 1 attached NodeIQQNTWrapperSession (services=${host.native?.api.listServices().length ?? 0})`,
+          );
+          runtimeState.refresh();
+        },
+      );
+      addCleanup(() => {
+        void offEngineInit();
+        void offSessionCreated();
+      });
+    }
+
     const dlopenDisposer = host.native!.installDlopenHook({
       target: options.dlopenTarget ?? process,
       onWrapperLoaded: (event) => {
         runtimeState.markWrapperLoaded();
-        logBoot("INFO", `Layer 1 captured wrapper.node via dlopen (${event.filename})`);
+        const rawExports = host.native?.relay.activeWrapper ?? event.exports;
+        const flags = [
+          describeNativePropFlags(rawExports, "NodeIQQNTWrapperEngine"),
+          describeNativePropFlags(rawExports, "NodeIQQNTWrapperSession"),
+          describeNativePropFlags(rawExports?.NodeIQQNTWrapperEngine, "get"),
+          describeNativePropFlags(
+            rawExports?.NodeIQQNTWrapperSession,
+            "getNTWrapperSession",
+          ),
+        ].join(", ");
+        logBoot(
+          "INFO",
+          `Layer 1 captured wrapper.node via dlopen (${event.filename}, canAssignExports=${canAssignExports(event.module)}, ${flags})`,
+        );
       },
       onError: (err, file) => {
         logBoot("ERROR", `Layer 1 dlopen listener error (${file}): ${formatErrorDetail(err)}`);

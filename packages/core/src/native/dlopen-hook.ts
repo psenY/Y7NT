@@ -138,10 +138,9 @@ export function installDlopenHook(
     if (options.wrapExports) {
       const wrapped = options.wrapExports(event.exports, event);
       if (wrapped && wrapped !== event.exports) {
+        assignWrappedExportsInPlace(event.exports, wrapped);
         if (event.module && canAssignExports(event.module)) {
           event.module.exports = wrapped;
-        } else {
-          assignWrappedExportsInPlace(event.exports, wrapped);
         }
         effectiveEvent = {
           ...event,

@@ -553,3 +553,105 @@ test("Milky get_login_info avoids NaN->null on u_... uids, and friend/group list
 
   await bundle.disposeAll();
 });
+
+test("Milky handles live wrapper.node 9.9.33-51728 buddy/group contracts (1-arg getBuddyList, 3-arg getBuddyListV2 fallback/retry, { result: 0 })", async () => {
+  const wrapperNode = new MockWrapperNode();
+  const buddySvc = wrapperNode.getService("Buddy");
+  const groupSvc = wrapperNode.getService("Group");
+
+  const calls = [];
+  buddySvc.getBuddyList = function (noCache) {
+    calls.push({ fn: "getBuddyList", argc: arguments.length, noCache });
+    return {
+      result: 0,
+      errMsg: "",
+      buddyList: [{ uin: 50001, nick: "LiveV1", remark: "R", sex: 1 }],
+    };
+  };
+  buddySvc.getBuddyListV2 = function (noCache, a1, a2) {
+    calls.push({ fn: "getBuddyListV2", argc: arguments.length, noCache, a1, a2 });
+    if (arguments.length !== 3) {
+      throw new Error("NodeIKernelBuddyService::getBuddyListV2 needs 3 arguments");
+    }
+    return {
+      result: 0,
+      errMsg: "",
+      data: [
+        {
+          categoryId: 0,
+          buddyList: [{ uin: 50002, nick: "LiveV2", remark: "", sex: 2 }],
+        },
+      ],
+    };
+  };
+  groupSvc.getGroupList = function (noCache) {
+    calls.push({ fn: "getGroupList", argc: arguments.length, noCache });
+    return { result: 0, errMsg: "" };
+  };
+
+  const bundle = createMockPluginContext({
+    manifest: { id: "bot-milky", version: "0.5.1", engines: { y7nt: ">=0.1.0", qqnt: "9.9.33" } },
+    wrapperNode,
+    account: { uin: "10001", uid: "u_10001", nick: "LiveBot" },
+  });
+
+  milky.attachMilkyPlugin(bundle.ctx);
+
+  const postActionRoute = bundle.registeredRoutes.find(
+    (r) => r.method === "POST" && r.path === "/api/:action",
+  );
+  const invoke = async (action, body = {}) => {
+    const res = createMockResponse();
+    await postActionRoute.handler(
+      {
+        method: "POST",
+        path: `/api/${action}`,
+        rawUrl: `/api/plugins/bot-milky/api/${action}`,
+        params: { action },
+        query: {},
+        headers: {},
+        body,
+        authenticated: true,
+      },
+      res,
+    );
+    return res;
+  };
+
+  // 1. Both exist: prefers 1-arg getBuddyList([noCache]) and avoids getBuddyListV2 argc error.
+  const res1 = await invoke("get_friend_list", { no_cache: true });
+  assert.equal(res1.statusCode, 200);
+  assert.equal(res1.body.data.friends[0].user_id, 50001);
+  assert.deepEqual(calls[0], { fn: "getBuddyList", argc: 1, noCache: true });
+
+  // 2. getBuddyList returns { result: 0, errMsg: "" } (no list key): falls back to 3-arg getBuddyListV2.
+  calls.length = 0;
+  buddySvc.getBuddyList = function (noCache) {
+    calls.push({ fn: "getBuddyList", argc: arguments.length, noCache });
+    return { result: 0, errMsg: "" };
+  };
+  const res2 = await invoke("get_friend_list", { no_cache: false });
+  assert.equal(res2.statusCode, 200);
+  assert.equal(res2.body.data.friends[0].user_id, 50002);
+  assert.equal(calls.length, 2);
+  assert.deepEqual(calls[0], { fn: "getBuddyList", argc: 1, noCache: false });
+  assert.deepEqual(calls[1], { fn: "getBuddyListV2", argc: 3, noCache: false, a1: 0, a2: "" });
+
+  // 3. Only getBuddyListV2 exists and throws argc-mismatch (needs 3 arguments): retries with 3 args.
+  calls.length = 0;
+  buddySvc.getBuddyList = undefined;
+  const res3 = await invoke("get_friend_list", { no_cache: true });
+  assert.equal(res3.statusCode, 200);
+  assert.equal(res3.body.data.friends[0].user_id, 50002);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].argc, 1);
+  assert.equal(calls[1].argc, 3);
+  assert.deepEqual([calls[1].noCache, calls[1].a1, calls[1].a2], [true, 0, ""]);
+
+  // 4. get_group_list returns empty { result: 0, errMsg: "" } without throwing 500.
+  const grpRes = await invoke("get_group_list", { no_cache: false });
+  assert.equal(grpRes.statusCode, 200);
+  assert.deepEqual(grpRes.body.data.groups, []);
+
+  await bundle.disposeAll();
+});
