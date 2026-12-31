@@ -1,0 +1,54 @@
+{
+  "name": "@y7nt/core",
+  "version": "0.1.0",
+  "description": "Y7NT host runtime: boot guards, Electron 40 preload/scheme/IPC arbitration, NTQQ kernel multicast hub, plugin manager, and local router",
+  "license": "MIT",
+  "type": "module",
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.mjs",
+  "types": "./dist/index.d.ts",
+  "files": ["dist", "LICENSE"],
+  "dependencies": {
+    "@y7nt/sdk": "0.1.0"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.mjs",
+      "require": "./dist/index.cjs"
+    },
+    "./boot": {
+      "types": "./dist/boot/index.d.ts",
+      "import": "./dist/boot/index.mjs",
+      "require": "./dist/boot/index.cjs"
+    },
+    "./native": {
+      "types": "./dist/native/index.d.ts",
+      "import": "./dist/native/index.mjs",
+      "require": "./dist/native/index.cjs"
+    },
+    "./electron": {
+      "types": "./dist/electron/index.d.ts",
+      "import": "./dist/electron/index.mjs",
+      "require": "./dist/electron/index.cjs"
+    },
+    "./runtime": {
+      "types": "./dist/runtime/index.d.ts",
+      "import": "./dist/runtime/index.mjs",
+      "require": "./dist/runtime/index.cjs"
+    },
+    "./package.json": "./package.json"
+  },
+  "y7ntBuild": {
+    "entries": [
+      "index",
+      "boot/index",
+      "native/index",
+      "electron/index",
+      "runtime/index"
+    ]
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}

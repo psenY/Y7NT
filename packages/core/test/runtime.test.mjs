@@ -1,0 +1,563 @@
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
+import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import http from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+
+const runtimeBundlePath = process.env.Y7NT_RUNTIME_BUNDLE
+  ? pathToFileURL(process.env.Y7NT_RUNTIME_BUNDLE).href
+  : new URL("../dist/runtime/index.mjs", import.meta.url).href;
+
+const {
+  CircuitOpenError,
+  FiberScope,
+  HmrBridge,
+  HostRouter,
+  LogStore,
+  PluginManager,
+  PluginWatchdog,
+  WS_OPCODE,
+  WatchdogTimeoutError,
+  WsFrameDecoder,
+  computeWebSocketAccept,
+  createRuntimeHost,
+  createScopedLogger,
+  encodeWsFrame,
+  resolveDependencyGraph,
+  satisfiesSemver,
+  validateManifest,
+} = await import(runtimeBundlePath);
+
+function makeProfile(root) {
+  return {
+    root,
+    plugins: join(root, "plugins"),
+    data: join(root, "data"),
+    configs: join(root, "configs"),
+    cache: join(root, "cache"),
+    logs: join(root, "logs"),
+    accounts: join(root, "accounts"),
+    source: "override",
+  };
+}
+
+function makeManifest(overrides = {}) {
+  return {
+    manifestVersion: 2,
+    id: "sample-plugin",
+    name: "Sample Plugin",
+    version: "1.0.0",
+    engines: { y7nt: ">=0.1.0" },
+    mode: ["gui", "headless"],
+    platforms: ["win32", "linux", "darwin"],
+    entry: { main: "./index.mjs" },
+    ...overrides,
+  };
+}
+
+function encodeClientWsFrame(payload, opcode = WS_OPCODE.TEXT) {
+  const data = typeof payload === "string" ? Buffer.from(payload, "utf8") : Buffer.from(payload);
+  const mask = randomBytes(4);
+  const len = data.length;
+  let header;
+  if (len < 126) {
+    header = Buffer.allocUnsafe(2);
+    header[0] = 0x80 | opcode;
+    header[1] = 0x80 | len;
+  } else {
+    header = Buffer.allocUnsafe(4);
+    header[0] = 0x80 | opcode;
+    header[1] = 0x80 | 126;
+    header.writeUInt16BE(len, 2);
+  }
+  const masked = Buffer.allocUnsafe(len);
+  for (let i = 0; i < len; i++) {
+    masked[i] = data[i] ^ mask[i & 3];
+  }
+  return Buffer.concat([header, mask, masked]);
+}
+
+function openRawWs({ port, host = "127.0.0.1", path, headers = {} }) {
+  const key = randomBytes(16).toString("base64");
+  const expectedAccept = computeWebSocketAccept(key);
+
+  return new Promise((resolve, reject) => {
+    const req = http.request({
+      host,
+      port,
+      path,
+      headers: {
+        Connection: "Upgrade",
+        Upgrade: "websocket",
+        "Sec-WebSocket-Key": key,
+        "Sec-WebSocket-Version": "13",
+        ...headers,
+      },
+    });
+
+    req.on("upgrade", (res, socket, head) => {
+      assert.equal(res.headers["sec-websocket-accept"], expectedAccept);
+      const decoder = new WsFrameDecoder();
+      const pendingFrames = [];
+      const waiters = [];
+
+      const pushBuf = (buf) => {
+        if (!buf || buf.length === 0) return;
+        for (const frame of decoder.push(buf)) {
+          const w = waiters.shift();
+          if (w) w(frame);
+          else pendingFrames.push(frame);
+        }
+      };
+
+      socket.on("data", pushBuf);
+      if (head && head.length > 0) pushBuf(head);
+
+      resolve({
+        socket,
+        sendText(text) {
+          socket.write(encodeClientWsFrame(text, WS_OPCODE.TEXT));
+        },
+        sendPing(data = "hi") {
+          socket.write(encodeClientWsFrame(data, WS_OPCODE.PING));
+        },
+        nextFrame(timeoutMs = 2000) {
+          if (pendingFrames.length > 0) {
+            return Promise.resolve(pendingFrames.shift());
+          }
+          return new Promise((resFrame, rejFrame) => {
+            const timer = setTimeout(
+              () => rejFrame(new Error("Timed out waiting for WS frame")),
+              timeoutMs,
+            );
+            waiters.push((frame) => {
+              clearTimeout(timer);
+              resFrame(frame);
+            });
+          });
+        },
+        close() {
+          socket.destroy();
+        },
+      });
+    });
+
+    req.on("response", (res) => {
+      let body = "";
+      res.on("data", (c) => (body += c));
+      res.on("end", () => {
+        const err = new Error(`Unexpected HTTP status ${res.statusCode}`);
+        err.statusCode = res.statusCode;
+        err.body = body;
+        reject(err);
+      });
+    });
+
+    req.on("error", reject);
+    req.end();
+  });
+}
+
+describe("runtime/manifest-validator", () => {
+  it("matches semver ranges (^, ~, >=, exact, *, ||)", () => {
+    assert.equal(satisfiesSemver("1.2.3", "1.2.3"), true);
+    assert.equal(satisfiesSemver("1.2.4", "1.2.3"), false);
+    assert.equal(satisfiesSemver("1.9.0", "^1.2.3"), true);
+    assert.equal(satisfiesSemver("2.0.0", "^1.2.3"), false);
+    assert.equal(satisfiesSemver("0.2.5", "^0.2.3"), true);
+    assert.equal(satisfiesSemver("0.3.0", "^0.2.3"), false);
+    assert.equal(satisfiesSemver("1.2.9", "~1.2.3"), true);
+    assert.equal(satisfiesSemver("1.3.0", "~1.2.3"), false);
+    assert.equal(satisfiesSemver("22.16.0", ">=22.0.0"), true);
+    assert.equal(satisfiesSemver("20.10.0", ">=22.0.0"), false);
+    assert.equal(satisfiesSemver("0.5.0", "*"), true);
+    assert.equal(satisfiesSemver("1.5.0", ">=1.0.0 <2.0.0"), true);
+    assert.equal(satisfiesSemver("3.0.0", "^1.0.0 || ^3.0.0"), true);
+  });
+
+  it("validates valid manifest and rejects invalid fields & traversal entries", () => {
+    const ok = validateManifest(
+      makeManifest({
+        services: { provides: ["svc.a"], required: ["svc.b?"], optional: ["svc.c"] },
+        configSchema: { enabled: { type: "boolean", default: true } },
+      }),
+      { hostVersion: "0.1.0", nodeVersion: "22.16.0", mode: "headless", platform: "win32" },
+    );
+    assert.equal(ok.valid, true);
+    assert.equal(ok.errors.length, 0);
+
+    const bad = validateManifest({
+      id: "INVALID ID",
+      name: "",
+      version: "not-semver",
+      engines: {},
+      mode: ["invalid"],
+      platforms: [],
+      entry: { main: "../../escape.js" },
+    });
+    assert.equal(bad.valid, false);
+    assert.ok(bad.errors.some((e) => e.field === "id"));
+    assert.ok(bad.errors.some((e) => e.field === "version"));
+    assert.ok(bad.errors.some((e) => e.field === "engines.y7nt"));
+    assert.ok(bad.errors.some((e) => e.field === "entry.main"));
+  });
+
+  it("performs Kahn topo sort, allows optional `?` deps, and rejects cycles & missing required", () => {
+    const a = makeManifest({ id: "plugin-a", services: { provides: ["db"] } });
+    const b = makeManifest({
+      id: "plugin-b",
+      services: { provides: ["cache"], required: ["db", "optional-metrics?"] },
+    });
+    const c = makeManifest({
+      id: "plugin-c",
+      services: { required: ["cache"], optional: ["nonexistent"] },
+    });
+
+    const sorted = resolveDependencyGraph([c, b, a]);
+    assert.equal(sorted.ok, true);
+    assert.deepEqual(
+      sorted.order.map((m) => m.id),
+      ["plugin-a", "plugin-b", "plugin-c"],
+    );
+
+    const missing = resolveDependencyGraph([
+      makeManifest({ id: "needs-x", services: { required: ["svc-x"] } }),
+    ]);
+    assert.equal(missing.ok, false);
+    assert.equal(missing.missingServices.length, 1);
+    assert.equal(missing.missingServices[0].service, "svc-x");
+
+    const cyc1 = makeManifest({ id: "cyc-1", services: { provides: ["s1"], required: ["s2"] } });
+    const cyc2 = makeManifest({ id: "cyc-2", services: { provides: ["s2"], required: ["s1"] } });
+    const cyclic = resolveDependencyGraph([cyc1, cyc2]);
+    assert.equal(cyclic.ok, false);
+    assert.deepEqual(cyclic.cycle, ["cyc-1", "cyc-2"]);
+    assert.match(cyclic.errors[0], /Circular/);
+  });
+});
+
+describe("runtime/fiber-scope & logger", () => {
+  it("disposes nested scopes and effects in LIFO order even when one throws", async () => {
+    const log = [];
+    const seenErrors = [];
+    const root = new FiberScope({ name: "root", onError: (e) => seenErrors.push(e) });
+
+    root.effect(async () => {
+      await Promise.resolve();
+      log.push("root-1");
+    });
+
+    const child = root.fork("child");
+    child.effect(() => {
+      log.push("child-1");
+    });
+    child.effect(() => {
+      log.push("child-2-throws");
+      throw new Error("boom");
+    });
+
+    root.effect(() => {
+      log.push("root-2");
+    });
+
+    const errs = await root.dispose();
+    assert.deepEqual(log, ["root-2", "child-2-throws", "child-1", "root-1"]);
+    assert.equal(errs.length, 1);
+    assert.equal(seenErrors.length, 1);
+    assert.equal(root.disposed, true);
+    assert.equal(child.disposed, true);
+  });
+
+  it("bounds ring buffer LogStore and queries by scope/level/search", () => {
+    const store = new LogStore(3);
+    const logger = createScopedLogger("alpha", store);
+    logger.debug("first");
+    logger.info("second event");
+    logger.warn("third warning");
+    logger.error("fourth error");
+
+    assert.equal(store.size, 3);
+    const hits = store.query({ minLevel: "warn", search: "error" });
+    assert.equal(hits.length, 1);
+    assert.equal(hits[0].message, "fourth error");
+  });
+});
+
+describe("runtime/watchdog", () => {
+  it("trips circuit breaker on threshold, recovers via half-open, enforces timeout, and warns on growth/reentry", async () => {
+    let now = 1000;
+    const warnings = [];
+    const wd = new PluginWatchdog({
+      errorThreshold: 2,
+      cooldownMs: 5000,
+      timeoutMs: 40,
+      listenerGrowthThreshold: 5,
+      maxReentryDepth: 2,
+      onWarning: (w) => warnings.push(w),
+      now: () => now,
+    });
+
+    // Trigger 2 errors to open circuit
+    await assert.rejects(() => wd.guard("p1", () => { throw new Error("e1"); }));
+    await assert.rejects(() => wd.guard("p1", () => { throw new Error("e2"); }));
+    assert.equal(wd.getStats("p1").state, "open");
+    await assert.rejects(() => wd.guard("p1", () => "blocked"), CircuitOpenError);
+
+    // Advance past cooldown -> half-open -> success closes circuit
+    now += 5001;
+    const recovered = await wd.guard("p1", () => "ok");
+    assert.equal(recovered, "ok");
+    assert.equal(wd.getStats("p1").state, "closed");
+
+    // Timeout enforcement
+    await assert.rejects(
+      () => wd.guard("p2", () => new Promise((r) => setTimeout(r, 200)), { timeoutMs: 25 }),
+      WatchdogTimeoutError,
+    );
+    assert.equal(wd.getMetrics("p2").timeouts, 1);
+
+    // Listener growth & IPC reentry warnings
+    wd.recordListenerCount("p3", 2);
+    wd.recordListenerCount("p3", 8);
+    assert.ok(warnings.some((w) => w.kind === "listener-growth"));
+
+    const exit1 = wd.enterIpc("p3", "IPC_UP_2");
+    const exit2 = wd.enterIpc("p3", "IPC_UP_2");
+    const exit3 = wd.enterIpc("p3", "IPC_UP_2");
+    assert.ok(warnings.some((w) => w.kind === "ipc-reentry"));
+    exit3();
+    exit2();
+    exit1();
+  });
+});
+
+describe("runtime/plugin-manager", () => {
+  it("loads in topo order, cascades suspend on disable, restores on enable, and unloads reverse-topo", async () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), "y7nt-pm-"));
+    try {
+      const events = [];
+      const pm = new PluginManager({ profile: makeProfile(tempRoot), mode: "headless" });
+
+      pm.registerPlugin(
+        makeManifest({ id: "base", services: { provides: ["core.db"] } }),
+        {
+          activate: (ctx) => {
+            events.push("activate:base");
+            ctx.services.register("core.db", { ready: true });
+            ctx.effect(() => {
+              events.push("dispose:base");
+            });
+          },
+        },
+      );
+      pm.registerPlugin(
+        makeManifest({ id: "consumer", services: { required: ["core.db"] } }),
+        {
+          activate: (ctx) => {
+            assert.equal(ctx.services.has("core.db"), true);
+            events.push("activate:consumer");
+            ctx.effect(() => {
+              events.push("dispose:consumer");
+            });
+          },
+        },
+      );
+
+      const loaded = await pm.loadAll();
+      assert.deepEqual(loaded.loaded, ["base", "consumer"]);
+
+      const dis = await pm.disablePlugin("base", { suspendDependents: true });
+      assert.deepEqual(dis.suspended, ["consumer"]);
+      assert.equal(pm.getStatus("base").state, "disabled");
+      assert.equal(pm.getStatus("consumer").state, "suspended");
+      assert.equal(pm.getStatus("consumer").suspendedBy, "base");
+
+      const en = await pm.enablePlugin("base");
+      assert.deepEqual(en.restored, ["consumer"]);
+      assert.equal(pm.getStatus("base").state, "active");
+      assert.equal(pm.getStatus("consumer").state, "active");
+
+      const unloaded = await pm.unloadAll();
+      assert.deepEqual(unloaded, ["consumer", "base"]);
+      assert.deepEqual(events.slice(-2), ["dispose:consumer", "dispose:base"]);
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("runtime/router & hmr-bridge", () => {
+  it("enforces Bearer auth (401/200), serves public routes, blocks traversal, and echoes RFC 6455 WS", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "y7nt-router-"));
+    const staticDir = join(tempDir, "public");
+    mkdirSync(staticDir, { recursive: true });
+    writeFileSync(join(staticDir, "index.html"), "<h1>hello y7nt</h1>", "utf8");
+    writeFileSync(join(tempDir, "secret.txt"), "TOP_SECRET", "utf8");
+    try {
+      symlinkSync(join(tempDir, "secret.txt"), join(staticDir, "link.txt"));
+    } catch {
+      // Symlink creation may require privileges on some Windows setups.
+    }
+
+    const router = new HostRouter({ host: "127.0.0.1", port: 0 });
+    const pr = router.createPluginRouter("demo");
+    pr.get("/secret", (_req, res) => res.json({ ok: true }));
+    pr.get("/health", (_req, res) => res.json({ public: true }), { auth: false });
+    pr.static("/", staticDir);
+    pr.ws("/echo", (conn) => {
+      conn.onMessage((data) => conn.send(`echo:${String(data)}`));
+    });
+
+    const info = await router.listen();
+    try {
+      // Auth route without token -> 401
+      const unauth = await fetch(`${info.url}/api/plugins/demo/secret`);
+      assert.equal(unauth.status, 401);
+
+      // Auth route with wrong token -> 401
+      const wrong = await fetch(`${info.url}/api/plugins/demo/secret`, {
+        headers: { Authorization: "Bearer wrong-token" },
+      });
+      assert.equal(wrong.status, 401);
+
+      // Auth route with valid token -> 200
+      const authed = await fetch(`${info.url}/api/plugins/demo/secret`, {
+        headers: { Authorization: `Bearer ${info.token}` },
+      });
+      assert.equal(authed.status, 200);
+      assert.deepEqual(await authed.json(), { ok: true });
+
+      // Public route -> 200 without token
+      const pub = await fetch(`${info.url}/plugins/demo/api/health`);
+      assert.equal(pub.status, 200);
+      assert.deepEqual(await pub.json(), { public: true });
+
+      // Static ok
+      const page = await fetch(`${info.url}/plugins/demo/page/index.html`);
+      assert.equal(page.status, 200);
+      assert.match(await page.text(), /hello y7nt/);
+
+      // Traversal blocked (raw socket to preserve literal `../` segments)
+      const traversalStatus = await new Promise((resolve, reject) => {
+        const req = http.request({
+          host: "127.0.0.1",
+          port: info.port,
+          path: "/plugins/demo/page/../secret.txt",
+          method: "GET",
+        });
+        req.on("response", (res) => {
+          res.resume();
+          resolve(res.statusCode);
+        });
+        req.on("error", reject);
+        req.end();
+      });
+      assert.equal(traversalStatus, 403);
+
+      // Encoded traversal blocked (raw HTTP to preserve `%2e%2e` on the wire)
+      const encTravStatus = await new Promise((resolve, reject) => {
+        const req = http.request({
+          host: "127.0.0.1",
+          port: info.port,
+          path: "/plugins/demo/page/%2e%2e/secret.txt",
+          method: "GET",
+        });
+        req.on("response", (res) => {
+          res.resume();
+          resolve(res.statusCode);
+        });
+        req.on("error", reject);
+        req.end();
+      });
+      assert.equal(encTravStatus, 403);
+
+      // Client-normalized traversal via fetch also cannot read outside static root
+      const fetchTrav = await fetch(`${info.url}/plugins/demo/page/%2e%2e/secret.txt`);
+      assert.ok(fetchTrav.status === 403 || fetchTrav.status === 404);
+
+      // WS unauthenticated upgrade -> 401
+      await assert.rejects(
+        () => openRawWs({ port: info.port, path: "/ws/plugins/demo/echo" }),
+        (err) => err.statusCode === 401,
+      );
+
+      // WS authenticated echo + ping/pong
+      const ws = await openRawWs({
+        port: info.port,
+        path: "/ws/plugins/demo/echo",
+        headers: { Authorization: `Bearer ${info.token}` },
+      });
+      ws.sendPing("ping1");
+      const pong = await ws.nextFrame();
+      assert.equal(pong.opcode, WS_OPCODE.PONG);
+      assert.equal(pong.payload.toString("utf8"), "ping1");
+
+      ws.sendText("hello-ws");
+      const msg = await ws.nextFrame();
+      assert.equal(msg.opcode, WS_OPCODE.TEXT);
+      assert.equal(msg.payload.toString("utf8"), "echo:hello-ws");
+      ws.close();
+    } finally {
+      await router.close();
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("authenticates HMR JSON-RPC WS bridge and reloads plugins", async () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), "y7nt-hmr-"));
+    const host = createRuntimeHost({
+      profile: makeProfile(tempRoot),
+      mode: "headless",
+      hmr: true,
+    });
+    let activations = 0;
+    host.plugins.registerPlugin(makeManifest({ id: "hot-demo" }), {
+      activate: () => {
+        activations++;
+      },
+    });
+    await host.plugins.loadAll();
+    const started = await host.start();
+
+    try {
+      assert.ok(started.hmr);
+      assert.equal(started.hmr.host, "127.0.0.1");
+
+      // Unauthenticated HMR upgrade rejected with 401
+      await assert.rejects(
+        () => openRawWs({ port: started.hmr.port, path: "/hmr" }),
+        (err) => err.statusCode === 401,
+      );
+
+      const ws = await openRawWs({
+        port: started.hmr.port,
+        path: "/hmr",
+        headers: { Authorization: `Bearer ${started.hmr.token}` },
+      });
+
+      ws.sendText(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "plugin.list" }));
+      const listResp = JSON.parse((await ws.nextFrame()).payload.toString("utf8"));
+      assert.equal(listResp.id, 1);
+      assert.equal(listResp.result[0].id, "hot-demo");
+
+      ws.sendText(
+        JSON.stringify({ jsonrpc: "2.0", id: 2, method: "plugin.reload", params: { id: "hot-demo" } }),
+      );
+      // Either broadcast notification or response arrives first
+      const f1 = JSON.parse((await ws.nextFrame()).payload.toString("utf8"));
+      const f2 = JSON.parse((await ws.nextFrame()).payload.toString("utf8"));
+      const reloadResp = [f1, f2].find((m) => m.id === 2);
+      assert.ok(reloadResp);
+      assert.equal(reloadResp.result.reloaded, "hot-demo");
+      assert.equal(activations, 2);
+
+      ws.close();
+    } finally {
+      await host.stop();
+      rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+});

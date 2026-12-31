@@ -1,0 +1,232 @@
+#!/usr/bin/env node
+/**
+ * `@y7nt/cli` dispatcher (`y7nt init|doctor|link|unlink|help`).
+ */
+
+import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { formatDoctorReport, runDoctor } from "./doctor";
+import { scaffoldPlugin, type PluginTemplate } from "./init";
+import { linkLauncher, unlinkLauncher } from "./link";
+
+export {
+  scaffoldPlugin,
+  sanitizePluginId,
+  type InitOptions,
+  type InitResult,
+  type PluginTemplate,
+} from "./init";
+
+export {
+  runDoctor,
+  formatDoctorReport,
+  type DoctorOptions,
+  type DoctorReport,
+} from "./doctor";
+
+export {
+  linkLauncher,
+  unlinkLauncher,
+  BACKUP_SUFFIX,
+  LAUNCHER_MARKER,
+  type LinkResult,
+  type UnlinkResult,
+} from "./link";
+
+export interface CliIO {
+  stdout(line: string): void;
+  stderr(line: string): void;
+}
+
+const DEFAULT_IO: CliIO = {
+  stdout: (line) => console.log(line),
+  stderr: (line) => console.error(line),
+};
+
+function parseFlags(args: readonly string[]): {
+  flags: Map<string, string | boolean>;
+  positionals: string[];
+} {
+  const flags = new Map<string, string | boolean>();
+  const positionals: string[] = [];
+
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (!arg.startsWith("-")) {
+      positionals.push(arg);
+      continue;
+    }
+    if (arg.startsWith("--")) {
+      const eq = arg.indexOf("=");
+      if (eq > 0) {
+        flags.set(arg.slice(2, eq), arg.slice(eq + 1));
+      } else {
+        const key = arg.slice(2);
+        const next = args[i + 1];
+        if (
+          next !== undefined &&
+          !next.startsWith("-") &&
+          key !== "bot" &&
+          key !== "ui" &&
+          key !== "force" &&
+          key !== "json" &&
+          key !== "help"
+        ) {
+          flags.set(key, next);
+          i++;
+        } else {
+          flags.set(key, true);
+        }
+      }
+      continue;
+    }
+    if (arg === "-h") {
+      flags.set("help", true);
+    } else if (arg === "-f") {
+      flags.set("force", true);
+    }
+  }
+
+  return { flags, positionals };
+}
+
+function getHelpText(): string {
+  return [
+    "Y7NT CLI — safe plugin tooling for Electron 40+ hosts",
+    "",
+    "Usage:",
+    "  y7nt init [dir] [--bot | --ui] [--id <id>] [--name <name>] [--force]",
+    "  y7nt doctor [--qq-dir <dir>] [--json]",
+    "  y7nt link --app-dir <resources/app> --entry <entry.js> [--profile <dir>]",
+    "  y7nt unlink --app-dir <resources/app>",
+    "  y7nt help",
+    "",
+    "Notes:",
+    "  - `doctor` is strictly read-only.",
+    "  - `link`/`unlink` only manage app_launcher/index.js with atomic .bak-y7nt backup.",
+    "  - Zero binary patching (QQNT.dll / WINMM.dll are never modified).",
+  ].join("\n");
+}
+
+export async function runCli(
+  argv: readonly string[],
+  io: CliIO = DEFAULT_IO,
+): Promise<number> {
+  const [command, ...rest] = argv;
+  if (!command || command === "help" || command === "--help" || command === "-h") {
+    io.stdout(getHelpText());
+    return 0;
+  }
+
+  const { flags, positionals } = parseFlags(rest);
+  if (flags.get("help")) {
+    io.stdout(getHelpText());
+    return 0;
+  }
+
+  try {
+    switch (command) {
+      case "init": {
+        const template: PluginTemplate = flags.get("ui") ? "ui" : "bot";
+        const dir = positionals[0] ?? (typeof flags.get("dir") === "string" ? (flags.get("dir") as string) : ".");
+        const res = scaffoldPlugin({
+          dir,
+          template,
+          id: typeof flags.get("id") === "string" ? (flags.get("id") as string) : undefined,
+          name: typeof flags.get("name") === "string" ? (flags.get("name") as string) : undefined,
+          description:
+            typeof flags.get("description") === "string"
+              ? (flags.get("description") as string)
+              : undefined,
+          author:
+            typeof flags.get("author") === "string" ? (flags.get("author") as string) : undefined,
+          force: Boolean(flags.get("force")),
+        });
+        io.stdout(`Scaffolded ${res.template} plugin "${res.id}" in ${res.pluginDir}`);
+        for (const f of res.filesCreated) {
+          io.stdout(`  + ${f}`);
+        }
+        return 0;
+      }
+
+      case "doctor": {
+        const qqDir =
+          typeof flags.get("qq-dir") === "string"
+            ? (flags.get("qq-dir") as string)
+            : positionals[0];
+        const report = runDoctor({ qqDir });
+        if (flags.get("json")) {
+          io.stdout(JSON.stringify(report, null, 2));
+        } else {
+          io.stdout(formatDoctorReport(report));
+        }
+        return report.ok ? 0 : 1;
+      }
+
+      case "link": {
+        const appDir =
+          typeof flags.get("app-dir") === "string"
+            ? (flags.get("app-dir") as string)
+            : positionals[0];
+        const entry =
+          typeof flags.get("entry") === "string"
+            ? (flags.get("entry") as string)
+            : positionals[1];
+        const profile =
+          typeof flags.get("profile") === "string"
+            ? (flags.get("profile") as string)
+            : undefined;
+        if (!appDir || !entry) {
+          io.stderr("Usage: y7nt link --app-dir <resources/app> --entry <entry.js> [--profile <dir>]");
+          return 1;
+        }
+        const res = linkLauncher(appDir, entry, profile);
+        io.stdout(
+          `[${res.action}] ${res.launcherPath} -> ${res.entryPath}` +
+            (res.createdBackup && res.backupPath ? ` (backup: ${res.backupPath})` : ""),
+        );
+        return 0;
+      }
+
+      case "unlink": {
+        const appDir =
+          typeof flags.get("app-dir") === "string"
+            ? (flags.get("app-dir") as string)
+            : positionals[0];
+        if (!appDir) {
+          io.stderr("Usage: y7nt unlink --app-dir <resources/app>");
+          return 1;
+        }
+        const res = unlinkLauncher(appDir);
+        io.stdout(`[${res.action}] ${res.message}`);
+        return 0;
+      }
+
+      default: {
+        io.stderr(`Unknown command: "${command}"`);
+        io.stdout(getHelpText());
+        return 1;
+      }
+    }
+  } catch (err) {
+    io.stderr(`Error: ${err instanceof Error ? err.message : String(err)}`);
+    return 1;
+  }
+}
+
+function isMainEntry(): boolean {
+  const invoked = process.argv[1];
+  if (!invoked) return false;
+  try {
+    const current = fileURLToPath(import.meta.url);
+    return resolve(invoked).toLowerCase() === resolve(current).toLowerCase();
+  } catch {
+    return false;
+  }
+}
+
+if (isMainEntry()) {
+  runCli(process.argv.slice(2)).then((code) => {
+    process.exitCode = code;
+  });
+}

@@ -1,0 +1,36 @@
+{
+  "compilerOptions": {
+    "target": "ES2023",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "lib": ["ES2023", "DOM"],
+    "types": ["node"],
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "exactOptionalPropertyTypes": false,
+    "noImplicitOverride": true,
+    "noFallthroughCasesInSwitch": true,
+    "forceConsistentCasingInFileNames": true,
+    "declaration": true,
+    "declarationMap": true,
+    "sourceMap": false,
+    "skipLibCheck": true,
+    "isolatedModules": true,
+    "esModuleInterop": true,
+    "resolveJsonModule": true,
+    "paths": {
+      "@y7nt/sdk": ["./packages/sdk/src/index.ts"],
+      "@y7nt/sdk/main": ["./packages/sdk/src/main.ts"],
+      "@y7nt/sdk/preload": ["./packages/sdk/src/preload.ts"],
+      "@y7nt/sdk/renderer": ["./packages/sdk/src/renderer.ts"],
+      "@y7nt/sdk/native": ["./packages/sdk/src/native.ts"],
+      "@y7nt/sdk/schema": ["./packages/sdk/src/schema.ts"],
+      "@y7nt/sdk/testing": ["./packages/sdk/src/testing.ts"],
+      "@y7nt/core": ["./packages/core/src/index.ts"],
+      "@y7nt/core/boot": ["./packages/core/src/boot/index.ts"],
+      "@y7nt/compat-liteloader-v4": ["./packages/compat-liteloader-v4/src/index.ts"],
+      "@y7nt/bot-milky": ["./packages/bot-milky/src/index.ts"],
+      "@y7nt/cli": ["./packages/cli/src/index.ts"]
+    }
+  }
+}

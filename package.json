@@ -1,0 +1,30 @@
+{
+  "name": "y7nt-monorepo",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Y7NT - Modular Electron 40+ & NTQQ Kernel-native plugin and Bot framework for QQNT",
+  "license": "MIT",
+  "type": "module",
+  "workspaces": [
+    "packages/*"
+  ],
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "node scripts/typecheck.mjs",
+    "test": "node scripts/test.mjs",
+    "audit:compliance": "node scripts/audit-compliance.mjs"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/psenY/Y7NT.git"
+  },
+  "homepage": "https://github.com/psenY/Y7NT",
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "esbuild": "^0.28.2",
+    "typescript": "^7.1.2"
+  }
+}

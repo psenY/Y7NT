@@ -1,0 +1,453 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { pathToFileURL } from "node:url";
+
+const bundlePath =
+  process.env.Y7NT_MILKY_BUNDLE ??
+  new URL("../dist/index.mjs", import.meta.url).href;
+const sdkTestingPath =
+  process.env.Y7NT_SDK_TESTING_BUNDLE ??
+  new URL("../../sdk/dist/testing.mjs", import.meta.url).href;
+
+const milky = await import(
+  bundlePath.startsWith("file:") ? bundlePath : pathToFileURL(bundlePath).href
+);
+const { createMockPluginContext, MockWrapperNode } = await import(
+  sdkTestingPath.startsWith("file:")
+    ? sdkTestingPath
+    : pathToFileURL(sdkTestingPath).href
+);
+
+function createMockResponse() {
+  const res = {
+    statusCode: 200,
+    headers: {},
+    body: undefined,
+    sent: false,
+    status(code) {
+      this.statusCode = code;
+      return this;
+    },
+    header(name, value) {
+      this.headers[name.toLowerCase()] = value;
+      return this;
+    },
+    json(data) {
+      this.body = data;
+      this.sent = true;
+    },
+    text(content) {
+      this.body = content;
+      this.sent = true;
+    },
+    send(body) {
+      this.body = body;
+      this.sent = true;
+    },
+    empty(code = 204) {
+      this.statusCode = code;
+      this.sent = true;
+    },
+  };
+  return res;
+}
+
+function createMockWsConnection(id = "ws-1") {
+  const sent = [];
+  const closeHandlers = new Set();
+  const errHandlers = new Set();
+  const msgHandlers = new Set();
+  let closed = false;
+  return {
+    id,
+    path: "/event",
+    query: {},
+    headers: {},
+    authenticated: true,
+    sent,
+    isClosed: () => closed,
+    send(data) {
+      sent.push(typeof data === "string" ? JSON.parse(data) : data);
+    },
+    close() {
+      if (closed) return;
+      closed = true;
+      for (const h of closeHandlers) h(1000, "closed");
+    },
+    onMessage(h) {
+      msgHandlers.add(h);
+      return () => msgHandlers.delete(h);
+    },
+    onClose(h) {
+      closeHandlers.add(h);
+      return () => closeHandlers.delete(h);
+    },
+    onError(h) {
+      errHandlers.add(h);
+      return () => errHandlers.delete(h);
+    },
+  };
+}
+
+function setupMockServices(wrapperNode) {
+  const msgSvc = wrapperNode.getService("Msg");
+  const buddySvc = wrapperNode.getService("Buddy");
+  const groupSvc = wrapperNode.getService("Group");
+  const richMedia = wrapperNode.getService("RichMedia");
+
+  const captured = {
+    sentMsgs: [],
+    recalled: [],
+    uploadedBuffer: undefined,
+  };
+
+  msgSvc.sendMsg = (_msgId, peer, elements) => {
+    captured.sentMsgs.push({ peer, elements });
+    return { msgSeq: 9001, msgTime: 1735600000 };
+  };
+  msgSvc.recallMsg = (peer, ids) => {
+    captured.recalled.push({ peer, ids });
+    return { ok: true };
+  };
+  msgSvc.getMsgsBySeq = (peer, seqs) => ({
+    chatType: peer.chatType,
+    peerUin: peer.peerUid,
+    msgSeq: Number(seqs[0]),
+    senderUin: 12345,
+    msgTime: 1735600001,
+    elements: [{ textElement: { content: "hello back", atType: 0 } }],
+  });
+
+  buddySvc.getBuddyList = () => [
+    { uin: 20001, nick: "Alice", remark: "A", sex: 2, qid: "alice_q" },
+  ];
+  buddySvc.getBuddyInfo = (uid) =>
+    uid === 20001
+      ? { uin: 20001, nick: "Alice", remark: "A", sex: 2 }
+      : undefined;
+
+  groupSvc.getGroupList = () => [
+    { groupCode: 30001, groupName: "Y7NT Dev", memberCount: 42, maxMember: 500 },
+  ];
+  groupSvc.getGroupInfo = (gid) =>
+    gid === "30001"
+      ? { groupCode: 30001, groupName: "Y7NT Dev", memberCount: 42, maxMember: 500 }
+      : undefined;
+  groupSvc.getMemberList = () => [
+    {
+      uin: 10001,
+      nick: "Owner",
+      cardName: "Lead",
+      sex: 1,
+      role: 4,
+      joinTime: 1700000000,
+      lastSpeakTime: 1735600000,
+    },
+  ];
+  groupSvc.sendGroupNudge = () => ({ ok: true });
+
+  richMedia.uploadGroupFile = (_gid, info) => {
+    captured.uploadedBuffer = info.buffer;
+    return { fileId: "grp-file-1" };
+  };
+  richMedia.getGroupFileList = () => ({
+    files: [
+      {
+        group_id: 30001,
+        file_id: "grp-file-1",
+        file_name: "spec.bin",
+        parent_folder_id: "/",
+        file_size: 4,
+        uploaded_time: 1735600000,
+        uploader_id: 10001,
+        downloaded_times: 0,
+      },
+    ],
+    folders: [],
+  });
+
+  return captured;
+}
+
+test("bidirectional NTQQ <-> Milky v1.3.0 segment mapping covers all 10 segment types and zero-copy Buffers", () => {
+  const imgBuf = Buffer.from([1, 2, 3, 4]);
+  const recBuf = Buffer.from([5, 6, 7]);
+  const vidBuf = Buffer.from([8, 9]);
+  const fileBuf = Buffer.from([10, 11, 12]);
+
+  const segments = [
+    { type: "text", data: { text: "hi" } },
+    { type: "mention", data: { user_id: 20001, name: "Alice" } },
+    { type: "mention_all", data: {} },
+    { type: "face", data: { face_id: "14", is_large: true } },
+    { type: "reply", data: { message_seq: 42 } },
+    { type: "image", data: { resource_id: "img1", width: 100, height: 80, buffer: imgBuf } },
+    { type: "record", data: { resource_id: "rec1", duration: 5, buffer: recBuf } },
+    { type: "video", data: { resource_id: "vid1", width: 1920, height: 1080, duration: 12, buffer: vidBuf } },
+    { type: "file", data: { file_id: "f1", file_name: "a.bin", file_size: 3, buffer: fileBuf } },
+    { type: "forward", data: { forward_id: "fwd-99" } },
+  ];
+
+  const ntqqEls = milky.milkySegmentsToNtqqElements(segments);
+  assert.equal(ntqqEls.length, 10);
+
+  // Zero-copy Buffer identity preserved going Milky -> NTQQ
+  assert.equal(ntqqEls[5].picElement.buffer, imgBuf);
+  assert.equal(ntqqEls[6].pttElement.buffer, recBuf);
+  assert.equal(ntqqEls[7].videoElement.buffer, vidBuf);
+  assert.equal(ntqqEls[8].fileElement.buffer, fileBuf);
+
+  const roundTrip = milky.ntqqElementsToMilkySegments(ntqqEls);
+  assert.equal(roundTrip.length, 10);
+  assert.deepEqual(roundTrip[0], { type: "text", data: { text: "hi" } });
+  assert.deepEqual(roundTrip[1], { type: "mention", data: { user_id: 20001, name: "Alice" } });
+  assert.deepEqual(roundTrip[2], { type: "mention_all", data: {} });
+  assert.deepEqual(roundTrip[3], { type: "face", data: { face_id: "14", is_large: true } });
+  assert.deepEqual(roundTrip[4], { type: "reply", data: { message_seq: 42 } });
+  assert.equal(roundTrip[5].data.buffer, imgBuf);
+  assert.equal(roundTrip[6].data.buffer, recBuf);
+  assert.equal(roundTrip[7].data.buffer, vidBuf);
+  assert.equal(roundTrip[8].data.buffer, fileBuf);
+  assert.deepEqual(roundTrip[9], { type: "forward", data: { forward_id: "fwd-99" } });
+});
+
+test("Milky v1.3.0 plugin executes all 5 action categories via Bearer-auth PluginRouter and returns typed errors", async () => {
+  const wrapperNode = new MockWrapperNode();
+  const captured = setupMockServices(wrapperNode);
+  const bundle = createMockPluginContext({
+    manifest: { id: "bot-milky", version: "0.1.0", engines: { y7nt: ">=0.1.0", qqnt: "9.9.33" } },
+    wrapperNode,
+    account: { uin: "10001", uid: "u_10001", nick: "Y7Bot" },
+  });
+
+  milky.attachMilkyPlugin(bundle.ctx);
+
+  // Routes must require host Bearer auth
+  const postActionRoute = bundle.registeredRoutes.find(
+    (r) => r.method === "POST" && r.path === "/api/:action",
+  );
+  assert.ok(postActionRoute);
+  assert.equal(postActionRoute.options?.auth, true);
+  assert.equal(bundle.ctx.router.authBasePath, "/api/plugins/bot-milky");
+
+  const wsRoute = bundle.registeredWsRoutes.find((r) => r.path === "/event");
+  assert.ok(wsRoute);
+  assert.equal(wsRoute.options?.auth, true);
+
+  const invoke = async (action, body = {}) => {
+    const res = createMockResponse();
+    await postActionRoute.handler(
+      {
+        method: "POST",
+        path: `/api/${action}`,
+        rawUrl: `/api/plugins/bot-milky/api/${action}`,
+        params: { action },
+        query: {},
+        headers: {},
+        body,
+        authenticated: true,
+      },
+      res,
+    );
+    return res;
+  };
+
+  // 1. system
+  const loginRes = await invoke("get_login_info");
+  assert.equal(loginRes.statusCode, 200);
+  assert.deepEqual(loginRes.body, {
+    status: "ok",
+    retcode: 0,
+    data: { uin: 10001, nickname: "Y7Bot" },
+  });
+
+  const implRes = await invoke("get_impl_info");
+  assert.equal(implRes.body.data.milky_version, "1.3.0");
+  assert.equal(implRes.body.data.impl_name, "@y7nt/bot-milky");
+
+  // 2. friend
+  const friendsRes = await invoke("get_friend_list");
+  assert.equal(friendsRes.body.data.friends[0].user_id, 20001);
+  const friendInfoRes = await invoke("get_friend_info", { user_id: 20001 });
+  assert.equal(friendInfoRes.body.data.friend.nickname, "Alice");
+
+  // 3. group
+  const groupsRes = await invoke("get_group_list");
+  assert.equal(groupsRes.body.data.groups[0].group_id, 30001);
+  const groupInfoRes = await invoke("get_group_info", { group_id: 30001 });
+  assert.equal(groupInfoRes.body.data.group.group_name, "Y7NT Dev");
+  const membersRes = await invoke("get_group_member_list", { group_id: 30001 });
+  assert.equal(membersRes.body.data.members[0].role, "owner");
+
+  // 4. message
+  const sendPriv = await invoke("send_private_message", {
+    user_id: 20001,
+    message: [{ type: "text", data: { text: "hello" } }],
+  });
+  assert.equal(sendPriv.body.data.message_seq, 9001);
+  const sendGrp = await invoke("send_group_message", {
+    group_id: 30001,
+    message: [{ type: "mention_all", data: {} }],
+  });
+  assert.equal(sendGrp.body.data.message_seq, 9001);
+  assert.equal(captured.sentMsgs.length, 2);
+
+  const gotMsg = await invoke("get_message", {
+    message_scene: "group",
+    peer_id: 30001,
+    message_seq: 9001,
+  });
+  assert.equal(gotMsg.body.data.message.segments[0].data.text, "hello back");
+
+  const recallPriv = await invoke("recall_private_message", {
+    user_id: 20001,
+    message_seq: 9001,
+  });
+  const recallGrp = await invoke("recall_group_message", {
+    group_id: 30001,
+    message_seq: 9001,
+  });
+  assert.equal(recallPriv.statusCode, 200);
+  assert.equal(recallGrp.statusCode, 200);
+  assert.equal(captured.recalled.length, 2);
+
+  // 5. file (zero-copy Buffer check)
+  const fileBuf = Buffer.from([0xde, 0xad, 0xbe, 0xef]);
+  const uploadRes = await invoke("upload_group_file", {
+    group_id: 30001,
+    file_name: "spec.bin",
+    file_buffer: fileBuf,
+  });
+  assert.equal(uploadRes.body.data.file_id, "grp-file-1");
+  assert.equal(captured.uploadedBuffer, fileBuf, "upload_group_file must preserve Buffer reference zero-copy");
+
+  const filesRes = await invoke("get_group_files", { group_id: 30001 });
+  assert.equal(filesRes.body.data.files.length, 1);
+
+  // Typed errors
+  const unknownRes = await invoke("does_not_exist");
+  assert.equal(unknownRes.statusCode, 404);
+  assert.equal(unknownRes.body.status, "failed");
+
+  const badParamRes = await invoke("send_private_message", { user_id: 20001 });
+  assert.equal(badParamRes.statusCode, 400);
+
+  const missingMethodRes = await invoke("create_group_file_folder", {
+    group_id: 30001,
+    folder_name: "docs",
+  });
+  assert.equal(missingMethodRes.statusCode, 501);
+  assert.equal(missingMethodRes.body.retcode, -501);
+
+  bundle.setAccount(undefined);
+  const loggedOutRes = await invoke("get_login_info");
+  assert.equal(loggedOutRes.statusCode, 503);
+
+  await bundle.disposeAll();
+});
+
+test("Milky event hub fans out recall/nudge/message events to WS + Webhook with bounded retry, and unsubscribes cleanly on unload", async () => {
+  const webhookCalls = [];
+  let attempts = 0;
+  const fakeFetch = async (url, init) => {
+    attempts++;
+    webhookCalls.push({
+      url,
+      body: JSON.parse(init.body),
+      hasSignal: init.signal instanceof AbortSignal,
+    });
+    // Fail first attempt with 500, succeed on retry
+    if (attempts === 1) {
+      return new Response("temporary error", { status: 500 });
+    }
+    return new Response("ok", { status: 200 });
+  };
+
+  const bundle = createMockPluginContext({
+    manifest: { id: "bot-milky" },
+    account: { uin: "10001", nick: "Y7Bot" },
+    initialConfig: {
+      webhookUrls: ["http://127.0.0.1:9999/milky-hook"],
+      webhookTimeoutMs: 500,
+      webhookMaxRetries: 2,
+      webhookRetryDelayMs: 5,
+    },
+  });
+
+  const instance = milky.attachMilkyPlugin(bundle.ctx, { fetchImpl: fakeFetch });
+  const ws = createMockWsConnection("ws-test");
+  instance.events.addWsClient(ws);
+
+  assert.ok(bundle.ctx.native.hub.getSubscriberCount() > 0);
+
+  // Dispatch message_receive
+  bundle.ctx.native.hub.dispatch("Msg", "onRecvMsg", [
+    [
+      {
+        chatType: 2,
+        peerUin: 30001,
+        msgSeq: 77,
+        senderUin: 20001,
+        msgTime: 1735600010,
+        elements: [{ textElement: { content: "ping", atType: 0 } }],
+      },
+    ],
+  ]);
+
+  // Dispatch message_recall
+  bundle.ctx.native.hub.dispatch("Msg", "onMsgInfoListUpdate", [
+    [
+      {
+        chatType: 2,
+        peerUin: 30001,
+        msgSeq: 77,
+        senderUin: 20001,
+        elements: [
+          {
+            grayTipElement: {
+              revokeElement: {
+                operatorUin: 10001,
+                origMsgSenderUin: 20001,
+                wording: "撤回了一条消息",
+              },
+            },
+          },
+        ],
+      },
+    ],
+  ]);
+
+  // Dispatch group_nudge
+  bundle.ctx.native.hub.dispatch("Group", "onGroupNudge", [
+    {
+      groupCode: 30001,
+      senderUin: 20001,
+      receiverUin: 10001,
+      action: "戳了戳",
+      suffix: "的脑袋",
+    },
+  ]);
+
+  // Wait for async webhook retries to settle
+  await new Promise((r) => setTimeout(r, 80));
+
+  const eventTypes = ws.sent.map((e) => e.event_type);
+  assert.deepEqual(eventTypes, [
+    "message_receive",
+    "message_recall",
+    "group_nudge",
+  ]);
+  assert.equal(ws.sent[0].self_id, 10001);
+  assert.equal(ws.sent[0].data.segments[0].data.text, "ping");
+  assert.equal(ws.sent[1].data.operator_id, 10001);
+  assert.equal(ws.sent[2].data.display_suffix, "的脑袋");
+
+  // Webhook retried the first 500 error and passed AbortSignal on every call
+  assert.ok(webhookCalls.length >= 4);
+  assert.ok(webhookCalls.every((c) => c.hasSignal));
+
+  // Unload guarantees multicast ref-count drops to 0 and WS closes
+  await bundle.disposeAll();
+  assert.equal(bundle.ctx.native.hub.getSubscriberCount(), 0);
+  assert.equal(ws.isClosed(), true);
+});
