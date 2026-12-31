@@ -45,6 +45,8 @@ export * from "./boot/index";
 export * from "./native/index";
 export * from "./electron/index";
 export * from "./runtime/index";
+export * from "./bridge/index";
+export { Y7NT_VERSION } from "./launcher/runtime-state";
 
 export interface Y7NTHostOptions {
   /** Process guard inputs (defaults to current Node/Electron process). */

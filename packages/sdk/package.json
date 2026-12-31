@@ -1,6 +1,6 @@
 {
   "name": "@y7nt/sdk",
-  "version": "0.1.0",
+  "version": "0.5.0",
   "description": "Zero-dependency public contracts, Manifest vNext schema, and test mocks for Y7NT plugins",
   "license": "MIT",
   "type": "module",
@@ -44,10 +44,15 @@
       "import": "./dist/testing.mjs",
       "require": "./dist/testing.cjs"
     },
+    "./daemon": {
+      "types": "./dist/daemon.d.ts",
+      "import": "./dist/daemon.mjs",
+      "require": "./dist/daemon.cjs"
+    },
     "./package.json": "./package.json"
   },
   "y7ntBuild": {
-    "entries": ["index", "main", "preload", "renderer", "native", "schema", "testing"],
+    "entries": ["index", "main", "preload", "renderer", "native", "schema", "testing", "daemon"],
     "browserEntries": ["renderer"]
   },
   "engines": {

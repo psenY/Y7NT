@@ -26,10 +26,13 @@
       "@y7nt/sdk/native": ["./packages/sdk/src/native.ts"],
       "@y7nt/sdk/schema": ["./packages/sdk/src/schema.ts"],
       "@y7nt/sdk/testing": ["./packages/sdk/src/testing.ts"],
+      "@y7nt/sdk/daemon": ["./packages/sdk/src/daemon.ts"],
       "@y7nt/core": ["./packages/core/src/index.ts"],
       "@y7nt/core/boot": ["./packages/core/src/boot/index.ts"],
+      "@y7nt/core/bridge": ["./packages/core/src/bridge/index.ts"],
       "@y7nt/compat-liteloader-v4": ["./packages/compat-liteloader-v4/src/index.ts"],
       "@y7nt/bot-milky": ["./packages/bot-milky/src/index.ts"],
+      "@y7nt/daemon": ["./packages/daemon/src/index.ts"],
       "@y7nt/cli": ["./packages/cli/src/index.ts"]
     }
   }

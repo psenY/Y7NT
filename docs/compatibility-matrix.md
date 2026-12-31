@@ -1,6 +1,6 @@
 # Compatibility Matrix
 
-> Reflects current Y7NT `v0.1.0` design targets and automated test coverage.
+> Reflects Y7NT `v0.5.0` design targets, live `wrapper.node` support, split-process daemon, and automated test coverage.
 
 ## Runtime & Platform Support
 
@@ -17,11 +17,12 @@
 
 | Package | License | External Runtime Deps | Test Coverage |
 | --- | --- | --- | --- |
-| `@y7nt/sdk` | MIT | `0` | Contract & mock harness tests |
-| `@y7nt/core` | MIT | `0` | Boot, Native Kernel Hook tests |
+| `@y7nt/sdk` | MIT | `0` | Contract, daemon wire types, & mock harness tests |
+| `@y7nt/core` | MIT | `0` | Boot, Native Kernel Hook (incl. `raw-protocol`), Electron 40, Settings UI, Thin Daemon Bridge |
 | `@y7nt/compat-liteloader-v4` | MIT | `0` | Manifest v4, preload shim, IPC interceptor, `local:///`, adapter tests |
 | `@y7nt/bot-milky` | MIT | `0` | 5 action categories, 10 segments, 7 events, WS/Webhook, unload ref-count |
-| `@y7nt/cli` | MIT | `0` | In progress |
+| `@y7nt/daemon` | MIT | `0` | Named-Pipe/UDS transport, auth, 256 KB binary, `FRAME_FILE_REF`, multi-QQ routing, HMR, heartbeat eviction |
+| `@y7nt/cli` | MIT | `0` | `init`, `doctor`, `link`/`unlink`, `migrate`, `launch --zero-disk` (experimental), `daemon start\|status\|stop` |
 
 ## LiteLoaderQQNT v4 Fixture Compatibility
 
@@ -40,8 +41,8 @@
 | **Milky** | `v1.3.0` | Reference plugin (`@y7nt/bot-milky`) | `system`, `message`, `friend`, `group`, `file` actions; 10 segments; 7 events; Bearer auth; optional Webhooks |
 | **Custom Protocols** | Any | Supported via `@y7nt/sdk` | Build directly on `ctx.native.hub` + `ctx.router` |
 
-## Known Limitations (`v0.1.0`)
+## Known Limitations (`v0.5.0`)
 
 - Native `wrapper.node` method signatures may vary across QQNT builds; `@y7nt/bot-milky` returns typed `MilkyError(-501, 501)` when an underlying service method is absent rather than crashing the host.
-- Real QQNT desktop integration requires a user-supplied `BootstrapAdapter`; the public repository intentionally omits binary patchers and DLL proxies.
-- Full Electron 40 GUI shell packaging and settings UI rendering are scheduled for subsequent milestones.
+- `y7nt launch --zero-disk` is **experimental**: it sets child-scoped `NODE_OPTIONS` only and never modifies global environment variables or `app_launcher/index.js`.
+- Real QQNT desktop integration requires a user-supplied `BootstrapAdapter` or `y7nt link`; the public repository intentionally omits binary patchers and DLL proxies.

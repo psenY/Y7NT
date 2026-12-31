@@ -74,6 +74,19 @@ Each event is wrapped in:
 }
 ```
 
+## Split-Process Daemon Mode (`v0.5.0`)
+
+Start the out-of-process daemon and opt a QQNT instance into thin-bridge mode:
+
+```bash
+y7nt daemon start --profile <dir> --standalone
+y7nt daemon status --profile <dir>
+Y7NT_DAEMON=1 # passed to QQNT host; falls back to in-process if daemon is unreachable
+y7nt daemon stop --profile <dir>
+```
+
+When multiple QQ bridge instances connect to a single daemon, Milky actions can be routed to a specific instance via the daemon pipe RPC `milky.execute` with `targetInstanceId` or `targetUin` (and `FRAME_BINARY` carries raw media buffers with zero Base64 inflation).
+
 ## Optional HTTP Webhooks
 
 Configure webhooks via plugin config (`MilkyPluginConfig`):

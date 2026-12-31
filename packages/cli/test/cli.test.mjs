@@ -307,3 +307,35 @@ describe("cli/launch", () => {
     assert.equal(process.env.Y7NT_MODE, origMode);
   });
 });
+
+describe("cli/daemon", () => {
+  it("lists daemon in help and reports stopped status/stop cleanly for an empty profile", async () => {
+    const profileDir = mkdtempSync(join(tmpdir(), "y7nt-cli-daemon-"));
+    try {
+      const out = [];
+      const err = [];
+      const io = { stdout: (l) => out.push(l), stderr: (l) => err.push(l) };
+
+      assert.equal(await runCli(["help"], io), 0);
+      const helpText = out.join("\n");
+      assert.ok(helpText.includes("y7nt migrate"));
+      assert.ok(helpText.includes("y7nt launch"));
+      assert.ok(helpText.includes("y7nt daemon"));
+
+      out.length = 0;
+      const statusCode = await runCli(["daemon", "status", "--profile", profileDir, "--json"], io);
+      assert.equal(statusCode, 1);
+      const parsed = JSON.parse(out.join("\n"));
+      assert.equal(parsed.running, false);
+      assert.equal(parsed.token, undefined);
+
+      out.length = 0;
+      const stopCode = await runCli(["daemon", "stop", "--profile", profileDir], io);
+      assert.equal(stopCode, 0);
+      assert.ok(out.join("\n").includes("not running"));
+      assert.equal(err.length, 0);
+    } finally {
+      rmSync(profileDir, { recursive: true, force: true });
+    }
+  });
+});

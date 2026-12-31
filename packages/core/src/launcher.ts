@@ -15,8 +15,10 @@ import type { RuntimeMode } from "@y7nt/sdk";
 
 import {
   FRAMEWORK_BUNDLE_PRELOAD_ID,
+  createDaemonBridge,
   createY7NTHost,
   serializeSettingsUiSource,
+  type DaemonBridge,
   type DlopenBinding,
   type ProcessGuardInput,
   type ProcessGuardResult,
@@ -255,6 +257,7 @@ export function startLiveLauncher(
   let bundlePath: string | undefined;
   let ipcInterceptor: LiveIpcInterceptor | undefined;
   let liteLoaderGlobal: Record<string, unknown> | undefined;
+  let daemonBridge: DaemonBridge | undefined;
 
   const emitLogin = async (uid: string, uinOverride?: string | number): Promise<void> => {
     if (!uid || loginEmittedUids.has(uid)) return;
@@ -277,6 +280,13 @@ export function startLiveLauncher(
       logBoot("WARN", `Layer 1 onLogin error: ${err instanceof Error ? err.message : String(err)}`);
     }
     runtimeState.refresh();
+    if (daemonBridge) {
+      void daemonBridge.updateIdentity({
+        uin: resolvedUin || undefined,
+        uid,
+        services: host.native?.api.listServices(),
+      });
+    }
     for (const [slug, hooks] of compatHooks) {
       if (typeof hooks.onLogin !== "function") continue;
       try {
@@ -472,8 +482,34 @@ export function startLiveLauncher(
       }
       currentRouterToken = startResult.router?.token;
 
+      let daemonModeActive = false;
+      if (env.Y7NT_DAEMON === "1") {
+        const bridge = createDaemonBridge({
+          profileRoot: host.profile.root,
+          mode: host.mode,
+          native: host.native?.api,
+          electron: host.electron,
+          onLog: (lvl, msg) => logBoot(lvl, `[daemon-bridge] ${msg}`),
+        });
+        const connRes = await bridge.connect();
+        if (connRes.connected) {
+          daemonBridge = bridge;
+          daemonModeActive = true;
+          addCleanup(() => {
+            bridge.dispose();
+          });
+          logBoot("INFO", `Split-process daemon mode active via ${connRes.pipePath ?? "pipe"}`);
+        } else {
+          bridge.dispose();
+          logBoot(
+            "WARN",
+            `Y7NT_DAEMON=1 requested but daemon unreachable (${connRes.fallbackReason ?? "unknown"}); falling back to in-process mode`,
+          );
+        }
+      }
+
       const milkyLoaded =
-        options.enableMilky !== false && host.runtime
+        !daemonModeActive && options.enableMilky !== false && host.runtime
           ? await mountMilkyPlugin({
               runtime: host.runtime,
               router: startResult.router,

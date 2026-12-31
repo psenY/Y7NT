@@ -4,7 +4,7 @@
 
 Y7NT replaces brittle monkey-patching and competing plugin loaders with a single, zero-runtime-dependency host architecture that runs **GUI desktop extensions**, **legacy LiteLoaderQQNT manifest v4 plugins**, and **protocol-native Bots (Milky v1.3.0 and custom SDK plugins)** side by side without clobbering preloads, leaking IPC listeners, or racing native `wrapper.node` singletons.
 
-> **Status:** Early preview (`v0.1.0`). Active development across the 5-layer monorepo.
+> **Status:** `v0.5.0` — Live Electron 40+ QQNT host with real `wrapper.node` N-API-safe hooking, `raw-protocol` helpers, `y7nt migrate`, experimental `y7nt launch --zero-disk`, and split-process Named-Pipe/UDS daemon (`@y7nt/daemon`, `Y7NT_DAEMON=1`).
 
 ---
 
@@ -14,6 +14,7 @@ Y7NT replaces brittle monkey-patching and competing plugin loaders with a single
 - **Direct NTQQ Kernel Access + Multicast Hub:** Pure-JS `process.dlopen` interception for `wrapper.node` with a ref-counted `NodeIKernel*Listener` multicast hub, zero-copy `Buffer` / `Uint8Array` passthrough, duplicate-init guards, and `AsyncLocalStorage` origin tagging to eliminate self-echo loops.
 - **First-Class Bot SDK:** Reference **Milky v1.3.0** Bot plugin (`@y7nt/bot-milky`) mounted on a single Bearer-authenticated local HTTP/WS router (`/api/plugins/bot-milky/api/:action` and `/ws/plugins/bot-milky/event`) — zero port conflicts.
 - **LiteLoaderQQNT v4 Compatibility:** Clean-room adapter (`@y7nt/compat-liteloader-v4`) for existing `manifest_version: 4` extensions and themes, including a clean-room `ipc_interceptor` service with per-window session state and automatic timeout cleanup.
+- **Split-Process Daemon (`@y7nt/daemon`, E1):** Optional out-of-process Named-Pipe (Windows) / Unix Domain Socket (POSIX) daemon (`Y7NT_DAEMON=1` + `y7nt daemon start|status|stop`) hosting Layer 3 runtime & `@y7nt/bot-milky` outside `QQ.exe`, supporting multi-QQ routing, zero-Base64 `FRAME_BINARY`, `FRAME_FILE_REF`, and zero-QQ-restart HMR.
 - **Zero External Runtime Dependencies:** Every `@y7nt/*` package depends exclusively on Node.js 22/24 stdlib and `@y7nt/*` workspace packages. Checked continuously by `npm run audit:compliance`.
 
 ---
@@ -38,7 +39,8 @@ See [docs/architecture.md](docs/architecture.md) for the full design overview.
 - [`@y7nt/core`](packages/core) — Host runtime layers (Boot, Native Kernel Hook, Electron 40 Arbiter, Plugin Runtime).
 - [`@y7nt/compat-liteloader-v4`](packages/compat-liteloader-v4) — Clean-room MIT adapter for LiteLoaderQQNT `manifest_version: 4` plugins.
 - [`@y7nt/bot-milky`](packages/bot-milky) — Reference **Milky v1.3.0** Bot protocol plugin built on `@y7nt/sdk`.
-- [`@y7nt/cli`](packages/cli) — Command-line tooling for validation, diagnostics, and host management.
+- [`@y7nt/daemon`](packages/daemon) — Split-process Named-Pipe / UDS daemon hosting Layer 3 runtime, multi-QQ bridge registry, zero-Base64 binary framing, and zero-QQ-restart HMR.
+- [`@y7nt/cli`](packages/cli) — Command-line tooling (`init`, `doctor`, `link`, `unlink`, `migrate`, `launch --zero-disk`, `daemon start|status|stop`).
 
 ---
 

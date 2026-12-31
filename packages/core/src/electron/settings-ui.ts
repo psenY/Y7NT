@@ -13,7 +13,7 @@
  *   - scoped, self-disconnecting `MutationObserver`
  */
 
-export const Y7NT_UI_VERSION = "0.2.0";
+export const Y7NT_UI_VERSION = "0.5.0";
 
 export const SETTING_ELEMENT_TAGS = [
   "setting-section",

@@ -5,6 +5,12 @@
 
 import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
+import {
+  formatDaemonStatus,
+  getDaemonStatus,
+  startDaemonCommand,
+  stopDaemonCommand,
+} from "./daemon";
 import { formatDoctorReport, runDoctor } from "./doctor";
 import { scaffoldPlugin, type PluginTemplate } from "./init";
 import { formatLaunchPlan, runZeroDiskLaunch, type LaunchMode } from "./launch";
@@ -53,6 +59,17 @@ export {
   type LaunchResult,
 } from "./launch";
 
+export {
+  getDaemonStatus,
+  formatDaemonStatus,
+  startDaemonCommand,
+  stopDaemonCommand,
+  type DaemonCommandAction,
+  type DaemonCommandOptions,
+  type DaemonStatusOutput,
+  type DaemonStoppedStatus,
+} from "./daemon";
+
 export interface CliIO {
   stdout(line: string): void;
   stderr(line: string): void;
@@ -93,7 +110,10 @@ function parseFlags(args: readonly string[]): {
           key !== "help" &&
           key !== "dry-run" &&
           key !== "skip-redirect-pic" &&
-          key !== "zero-disk"
+          key !== "zero-disk" &&
+          key !== "standalone" &&
+          key !== "foreground" &&
+          key !== "hmr"
         ) {
           flags.set(key, next);
           i++;
@@ -124,6 +144,7 @@ function getHelpText(): string {
     "  y7nt unlink --app-dir <resources/app>",
     "  y7nt migrate --from <dir> [--to <dir>] [--skip-redirect-pic] [--dry-run]",
     "  y7nt launch --zero-disk --qq <QQ.exe> [--profile <dir>] [--mode gui|headless] [--dry-run]  (EXPERIMENTAL)",
+    "  y7nt daemon start|status|stop [--profile <dir>] [--standalone] [--port <port>] [--foreground] [--json]",
     "  y7nt help",
     "",
     "Notes:",
@@ -273,6 +294,51 @@ export async function runCli(
         });
         io.stdout(formatLaunchPlan(res.plan, res.pid));
         return 0;
+      }
+
+      case "daemon": {
+        const sub = positionals[0] ?? "status";
+        const profile = typeof flags.get("profile") === "string" ? (flags.get("profile") as string) : undefined;
+        const portFlag = flags.get("port");
+        const port = typeof portFlag === "string" && Number.isFinite(Number(portFlag)) ? Number(portFlag) : undefined;
+        if (sub === "start") {
+          const res = await startDaemonCommand({
+            profile,
+            standalone: flags.get("standalone") !== false,
+            foreground: Boolean(flags.get("foreground")),
+            port,
+            hmr: Boolean(flags.get("hmr")),
+          });
+          if (flags.get("json")) {
+            io.stdout(JSON.stringify(res, null, 2));
+          } else if (res.alreadyRunning) {
+            io.stdout("Y7NT daemon is already running.");
+            io.stdout(formatDaemonStatus(res.status));
+          } else {
+            io.stdout(formatDaemonStatus(res.status));
+          }
+          return 0;
+        }
+        if (sub === "status") {
+          const status = await getDaemonStatus({ profile });
+          if (flags.get("json")) {
+            io.stdout(JSON.stringify(status, null, 2));
+          } else {
+            io.stdout(formatDaemonStatus(status));
+          }
+          return status.running ? 0 : 1;
+        }
+        if (sub === "stop") {
+          const res = await stopDaemonCommand({ profile });
+          if (flags.get("json")) {
+            io.stdout(JSON.stringify(res, null, 2));
+          } else {
+            io.stdout(res.message);
+          }
+          return res.stopped ? 0 : 1;
+        }
+        io.stderr(`Unknown daemon subcommand: "${sub}". Expected start, status, or stop.`);
+        return 1;
       }
 
       default: {

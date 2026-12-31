@@ -38,6 +38,21 @@ Modern QQNT versions load `wrapper.node` dynamically via `process.dlopen` from `
 - **Service Proxy & Error Boundary**: Guards duplicate `initWithDeskTopConfig()` / `session.init()` calls and wraps runtime djinni `argc` assertion mismatches in typed errors.
 - **Session Lifecycle State Machine**: Separates pre-login services (`Engine`, `Login`, `System`, `DeviceInfo`) from post-login services (`Msg`, `Group`, `Buddy`, `RichMedia`, etc.), tearing down post-login subscriptions automatically on logout or account switch.
 - **Dual-Layer Origin Bridge**: Uses `AsyncLocalStorage` to propagate `{ origin, correlationId }` across Bot and UI paths, preventing blind double-emission of events `wrapper.node` already echoes to `major.node`.
+- **Raw Protocol Helpers (`raw-protocol.ts`)**: Typed helpers for `sendSSORequest`, `sendMsfRequest`, `sendSsoCmdReqByContend`, and `onSendOidbReply` / `onSendSSOReply` / `onMsfPush` observers with Djinni `argc` guards.
+
+## Split-Process Out-of-Process Daemon (`@y7nt/daemon`, E1)
+
+In addition to the default in-process mode, Y7NT `v0.5.0` supports an opt-in split-process architecture (`Y7NT_DAEMON=1` + `y7nt daemon start|status|stop`):
+
+- **Transport & Framing (`packages/daemon/src/transport.ts`)**: Windows Named Pipe (`\\.\pipe\y7nt-daemon-<sha256-12>`) or POSIX UDS (`<profile>/.cache/y7nt-daemon.sock`) using a 9-byte binary header `[1B type][4B uint32BE metaLen][4B uint32BE bodyLen][metaUTF8][rawBinaryBody]`.
+  - `FRAME_JSON (0x01)`: Control, handshake, RPC, and lifecycle events.
+  - `FRAME_BINARY (0x02)`: Raw `Buffer` / `Uint8Array` payloads with **zero Base64 inflation**.
+  - `FRAME_FILE_REF (0x03)`: `{ path, size, mime?, sha256? }` descriptors for large media files.
+  - DoS-guarded `maxFrameBytes` (default 32 MiB) enforced before payload buffering.
+- **Security**: Mandatory CSPRNG handshake token verified via `crypto.timingSafeEqual`, stored atomically at `<profile>/configs/y7nt-daemon.json` (`0o600` on POSIX), never logged and never exposed in `DaemonStatus`.
+- **Multi-QQ Instance Registry**: Tracks multiple simultaneous thin in-QQ bridges (`@y7nt/core/bridge`) by `instanceId` and `uin`, routing `native.invoke`, `native.getLoginInfo`, `ipc.emit`, `bridge.ping`, and `milky.execute` via `AsyncLocalStorage` context.
+- **Zero-QQ-Restart HMR**: Layer 3 (`HostRouter`, `PluginManager`, `HmrBridge`, `LogStore`, `PluginWatchdog`) and `@y7nt/bot-milky` execute inside the daemon process; reloading or crashing a Bot plugin never terminates `QQ.exe`.
+- **Fail-Soft Bridge**: When `Y7NT_DAEMON=1` is set and the daemon is unreachable, `launcher.cjs` logs a `WARN` and falls back to in-process mode so `QQ.exe` always boots.
 
 ## Layer 2 — Electron 40+ Host Arbiter
 
