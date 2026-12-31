@@ -22,11 +22,13 @@ import type {
   ElectronHostApi,
   ManifestVNext,
   NativeKernelApi,
+  PluginCategory,
   PluginConfigApi,
   PluginContext,
   PluginLifecycleHooks,
   PluginPaths,
   PluginPlatform,
+  PluginSecurityProfile,
   PluginServiceRegistry,
   RuntimeMode,
   WatchdogMetrics,
@@ -41,6 +43,7 @@ import {
   type DependencyGraphResult,
   type ManifestValidationError,
 } from "./manifest-validator";
+import type { PermissionEvaluation, PermissionManager } from "./permission-manager";
 import { HostRouter } from "./router";
 import { PluginWatchdog, type WatchdogDetailedStats } from "./watchdog";
 
@@ -49,6 +52,8 @@ export type PluginState =
   | "active"
   | "disabled"
   | "suspended"
+  | "pending-approval"
+  | "pending-reapproval"
   | "error";
 
 export interface PluginStatusSnapshot {
@@ -63,6 +68,10 @@ export interface PluginStatusSnapshot {
   provides: string[];
   suspendedBy?: string;
   error?: string;
+  permissionEvaluation?: PermissionEvaluation;
+  replaces?: string[];
+  category?: PluginCategory;
+  securityProfile?: PluginSecurityProfile;
   metrics: WatchdogDetailedStats;
 }
 
@@ -83,6 +92,8 @@ export interface PluginManagerOptions {
   logs?: LogStore;
   electron?: ElectronHostApi;
   native?: NativeKernelApi;
+  /** Optional permission gate manager. When omitted, all plugins load without approval checks. */
+  permissionManager?: PermissionManager;
   /** Optional custom module loader for testing. */
   moduleLoader?: (entryPath: string, manifest: ManifestVNext) => Promise<PluginLifecycleHooks>;
 }
@@ -287,6 +298,7 @@ export class PluginManager {
   private readonly platform: PluginPlatform;
   private readonly electronApi: ElectronHostApi;
   private readonly nativeApi: NativeKernelApi;
+  private readonly permissionManager?: PermissionManager;
   private readonly moduleLoader?: PluginManagerOptions["moduleLoader"];
   private readonly sharedServices = new Map<string, { owner: string; impl: unknown }>();
   private readonly plugins = new Map<string, ManagedPluginRecord>();
@@ -309,7 +321,12 @@ export class PluginManager {
     this.router = options.router ?? new HostRouter();
     this.electronApi = options.electron ?? createNoopElectronApi();
     this.nativeApi = options.native ?? createNoopNativeApi();
+    this.permissionManager = options.permissionManager;
     this.moduleLoader = options.moduleLoader;
+  }
+
+  getPermissionManager(): PermissionManager | undefined {
+    return this.permissionManager;
   }
 
   queryLogs(filter?: LogQuery) {
@@ -533,8 +550,29 @@ export class PluginManager {
     };
   }
 
-  private async activateRecord(record: ManagedPluginRecord): Promise<void> {
+  private async activateRecord(record: ManagedPluginRecord): Promise<PluginState> {
     const logger = createScopedLogger(record.manifest.id, this.logs);
+
+    if (this.permissionManager) {
+      const evaluation = this.permissionManager.evaluate(record.manifest);
+      if (evaluation.status !== "approved") {
+        record.scope = undefined;
+        record.context = undefined;
+        record.hooks = undefined;
+        record.suspendedBy = undefined;
+        record.lastError = undefined;
+        record.state = evaluation.status;
+        const pendingPerms =
+          evaluation.addedSinceGrant.length > 0
+            ? evaluation.addedSinceGrant
+            : evaluation.missing;
+        logger.info(
+          `Blocked plugin "${record.manifest.id}@${record.manifest.version}" (${evaluation.status}, tier=${evaluation.tier}): awaiting approval for [${pendingPerms.join(", ")}]`,
+        );
+        return record.state;
+      }
+    }
+
     const scope = new FiberScope({
       name: `plugin:${record.manifest.id}`,
       onError: (err) => {
@@ -558,6 +596,7 @@ export class PluginManager {
       }
       record.state = "active";
       logger.info(`Activated plugin ${record.manifest.id}@${record.manifest.version}`);
+      return record.state;
     } catch (err) {
       await scope.dispose();
       record.scope = undefined;
@@ -623,8 +662,10 @@ export class PluginManager {
       const record = this.plugins.get(manifest.id);
       if (!record || record.disabled || record.state === "active") continue;
       try {
-        await this.activateRecord(record);
-        loaded.push(manifest.id);
+        const nextState = await this.activateRecord(record);
+        if (nextState === "active") {
+          loaded.push(manifest.id);
+        }
       } catch {
         failed.push(manifest.id);
       }
@@ -714,16 +755,20 @@ export class PluginManager {
     if (!record) throw new Error(`Plugin "${pluginId}" not found`);
 
     record.disabled = false;
-    await this.activateRecord(record);
+    const nextState = await this.activateRecord(record);
 
-    const graph = this.getDependencyGraph();
     const restored: string[] = [];
-    for (const m of graph.order) {
-      const depRecord = this.plugins.get(m.id);
-      if (!depRecord || depRecord.disabled || depRecord.state !== "suspended") continue;
-      if (depRecord.suspendedBy !== pluginId) continue;
-      await this.activateRecord(depRecord);
-      restored.push(m.id);
+    if (nextState === "active") {
+      const graph = this.getDependencyGraph();
+      for (const m of graph.order) {
+        const depRecord = this.plugins.get(m.id);
+        if (!depRecord || depRecord.disabled || depRecord.state !== "suspended") continue;
+        if (depRecord.suspendedBy !== pluginId) continue;
+        const depState = await this.activateRecord(depRecord);
+        if (depState === "active") {
+          restored.push(m.id);
+        }
+      }
     }
 
     return { enabled: pluginId, restored };
@@ -815,18 +860,22 @@ export class PluginManager {
     }
 
     this.watchdog.reset(pluginId);
-    await this.activateRecord(record);
+    const nextState = await this.activateRecord(record);
 
     const restoredDependents: string[] = [];
-    for (const depId of activeDepsInOrder) {
-      const depRecord = this.plugins.get(depId);
-      if (depRecord && !depRecord.disabled && depRecord.state === "suspended") {
-        await this.activateRecord(depRecord);
-        restoredDependents.push(depId);
+    if (nextState === "active") {
+      for (const depId of activeDepsInOrder) {
+        const depRecord = this.plugins.get(depId);
+        if (depRecord && !depRecord.disabled && depRecord.state === "suspended") {
+          const depState = await this.activateRecord(depRecord);
+          if (depState === "active") {
+            restoredDependents.push(depId);
+          }
+        }
       }
     }
 
-    return { reloaded: pluginId, restoredDependents, state: record.state };
+    return { reloaded: pluginId, restoredDependents, state: nextState };
   }
 
   /**
@@ -846,6 +895,9 @@ export class PluginManager {
     const record = this.plugins.get(pluginId);
     if (!record) return undefined;
     const graph = this.lastGraph ?? this.getDependencyGraph();
+    const permissionEvaluation = this.permissionManager
+      ? this.permissionManager.evaluate(record.manifest)
+      : undefined;
     return {
       id: record.manifest.id,
       name: record.manifest.name,
@@ -858,6 +910,12 @@ export class PluginManager {
       provides: [...(record.manifest.services?.provides ?? [])],
       ...(record.suspendedBy ? { suspendedBy: record.suspendedBy } : {}),
       ...(record.lastError ? { error: record.lastError } : {}),
+      ...(permissionEvaluation ? { permissionEvaluation } : {}),
+      ...(record.manifest.replaces ? { replaces: [...record.manifest.replaces] } : {}),
+      ...(record.manifest.category ? { category: record.manifest.category } : {}),
+      ...(record.manifest.securityProfile
+        ? { securityProfile: record.manifest.securityProfile }
+        : {}),
       metrics: this.watchdog.getStats(pluginId),
     };
   }

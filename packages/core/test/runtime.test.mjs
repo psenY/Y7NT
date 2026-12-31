@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -17,12 +17,15 @@ const {
   HmrBridge,
   HostRouter,
   LogStore,
+  PermissionManager,
   PluginManager,
   PluginWatchdog,
   WS_OPCODE,
   WatchdogTimeoutError,
   WsFrameDecoder,
+  assertSafePluginId,
   computeWebSocketAccept,
+  createPermissionManager,
   createRuntimeHost,
   createScopedLogger,
   encodeWsFrame,
@@ -269,6 +272,53 @@ describe("runtime/manifest-validator", () => {
     const deepRes = validateManifest(makeManifest({ configSchema: { deep: schema } }));
     assert.equal(deepRes.valid, false);
     assert.ok(deepRes.errors.some((e) => /maximum depth/i.test(e.message)));
+  });
+
+  it("validates securityProfile, replaces, category, and safe relative icon paths", () => {
+    const valid = validateManifest(
+      makeManifest({
+        securityProfile: "bot",
+        replaces: ["DemoMode", "lite-tools", "ipc_interceptor"],
+        category: "devtools",
+        icon: "assets/icon.svg",
+      }),
+    );
+    assert.equal(valid.valid, true);
+
+    const badFields = validateManifest(
+      makeManifest({
+        securityProfile: "root",
+        replaces: ["../escape", "constructor", "prototype", "__proto__", "dup", "dup"],
+        category: "unknown-cat",
+      }),
+    );
+    assert.equal(badFields.valid, false);
+    assert.ok(badFields.errors.some((e) => e.field === "securityProfile"));
+    assert.ok(badFields.errors.some((e) => e.field === "replaces"));
+    assert.ok(badFields.errors.some((e) => e.field === "category"));
+
+    const badIcons = [
+      "../icon.png",
+      "assets/../../icon.png",
+      "assets\\..\\icon.png",
+      "/etc/icon.png",
+      "\\\\server\\share\\icon.png",
+      "C:\\icon.png",
+      "C:/icon.png",
+      "C:icon.png",
+      "icon\0.png",
+      ".",
+      "./",
+      "",
+    ];
+    for (const icon of badIcons) {
+      const res = validateManifest(makeManifest({ icon }));
+      assert.equal(res.valid, false, `Expected icon "${icon}" to be rejected`);
+      assert.ok(res.errors.some((e) => e.field === "icon"), `Expected icon error for "${icon}"`);
+    }
+
+    assert.equal(validateManifest(makeManifest({ icon: "./icon.png" })).valid, true);
+    assert.equal(validateManifest(makeManifest({ icon: "icon.png" })).valid, true);
   });
 });
 
@@ -872,6 +922,209 @@ describe("runtime/router & hmr-bridge", () => {
       assert.equal(activeSse.closed, true);
     } finally {
       await router.close();
+    }
+  });
+});
+
+describe("runtime/permission-manager & PluginManager gating", () => {
+  it("handles Tier 0 auto-approval, Tier 1/2 atomic grants, reapproval on upgrade, revoke, and hasKernelGrants", () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), "y7nt-perm-"));
+    try {
+      const profile = makeProfile(tempRoot);
+      const pm = createPermissionManager(profile);
+      assert.equal(pm.getFilePath(), join(profile.configs, "y7nt-permissions.json"));
+
+      // Safe plugin ID guards
+      for (const badId of ["../x", "a/b", "a\\b", "id\0", "__proto__", "constructor", "prototype", ""]) {
+        assert.throws(() => assertSafePluginId(badId));
+        assert.throws(() => pm.grant(badId, ["network:external"], "1.0.0"));
+        assert.throws(() => pm.revoke(badId));
+        assert.throws(() => pm.getGrant(badId));
+      }
+
+      // Tier 0 auto-approved
+      const safeManifest = makeManifest({
+        id: "safe-one",
+        permissions: ["fs:plugin-data", "ipc:observe"],
+      });
+      const safeEval = pm.evaluate(safeManifest);
+      assert.equal(safeEval.tier, "safe");
+      assert.equal(safeEval.status, "approved");
+      assert.deepEqual(safeEval.required, []);
+
+      // Tier 1 elevated pending until granted
+      const elevV1 = makeManifest({
+        id: "elev-one",
+        version: "1.0.0",
+        permissions: ["network:external", "custom:special"],
+      });
+      const pending1 = pm.evaluate(elevV1);
+      assert.equal(pending1.tier, "elevated");
+      assert.equal(pending1.status, "pending-approval");
+      assert.deepEqual(pending1.missing, ["network:external", "custom:special"]);
+      assert.deepEqual(pending1.addedSinceGrant, []);
+
+      // Grant merges & persists atomically (no leftover .tmp-* files)
+      pm.grant("elev-one", ["network:external"], "1.0.0");
+      pm.grant("elev-one", ["custom:special"], "1.0.0");
+      const files = readdirSync(profile.configs);
+      assert.deepEqual(files, ["y7nt-permissions.json"]);
+      const rawDoc = JSON.parse(readFileSync(pm.getFilePath(), "utf8"));
+      assert.equal(rawDoc.schemaVersion, 1);
+      assert.deepEqual(rawDoc.grants["elev-one"].granted, ["network:external", "custom:special"]);
+
+      // Reload via fresh PermissionManager instance
+      const pm2 = new PermissionManager({ profile });
+      assert.equal(pm2.evaluate(elevV1).status, "approved");
+      assert.equal(pm2.hasKernelGrants(), false);
+
+      // Upgrade adds a new permission -> pending-reapproval with addedSinceGrant
+      const elevV2 = makeManifest({
+        id: "elev-one",
+        version: "1.1.0",
+        permissions: ["network:external", "custom:special", "ipc:transform"],
+      });
+      const reapp = pm2.evaluate(elevV2);
+      assert.equal(reapp.status, "pending-reapproval");
+      assert.deepEqual(reapp.missing, ["ipc:transform"]);
+      assert.deepEqual(reapp.addedSinceGrant, ["ipc:transform"]);
+
+      // Bot profile without explicit kernel permission requires native:service
+      const botManifest = makeManifest({
+        id: "bot-one",
+        securityProfile: "bot",
+        permissions: ["ipc:observe"],
+      });
+      const botEval = pm2.evaluate(botManifest);
+      assert.equal(botEval.tier, "kernel");
+      assert.equal(botEval.status, "pending-approval");
+      assert.deepEqual(botEval.required, ["native:service"]);
+
+      pm2.grant("bot-one", ["native:service"], "1.0.0");
+      assert.equal(pm2.evaluate(botManifest).status, "approved");
+      assert.equal(pm2.hasKernelGrants(["elev-one"]), false);
+      assert.equal(pm2.hasKernelGrants(["bot-one"]), true);
+      assert.equal(pm2.hasKernelGrants(), true);
+
+      // Partial revoke -> pending-reapproval
+      const partRev = pm2.revoke("elev-one", ["custom:special"]);
+      assert.ok(partRev.revokedAt);
+      assert.deepEqual(partRev.granted, ["network:external"]);
+      assert.equal(pm2.evaluate(elevV1).status, "pending-reapproval");
+
+      // Full revoke -> pending-approval & hasKernelGrants becomes false
+      const fullRev = pm2.revoke("bot-one");
+      assert.ok(fullRev.revokedAt);
+      assert.deepEqual(fullRev.granted, []);
+      assert.equal(pm2.evaluate(botManifest).status, "pending-approval");
+      assert.equal(pm2.hasKernelGrants(["bot-one"]), false);
+      assert.equal(pm2.hasKernelGrants(), false);
+
+      // Corrupted JSON fails closed
+      writeFileSync(pm2.getFilePath(), "{ invalid json", "utf8");
+      pm2.reload();
+      assert.deepEqual(pm2.listGrants(), {});
+      assert.equal(pm2.evaluate(elevV1).status, "pending-approval");
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("blocks unapproved plugins in PluginManager without loading entrypoint and re-locks on reload upgrade", async () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), "y7nt-pm-perm-"));
+    const profile = makeProfile(tempRoot);
+    const permDir = join(profile.plugins, "gated-plugin");
+    mkdirSync(permDir, { recursive: true });
+    const manifestPath = join(permDir, "manifest.json");
+    const entryPath = join(permDir, "index.mjs");
+    writeFileSync(
+      manifestPath,
+      JSON.stringify(
+        makeManifest({
+          id: "gated-plugin",
+          version: "1.0.0",
+          category: "privacy",
+          replaces: ["DemoMode"],
+          permissions: ["ipc:transform"],
+        }),
+      ),
+      "utf8",
+    );
+    writeFileSync(
+      entryPath,
+      `
+      export function activate(ctx) {
+        globalThis.__gatedActivations.push(ctx.manifest.version);
+      }
+      `,
+      "utf8",
+    );
+
+    globalThis.__gatedActivations = [];
+    const permManager = new PermissionManager({ profile });
+    const pm = new PluginManager({
+      profile,
+      mode: "headless",
+      permissionManager: permManager,
+    });
+
+    try {
+      pm.registerPlugin(
+        makeManifest({
+          id: "safe-plugin",
+          permissions: ["fs:plugin-data"],
+          category: "utility",
+        }),
+        { activate: () => globalThis.__gatedActivations.push("safe") },
+      );
+      const disc = pm.discover();
+      assert.deepEqual(disc.discovered, ["gated-plugin"]);
+
+      const loaded = await pm.loadAll();
+      assert.deepEqual(loaded.loaded, ["safe-plugin"]);
+      assert.deepEqual(loaded.failed, []);
+      assert.deepEqual(globalThis.__gatedActivations, ["safe"]);
+
+      const blockedSnap = pm.getStatus("gated-plugin");
+      assert.equal(blockedSnap.state, "pending-approval");
+      assert.equal(blockedSnap.category, "privacy");
+      assert.deepEqual(blockedSnap.replaces, ["DemoMode"]);
+      assert.equal(blockedSnap.permissionEvaluation.status, "pending-approval");
+      assert.ok(
+        pm.queryLogs({ scope: "gated-plugin" }).some((l) => /awaiting approval/i.test(l.message)),
+      );
+
+      // Grant permission -> loadPlugin succeeds
+      permManager.grant("gated-plugin", ["ipc:transform"], "1.0.0");
+      await pm.loadPlugin("gated-plugin");
+      assert.equal(pm.getStatus("gated-plugin").state, "active");
+      assert.deepEqual(globalThis.__gatedActivations, ["safe", "1.0.0"]);
+
+      // Upgrade adds a new permission -> reloadPlugin stops and sets pending-reapproval
+      writeFileSync(
+        manifestPath,
+        JSON.stringify(
+          makeManifest({
+            id: "gated-plugin",
+            version: "1.1.0",
+            category: "privacy",
+            replaces: ["DemoMode"],
+            permissions: ["ipc:transform", "native:read"],
+          }),
+        ),
+        "utf8",
+      );
+      const reloadRes = await pm.reloadPlugin("gated-plugin");
+      assert.equal(reloadRes.state, "pending-reapproval");
+      assert.deepEqual(globalThis.__gatedActivations, ["safe", "1.0.0"]);
+      const reappSnap = pm.getStatus("gated-plugin");
+      assert.equal(reappSnap.state, "pending-reapproval");
+      assert.deepEqual(reappSnap.permissionEvaluation.addedSinceGrant, ["native:read"]);
+
+      await pm.unloadAll();
+    } finally {
+      delete globalThis.__gatedActivations;
+      rmSync(tempRoot, { recursive: true, force: true });
     }
   });
 });

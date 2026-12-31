@@ -14,9 +14,12 @@ const {
   BACKUP_SUFFIX,
   LAUNCHER_MARKER,
   MAX_LOG_LINES,
+  applyMirrorPrefix,
   auditPlugins,
   buildZeroDiskLaunchPlan,
   getConfigValue,
+  getPluginPermissions,
+  grantPluginPermissions,
   isSafePluginSlug,
   isStrictChildPath,
   validateZipEntryName,
@@ -24,11 +27,13 @@ const {
   linkLauncher,
   listConfig,
   listPlugins,
+  installOfficialPlugin,
   installPlugin,
   readBootLogs,
   redactLogLine,
   removePlugin,
   resetConfig,
+  revokePluginPermissions,
   setConfigValue,
   setPluginEnabled,
   collectStatus,
@@ -1035,6 +1040,273 @@ describe("cli/plugin-audit", () => {
       const direct = auditPlugins({ profile: profileDir });
       assert.equal(direct.summary.totalPlugins, 8);
     } finally {
+      rmSync(profileDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("cli/m1-permissions-and-official-install", () => {
+  function buildStoredZipBuffer(entries) {
+    // Pure-Node minimal stored ZIP builder for offline SHA-256 registry tests
+    const crcTable = new Uint32Array(256);
+    for (let n = 0; n < 256; n++) {
+      let c = n;
+      for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+      crcTable[n] = c >>> 0;
+    }
+    const crc32 = (buf) => {
+      let c = 0xffffffff;
+      for (let i = 0; i < buf.length; i++) c = crcTable[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+      return (c ^ 0xffffffff) >>> 0;
+    };
+    const localParts = [];
+    const centralParts = [];
+    let offset = 0;
+    for (const [name, content] of entries) {
+      const nameBuf = Buffer.from(name, "utf8");
+      const dataBuf = Buffer.isBuffer(content) ? content : Buffer.from(content, "utf8");
+      const crc = crc32(dataBuf);
+      const local = Buffer.alloc(30 + nameBuf.length);
+      local.writeUInt32LE(0x04034b50, 0);
+      local.writeUInt16LE(20, 4);
+      local.writeUInt32LE(crc, 14);
+      local.writeUInt32LE(dataBuf.length, 18);
+      local.writeUInt32LE(dataBuf.length, 22);
+      local.writeUInt16LE(nameBuf.length, 26);
+      nameBuf.copy(local, 30);
+      localParts.push(local, dataBuf);
+
+      const central = Buffer.alloc(46 + nameBuf.length);
+      central.writeUInt32LE(0x02014b50, 0);
+      central.writeUInt16LE(20, 4);
+      central.writeUInt16LE(20, 6);
+      central.writeUInt32LE(crc, 16);
+      central.writeUInt32LE(dataBuf.length, 20);
+      central.writeUInt32LE(dataBuf.length, 24);
+      central.writeUInt16LE(nameBuf.length, 28);
+      central.writeUInt32LE(offset, 42);
+      nameBuf.copy(central, 46);
+      centralParts.push(central);
+      offset += local.length + dataBuf.length;
+    }
+    const cdBuf = Buffer.concat(centralParts);
+    const eocd = Buffer.alloc(22);
+    eocd.writeUInt32LE(0x06054b50, 0);
+    eocd.writeUInt16LE(entries.length, 8);
+    eocd.writeUInt16LE(entries.length, 10);
+    eocd.writeUInt32LE(cdBuf.length, 12);
+    eocd.writeUInt32LE(offset, 16);
+    return Buffer.concat([...localParts, cdBuf, eocd]);
+  }
+
+  it("evaluates, grants, re-approves, and revokes vNext permissions atomically and reports dual-track counts in list/status/doctor", async () => {
+    const profileDir = mkdtempSync(join(tmpdir(), "y7nt-cli-perm-"));
+    const out = [];
+    const err = [];
+    const io = { stdout: (l) => out.push(l), stderr: (l) => err.push(l) };
+    try {
+      // 1. Safe vNext plugin (Tier 0)
+      mkdirSync(join(profileDir, "plugins", "safe-vnext"), { recursive: true });
+      writeFileSync(
+        join(profileDir, "plugins", "safe-vnext", "manifest.json"),
+        JSON.stringify({
+          manifestVersion: 2,
+          id: "safe-vnext",
+          name: "Safe vNext",
+          version: "1.0.0",
+          permissions: ["fs:plugin-data"],
+        }),
+        "utf8",
+      );
+      // 2. Kernel vNext plugin (Tier 2)
+      mkdirSync(join(profileDir, "plugins", "bot-vnext"), { recursive: true });
+      writeFileSync(
+        join(profileDir, "plugins", "bot-vnext", "manifest.json"),
+        JSON.stringify({
+          manifestVersion: 2,
+          id: "bot-vnext",
+          name: "Bot vNext",
+          version: "1.0.0",
+          securityProfile: "bot",
+          permissions: ["router:http"],
+        }),
+        "utf8",
+      );
+      // 3. Legacy v4 plugin
+      mkdirSync(join(profileDir, "plugins", "legacy-v4"), { recursive: true });
+      writeFileSync(
+        join(profileDir, "plugins", "legacy-v4", "manifest.json"),
+        JSON.stringify({
+          manifest_version: 4,
+          slug: "legacy-v4",
+          name: "Legacy v4",
+          version: "2.0.0",
+          type: "extension",
+        }),
+        "utf8",
+      );
+
+      // Safe plugin is auto-approved
+      const safeEval = getPluginPermissions("safe-vnext", { profile: profileDir });
+      assert.equal(safeEval.tier, "safe");
+      assert.equal(safeEval.status, "approved");
+
+      // Bot plugin requires Tier 2 native:service + router:http
+      assert.equal(await runCli(["plugin", "permissions", "bot-vnext", "--profile", profileDir, "--json"], io), 0);
+      const botPending = JSON.parse(out.join("\n"));
+      assert.equal(botPending.tier, "kernel");
+      assert.equal(botPending.status, "pending-approval");
+      assert.ok(botPending.missing.includes("native:service"));
+      assert.ok(botPending.missing.includes("router:http"));
+
+      // Grant emits explicit Tier 2 warning
+      out.length = 0;
+      err.length = 0;
+      assert.equal(await runCli(["plugin", "grant", "bot-vnext", "--all", "--profile", profileDir, "--json"], io), 0);
+      const grantRes = JSON.parse(out.join("\n"));
+      assert.equal(grantRes.tier, "kernel");
+      assert.ok(err.some((l) => l.includes("KERNEL")));
+      assert.equal(getPluginPermissions("bot-vnext", { profile: profileDir }).status, "approved");
+
+      // Upgrade manifest with a new permission -> pending-reapproval
+      writeFileSync(
+        join(profileDir, "plugins", "bot-vnext", "manifest.json"),
+        JSON.stringify({
+          manifestVersion: 2,
+          id: "bot-vnext",
+          name: "Bot vNext",
+          version: "1.1.0",
+          securityProfile: "bot",
+          permissions: ["router:http", "network:external"],
+        }),
+        "utf8",
+      );
+      const reEval = getPluginPermissions("bot-vnext", { profile: profileDir });
+      assert.equal(reEval.status, "pending-reapproval");
+      assert.deepEqual(reEval.addedSinceGrant, ["network:external"]);
+
+      // Dual-track list/status/doctor report both vNext and v4 + active kernel grant count
+      const list = listPlugins({ profile: profileDir });
+      assert.equal(list.plugins.filter((p) => p.pluginFormat === "vnext").length, 2);
+      assert.equal(list.plugins.filter((p) => p.pluginFormat === "v4").length, 1);
+      assert.equal(list.grants.kernelGrants, 1);
+      assert.deepEqual(list.grants.kernelGrantIds, ["bot-vnext"]);
+
+      const st = await collectStatus({ profile: profileDir });
+      assert.equal(st.plugins.vnext, 2);
+      assert.equal(st.plugins.v4, 1);
+      assert.equal(st.plugins.kernelGrants, 1);
+
+      out.length = 0;
+      assert.equal(await runCli(["doctor", "--profile", profileDir, "--json"], io), 0);
+      const doc = JSON.parse(out.join("\n"));
+      assert.equal(doc.plugins.vnext, 2);
+      assert.equal(doc.plugins.v4, 1);
+      assert.equal(doc.plugins.kernelGrants, 1);
+
+      // Revoke single perm then all
+      const revOne = revokePluginPermissions("bot-vnext", { profile: profileDir, perm: "router:http" });
+      assert.deepEqual(revOne.changedPermissions, ["router:http"]);
+      const revAll = revokePluginPermissions("bot-vnext", { profile: profileDir, all: true });
+      assert.deepEqual(revAll.granted, []);
+      assert.equal(getPluginPermissions("bot-vnext", { profile: profileDir }).status, "pending-approval");
+
+      // Traversal ID rejected
+      assert.throws(() => grantPluginPermissions("../evil", { profile: profileDir, perm: "router:http" }));
+    } finally {
+      rmSync(profileDir, { recursive: true, force: true });
+    }
+  });
+
+  it("installs official/<id> with strict SHA-256 verification and rewrites mirrors safely", async () => {
+    const http = await import("node:http");
+    const crypto = await import("node:crypto");
+    const profileDir = mkdtempSync(join(tmpdir(), "y7nt-cli-official-"));
+
+    const manifestJson = JSON.stringify({
+      manifestVersion: 2,
+      id: "demo-official",
+      name: "Demo Official",
+      version: "0.3.0",
+      permissions: ["network:external"],
+    });
+    const zipBuf = buildStoredZipBuffer([
+      ["demo-official-0.3.0/manifest.json", manifestJson],
+      ["demo-official-0.3.0/index.mjs", "export function activate() {}\n"],
+    ]);
+    const validSha = crypto.createHash("sha256").update(zipBuf).digest("hex");
+
+    let mode = "valid";
+    const server = http.createServer((req, res) => {
+      if (req.url === "/registry.json") {
+        const addr = server.address();
+        const sha = mode === "bad-sha" ? "0".repeat(64) : mode === "missing-sha" ? "" : validSha;
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({
+          schemaVersion: 1,
+          plugins: [{
+            id: "demo-official",
+            version: "0.3.0",
+            zipUrl: `http://127.0.0.1:${addr.port}/demo.zip`,
+            sha256: sha,
+          }],
+        }));
+        return;
+      }
+      if (req.url === "/demo.zip") {
+        res.writeHead(200, { "content-type": "application/zip" });
+        res.end(zipBuf);
+        return;
+      }
+      res.writeHead(404);
+      res.end("not found");
+    });
+
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address();
+    const regUrl = `http://127.0.0.1:${addr.port}/registry.json`;
+
+    try {
+      // Mirror prefix safety
+      assert.equal(
+        applyMirrorPrefix("https://github.com/psenY/Y7NT-Plugins/releases/download/v0.1.0/a.zip", "https://ghproxy.example"),
+        "https://ghproxy.example/https://github.com/psenY/Y7NT-Plugins/releases/download/v0.1.0/a.zip",
+      );
+      assert.equal(applyMirrorPrefix(regUrl, "https://ghproxy.example/"), regUrl);
+      assert.throws(() => applyMirrorPrefix("file:///etc/passwd", "https://ghproxy.example/"));
+
+      // Missing SHA-256 fails closed
+      mode = "missing-sha";
+      await assert.rejects(
+        () => installOfficialPlugin("official/demo-official", { profile: profileDir, registry: regUrl }),
+        /missing a valid SHA-256/,
+      );
+
+      // Tampered SHA-256 fails closed
+      mode = "bad-sha";
+      await assert.rejects(
+        () => installOfficialPlugin("official/demo-official", { profile: profileDir, registry: regUrl }),
+        /SHA-256 verification failed/,
+      );
+
+      // Valid SHA-256 succeeds and emits Tier 1 permission reminder
+      mode = "valid";
+      const out = [];
+      const err = [];
+      const code = await runCli(
+        ["plugin", "install", "official/demo-official", "--registry", regUrl, "--profile", profileDir, "--json"],
+        { stdout: (l) => out.push(l), stderr: (l) => err.push(l) },
+      );
+      assert.equal(code, 0, err.join("\n"));
+      const parsed = JSON.parse(out.join("\n"));
+      assert.equal(parsed.source, "official");
+      assert.equal(parsed.sha256, validSha);
+      assert.equal(parsed.permissionTier, "elevated");
+      assert.ok(parsed.permissionReminder.includes("network:external"));
+      assert.ok(err.some((l) => l.includes("Permission approval required")));
+      assert.ok(existsSync(join(profileDir, "plugins", "demo-official", "manifest.json")));
+    } finally {
+      server.close();
       rmSync(profileDir, { recursive: true, force: true });
     }
   });

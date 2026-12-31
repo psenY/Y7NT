@@ -749,12 +749,13 @@ describe("settings-ui/injector-and-hooks", () => {
       assert.equal(env.sandbox.__y7ntRendererRegistry.getSettingsMountState().observerActive, false);
       assert.equal(env.sandbox.__y7ntRendererRegistry.getSettingsMountState().mounted, true);
 
-      // Y7NT 信息 tab MUST be first, 插件管理 second, lite-tools third
+      // Y7NT 信息 tab MUST be first, 插件管理 second, 插件商店 third, lite-tools fourth
       const navItems = dom.settingTab.querySelectorAll(".y7nt-nav-bar .nav-item");
-      assert.equal(navItems.length, 3);
+      assert.equal(navItems.length, 4);
       assert.equal(navItems[0].getAttribute("data-slug"), "y7nt");
       assert.equal(navItems[1].getAttribute("data-slug"), "y7nt-plugins");
-      assert.equal(navItems[2].getAttribute("data-slug"), "lite-tools");
+      assert.equal(navItems[2].getAttribute("data-slug"), "y7nt-market");
+      assert.equal(navItems[3].getAttribute("data-slug"), "lite-tools");
       assert.ok(liteToolsView && liteToolsView.classList.contains("lite-tools"));
 
       // Re-entry across route changes must NOT duplicate nav bars or tabs
@@ -763,7 +764,7 @@ describe("settings-ui/injector-and-hooks", () => {
       env.emitWindow("nav:navigatesuccess");
       env.sandbox.__y7ntRendererRegistry.mountSettingsNow();
       assert.equal(dom.settingTab.querySelectorAll(".y7nt-nav-bar").length, 1);
-      assert.equal(dom.settingTab.querySelectorAll(".y7nt-nav-bar .nav-item").length, 3);
+      assert.equal(dom.settingTab.querySelectorAll(".y7nt-nav-bar .nav-item").length, 4);
 
       // Click Y7NT 信息 tab -> hides native, shows y7nt info view, updates title & active class
       navItems[0].click();
@@ -815,9 +816,9 @@ describe("settings-ui/injector-and-hooks", () => {
       assert.equal(y7ntView.querySelector(".y7nt-banner").classList.contains("is-visible"), true);
 
       // Switch to lite-tools tab
-      navItems[2].click();
+      navItems[3].click();
       assert.equal(dom.titleText.textContent, "Lite Tools");
-      assert.equal(navItems[2].classList.contains("nav-item-active"), true);
+      assert.equal(navItems[3].classList.contains("nav-item-active"), true);
 
       // Switch back to native QQ tab
       dom.nativeItem.click();
@@ -840,7 +841,7 @@ describe("settings-ui/injector-and-hooks", () => {
         },
       });
       assert.ok(lateView, "late-loaded plugin must receive onSettingWindowCreated immediately");
-      assert.equal(dom.settingTab.querySelectorAll(".y7nt-nav-bar .nav-item").length, 4);
+      assert.equal(dom.settingTab.querySelectorAll(".y7nt-nav-bar .nav-item").length, 5);
     });
   }
 
@@ -1667,7 +1668,7 @@ describe("preload-bundle/v061-blank-pool-and-pending-registry", () => {
     assert.equal(env.sandbox.__y7ntRendererRegistry.__y7ntStub, undefined);
     assert.equal(env.sandbox.__y7ntPendingPlugins.length, 0);
     assert.ok(earlyView, "early buffered plugin must receive onSettingWindowCreated after drain");
-    assert.equal(dom.settingTab.querySelectorAll(".y7nt-nav-bar .nav-item").length, 3);
+    assert.equal(dom.settingTab.querySelectorAll(".y7nt-nav-bar .nav-item").length, 4);
   });
 
   it("supports 插件管理 search, segmented filter pills, no-match empty state, 清除筛选, and refined delete modal", async () => {
@@ -2072,5 +2073,270 @@ describe("settings-ui/compact-tokenizer", () => {
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
+  });
+});
+
+describe("settings-ui/m1-3tab-permissions-and-market", () => {
+  it("renders kernel warning pill, OneBot v11 copy, permissions ledger, revoke, conflict banner, approval modal (Tier 2 checkbox gate), configSchema form, and market tab install auto-approval", async () => {
+    const env = createMockDomEnv({ hash: "", pathname: "/setting/settings/common" });
+    const calls = [];
+    const mockState = {
+      y7ntVersion: Y7NT_UI_VERSION,
+      mode: "gui",
+      securityProfile: "safe",
+      versions: { electron: "40.2.0", chrome: "144.0.0", node: "24.0.0" },
+      profile: "C:\\mock\\profile",
+      wrapperHooked: false,
+      routerUrl: "",
+      hasRouterToken: false,
+      milkyLoaded: false,
+      permissions: {
+        kernelGrantsActive: true,
+        grants: [
+          {
+            id: "y7nt-bot-onebot11",
+            name: "OneBot v11",
+            version: "0.1.0",
+            tier: "kernel",
+            granted: ["native:service", "router:http"],
+          },
+        ],
+      },
+      conflicts: [
+        {
+          vnextId: "y7nt-essentials",
+          vnextName: "Y7NT Essentials",
+          replacesSlug: "lite-tools",
+          replacesName: "Lite Tools",
+        },
+      ],
+      plugins: [
+        {
+          slug: "y7nt-bot-onebot11",
+          name: "OneBot v11",
+          version: "0.1.0",
+          type: "extension",
+          pluginFormat: "vnext",
+          permissionTier: "kernel",
+          permissionStatus: "pending-approval",
+          requestedPermissions: ["native:service", "router:http"],
+          missingPermissions: ["native:service", "router:http"],
+          description: "<img src=x onerror=alert(1)> Bot bridge",
+          disabled: false,
+          configSchema: {
+            enabled: { type: "boolean", title: "启用 HTTP", default: true },
+            token: { type: "string", title: "访问令牌", secret: true, default: "" },
+            port: { type: "integer", title: "端口", default: 3000 },
+            mode: { type: "string", title: "模式", enum: ["ws", "http"], default: "ws" },
+          },
+          configValues: { enabled: true, token: "abc", port: 3000, mode: "ws" },
+        },
+        {
+          slug: "y7nt-reapproval-demo",
+          name: "Reapproval Demo",
+          version: "1.1.0",
+          type: "extension",
+          pluginFormat: "vnext",
+          permissionTier: "elevated",
+          permissionStatus: "pending-reapproval",
+          requestedPermissions: ["network:external"],
+          addedPermissions: ["network:external"],
+          disabled: true,
+        },
+        {
+          slug: "lite-tools",
+          name: "Lite Tools",
+          version: "4.0.6",
+          type: "extension",
+          pluginFormat: "v4",
+          conflicts: ["y7nt-essentials"],
+          disabled: false,
+        },
+      ],
+    };
+
+    const marketEntries = [
+      {
+        source: "official",
+        id: "y7nt-anti-recall",
+        name: "Y7NT Anti-Recall",
+        version: "0.2.0",
+        description: "防撤回扩展",
+        category: "privacy",
+        tier: "elevated",
+        permissions: ["ipc:transform", "storage:account"],
+        risks: [],
+      },
+      {
+        source: "community-v4",
+        id: "legacy-old",
+        name: "Legacy Old",
+        version: "1.0.0",
+        description: "Old v4 plugin",
+        category: "utility",
+        archived: true,
+        risks: ["setInterval", "sendSync"],
+      },
+    ];
+
+    env.sandbox.y7nt.settings.getState = async () => mockState;
+    env.sandbox.y7nt.invoke = async (ch, ...args) => {
+      calls.push({ ch, args });
+      if (ch === "y7nt:settings:revokePermissions") return { ok: true, requiresRestart: true };
+      if (ch === "y7nt:settings:grantPermissions") return { ok: true, requiresRestart: true };
+      if (ch === "y7nt:settings:disableConflicts") return { ok: true };
+      if (ch === "y7nt:settings:setPluginConfig") return { ok: true };
+      if (ch === "y7nt:market:list" || ch === "y7nt:market:refresh") return { ok: true, entries: marketEntries };
+      if (ch === "y7nt:market:getSettings") {
+        return { ok: true, settings: { autoCheckUpdates: true, mirrorPrefix: "" } };
+      }
+      if (ch === "y7nt:market:setSettings") return { ok: true, settings: args[0] };
+      if (ch === "y7nt:market:checkUpdates") {
+        return {
+          ok: true,
+          updates: [{ id: "y7nt-anti-recall", installedVersion: "0.1.0", latestVersion: "0.2.0", requiresReapproval: true }],
+        };
+      }
+      if (ch === "y7nt:market:install") {
+        return {
+          ok: true,
+          id: args[0].id,
+          version: args[0].version,
+          requiresApproval: true,
+          permissionTier: "elevated",
+          requiredPermissions: ["ipc:transform", "storage:account"],
+        };
+      }
+      return { ok: false, error: "unknown" };
+    };
+
+    vm.runInNewContext(serializeSettingsUiSource(), env.sandbox);
+    const dom = env.buildSettingsDom();
+    env.sandbox.__y7ntRendererRegistry.mountSettingsNow();
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+
+    const infoTab = dom.settingTab.querySelector('.y7nt-nav-bar .nav-item[data-slug="y7nt"]');
+    const pluginsTab = dom.settingTab.querySelector('.y7nt-nav-bar .nav-item[data-slug="y7nt-plugins"]');
+    const marketTab = dom.settingTab.querySelector('.y7nt-nav-bar .nav-item[data-slug="y7nt-market"]');
+    assert.ok(infoTab && pluginsTab && marketTab);
+
+    // 1. Y7NT 信息: OneBot v11 copy + kernel warning pill + ledger revoke
+    infoTab.click();
+    const view = dom.mainContent.querySelector(".y7nt-setting-view");
+    assert.ok(view.textContent.includes("OneBot v11"));
+    assert.ok(view.textContent.includes("y7nt-bot-onebot11"));
+    assert.ok(view.textContent.includes("内核权限已授权"));
+    assert.ok(view.textContent.includes("权限管理"));
+    const revokeBtn = [...view.querySelectorAll("button")].find((b) => b.textContent.includes("撤销"));
+    assert.ok(revokeBtn);
+    revokeBtn.click();
+    await new Promise((r) => setImmediate(r));
+    assert.ok(calls.some((c) => c.ch === "y7nt:settings:revokePermissions" && c.args[0] === "y7nt-bot-onebot11"));
+
+    // 2. 插件管理: badges, XSS safety, conflict banner, approval modal, configSchema
+    pluginsTab.click();
+    const pluginText = view.textContent;
+    assert.ok(pluginText.includes("vNext"));
+    assert.ok(pluginText.includes("LLQQNT v4"));
+    assert.ok(pluginText.includes("待授权"));
+    assert.ok(pluginText.includes("需重审"));
+    assert.ok(pluginText.includes("内核权限"));
+    assert.ok(pluginText.includes("扩展权限"));
+    // XSS check: raw HTML string is preserved as textContent, no <img> injected
+    assert.ok(pluginText.includes("<img src=x onerror=alert(1)>"));
+    assert.equal(view.querySelectorAll("img").length, 0);
+
+    // Conflict banner -> one-click disable
+    const conflictBanner = view.querySelector('[data-banner="conflicts"]');
+    assert.ok(conflictBanner && conflictBanner.classList.contains("is-visible"));
+    const disableConfBtn = [...conflictBanner.querySelectorAll("button")].find((b) =>
+      b.textContent.includes("一键停用旧插件"),
+    );
+    assert.ok(disableConfBtn);
+    disableConfBtn.click();
+    await new Promise((r) => setImmediate(r));
+    assert.ok(calls.some((c) => c.ch === "y7nt:settings:disableConflicts" && c.args[0] === "y7nt-essentials"));
+
+    // Expand declarative configSchema form & trigger updates
+    const cfgToggle = [...view.querySelectorAll("button")].find((b) => b.textContent === "配置");
+    assert.ok(cfgToggle);
+    cfgToggle.click();
+    const cfgWrap = view.querySelector('[data-config-for="y7nt-bot-onebot11"]');
+    assert.ok(cfgWrap);
+    const secretInput = cfgWrap.querySelector('[data-cfg-key="token"]');
+    assert.equal(secretInput.type, "password");
+    secretInput.value = "new-secret";
+    secretInput.dispatchEvent({ type: "change", target: secretInput });
+    const numInput = cfgWrap.querySelector('[data-cfg-key="port"]');
+    assert.equal(numInput.type, "number");
+    numInput.value = "3001";
+    numInput.dispatchEvent({ type: "change", target: numInput });
+    const enumSel = cfgWrap.querySelector('[data-cfg-key="mode"]');
+    enumSel.value = "http";
+    enumSel.dispatchEvent({ type: "change", target: enumSel });
+    const boolSw = cfgWrap.querySelector('[data-cfg-key="enabled"]');
+    boolSw.click();
+    await new Promise((r) => setImmediate(r));
+    assert.ok(calls.some((c) => c.ch === "y7nt:settings:setPluginConfig" && c.args[1] === "token" && c.args[2] === "new-secret"));
+    assert.ok(calls.some((c) => c.ch === "y7nt:settings:setPluginConfig" && c.args[1] === "port" && c.args[2] === 3001));
+    assert.ok(calls.some((c) => c.ch === "y7nt:settings:setPluginConfig" && c.args[1] === "mode" && c.args[2] === "http"));
+    assert.ok(calls.some((c) => c.ch === "y7nt:settings:setPluginConfig" && c.args[1] === "enabled" && c.args[2] === false));
+
+    // Tier 2 Permission Approval Modal: button disabled until checkbox checked
+    const approveBtn = [...view.querySelectorAll("button")].find((b) => b.textContent.includes("授权并启用"));
+    assert.ok(approveBtn);
+    approveBtn.click();
+    const permModal = dom.mainContent.querySelector('[data-modal="permissions"]');
+    assert.ok(permModal && permModal.hasAttribute("is-active"));
+    const confirmBtn = permModal.querySelector('[data-perm-confirm="1"]');
+    const kernelCheck = permModal.querySelector('[data-confirm-kernel="1"]');
+    assert.equal(confirmBtn.disabled, true, "Tier 2 confirm MUST stay disabled until checked");
+    kernelCheck.checked = true;
+    kernelCheck.dispatchEvent({ type: "change", target: kernelCheck });
+    assert.equal(confirmBtn.disabled, false);
+    confirmBtn.click();
+    await new Promise((r) => setImmediate(r));
+    assert.ok(calls.some((c) => c.ch === "y7nt:settings:grantPermissions" && c.args[0] === "y7nt-bot-onebot11"));
+
+    // 3. 插件商店: source tabs, update banner, mirror settings, install auto-opens modal
+    marketTab.click();
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+    const updBanner = view.querySelector('[data-banner="market-updates"]');
+    assert.ok(updBanner && updBanner.classList.contains("is-visible"));
+    assert.ok(view.textContent.includes("Y7NT Anti-Recall"));
+
+    // Save mirror prefix & toggle auto-update
+    const mirrorInput = view.querySelector('[data-market-mirror="1"]');
+    mirrorInput.value = "https://ghproxy.example/";
+    const saveMirror = [...view.querySelectorAll("button")].find((b) => b.textContent === "保存");
+    saveMirror.click();
+    const autoSw = view.querySelector('[data-market-autoupdate="1"]');
+    autoSw.click();
+    await new Promise((r) => setImmediate(r));
+    assert.ok(calls.some((c) => c.ch === "y7nt:market:setSettings" && c.args[0].mirrorPrefix === "https://ghproxy.example/"));
+    assert.ok(calls.some((c) => c.ch === "y7nt:market:setSettings" && c.args[0].autoCheckUpdates === false));
+
+    // Switch to community-v4 -> see archived / setInterval / sendSync chips
+    const commBtn = view.querySelector('[data-source="community-v4"]');
+    commBtn.click();
+    assert.ok(view.textContent.includes("已归档"));
+    assert.ok(view.textContent.includes("setInterval"));
+    assert.ok(view.textContent.includes("sendSync"));
+
+    // Switch back to official and click install/update -> auto-opens Permission Approval Modal
+    view.querySelector('[data-source="official"]').click();
+    const marketCard = view.querySelector('[data-market-id="y7nt-anti-recall"]');
+    const instBtn = [...marketCard.querySelectorAll("button")].find((b) =>
+      b.textContent.includes("更新") || b.textContent.includes("安装"),
+    );
+    instBtn.click();
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+    assert.ok(calls.some((c) => c.ch === "y7nt:market:install" && c.args[0].id === "y7nt-anti-recall"));
+    assert.equal(permModal.hasAttribute("is-active"), true, "market install of Tier 1/2 must auto-open approval modal");
+    assert.equal(permModal.querySelector('[data-perm-confirm="1"]').disabled, false, "Tier 1 does not require kernel checkbox");
   });
 });

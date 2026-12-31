@@ -1681,3 +1681,523 @@ describe("launcher/preload-slimming", () => {
     assert.equal(sb.__p[0], plugins[0].filename);
   });
 });
+
+describe("launcher/m1-dual-track-permissions-and-market", () => {
+  it("discovers vNext + v4 plugins side-by-side without warnings, gates Tier 1/2 permissions, detects replaces conflicts, and handles setPluginConfig/grant/revoke/disableConflicts", async () => {
+    const profileDir = makeTempDir("y7nt-m1-dual-");
+    const pluginsDir = join(profileDir, "plugins");
+    const llConfigDir = join(profileDir, "data", "LiteLoader");
+    const legacyDataDir = join(profileDir, "data", "legacy-v4");
+    mkdirSync(llConfigDir, { recursive: true });
+    mkdirSync(legacyDataDir, { recursive: true });
+    writeFileSync(join(legacyDataDir, "keep.txt"), "important-user-data", "utf8");
+    writeFileSync(
+      join(llConfigDir, "config.json"),
+      JSON.stringify({
+        enable_plugins: true,
+        disabled_plugins: [],
+        deleting_plugins: {},
+      }),
+      "utf8",
+    );
+
+    // 1. Legacy v4 plugin (targeted by vNext replaces)
+    writeCompatPlugin(
+      pluginsDir,
+      "legacy-v4",
+      {
+        manifest_version: 4,
+        type: "extension",
+        name: "Legacy V4 Tool",
+        slug: "legacy-v4",
+        version: "1.0.0",
+        platform: ["win32", "linux", "darwin"],
+        injects: { renderer: "./renderer.js" },
+      },
+      { "renderer.js": "export const legacy = true;" },
+    );
+
+    // 2. Tier 0 SAFE vNext plugin (auto-approved, replaces legacy-v4, with configSchema + preload + renderer)
+    const safeMainMarker = join(profileDir, "SAFE_VNEXT_ACTIVATED");
+    writeCompatPlugin(
+      pluginsDir,
+      "vnext-safe",
+      {
+        manifestVersion: 2,
+        id: "vnext-safe",
+        name: "Safe VNext Tool",
+        version: "1.0.0",
+        category: "essentials",
+        replaces: ["legacy-v4"],
+        engines: { y7nt: ">=0.9.0" },
+        mode: ["gui"],
+        platforms: ["win32", "linux", "darwin"],
+        permissions: ["fs:plugin-data", "ipc:observe", "preload:register"],
+        entry: {
+          main: "./main.cjs",
+          preload: "./preload.js",
+          renderer: "./renderer.js",
+        },
+        configSchema: {
+          enabledFeature: { type: "boolean", title: "Enable Feature", default: true },
+          maxItems: { type: "integer", title: "Max Items", default: 10, minimum: 1, maximum: 100 },
+          theme: { type: "enum", title: "Theme", default: "auto", enum: ["auto", "dark", "light"] },
+        },
+      },
+      {
+        "main.cjs": `
+          const fs = require("node:fs");
+          module.exports = {
+            activate() { fs.writeFileSync(${JSON.stringify(safeMainMarker)}, "ok"); },
+          };
+        `,
+        "preload.js": `globalThis.__vnextSafePreload = true;`,
+        "renderer.js": `export const vnextSafe = true;`,
+      },
+    );
+
+    // 3. Tier 1 ELEVATED vNext plugin (blocked until grant)
+    const elevatedMainMarker = join(profileDir, "ELEVATED_VNEXT_ACTIVATED");
+    writeCompatPlugin(
+      pluginsDir,
+      "vnext-elevated",
+      {
+        manifestVersion: 2,
+        id: "vnext-elevated",
+        name: "Elevated VNext Plugin",
+        version: "1.2.0",
+        category: "privacy",
+        engines: { y7nt: ">=0.9.0" },
+        mode: ["gui"],
+        platforms: ["win32", "linux", "darwin"],
+        permissions: ["ipc:transform", "network:external"],
+        entry: {
+          main: "./main.cjs",
+          preload: "./preload.js",
+          renderer: "./renderer.js",
+        },
+      },
+      {
+        "main.cjs": `
+          const fs = require("node:fs");
+          module.exports = {
+            activate() { fs.writeFileSync(${JSON.stringify(elevatedMainMarker)}, "ok"); },
+            deactivate() { fs.rmSync(${JSON.stringify(elevatedMainMarker)}, { force: true }); },
+          };
+        `,
+        "preload.js": `globalThis.__vnextElevatedPreload = true;`,
+        "renderer.js": `export const vnextElevated = true;`,
+      },
+    );
+
+    // 4. Tier 2 KERNEL vNext plugin (bot profile, NOT granted yet -> must keep safe mode intact!)
+    const kernelMainMarker = join(profileDir, "KERNEL_VNEXT_ACTIVATED");
+    writeCompatPlugin(
+      pluginsDir,
+      "vnext-kernel",
+      {
+        manifestVersion: 2,
+        id: "vnext-kernel",
+        name: "Kernel VNext Bot",
+        version: "2.0.0",
+        category: "bot",
+        securityProfile: "bot",
+        engines: { y7nt: ">=0.9.0" },
+        mode: ["gui", "headless"],
+        platforms: ["win32", "linux", "darwin"],
+        permissions: ["native:service"],
+        entry: { main: "./main.cjs" },
+      },
+      {
+        "main.cjs": `
+          const fs = require("node:fs");
+          module.exports = {
+            activate() { fs.writeFileSync(${JSON.stringify(kernelMainMarker)}, "ok"); },
+          };
+        `,
+      },
+    );
+
+    const mock = createMockElectron();
+    const fakeCache = { electron: { exports: mock.electronModule } };
+    const fakeRequire = (id) => (id === "electron" ? fakeCache.electron.exports : require(id));
+    fakeRequire.resolve = (id) => (id === "electron" ? "electron" : require.resolve(id));
+    fakeRequire.cache = fakeCache;
+
+    const origProcessDlopen = process.dlopen;
+    const handle = startLiveLauncher({
+      process: {
+        execPath: "C:\\Program Files\\Tencent\\QQNT\\QQ.exe",
+        argv: ["QQ.exe"],
+        processType: "browser",
+      },
+      profileOverride: profileDir,
+      resourcesPath: profileDir,
+      chainToQQ: false,
+      requireFn: fakeRequire,
+    });
+
+    try {
+      const readyState = await handle.ready;
+      assert.equal(handle.securityProfile, "safe");
+      assert.equal(handle.kernelGrantsActive, false);
+      assert.equal(process.dlopen, origProcessDlopen, "ungranted kernel plugin MUST NOT hook dlopen");
+      assert.equal(readyState.router.port, 0, "ungranted kernel plugin MUST NOT open router port");
+
+      // Safe vNext activated; Elevated & Kernel blocked!
+      assert.equal(existsSync(safeMainMarker), true, "safe vNext plugin must activate automatically");
+      assert.equal(existsSync(elevatedMainMarker), false, "elevated vNext plugin must be blocked before grant");
+      assert.equal(existsSync(kernelMainMarker), false, "kernel vNext plugin must be blocked before grant");
+      assert.ok(handle.loadedVNextPlugins.includes("vnext-safe"));
+      assert.equal(handle.loadedVNextPlugins.includes("vnext-elevated"), false);
+      assert.equal(handle.loadedVNextPlugins.includes("vnext-kernel"), false);
+
+      // Only approved vNext preload/renderer entries are bundled
+      const bundleCode = readFileSync(handle.bundlePath, "utf8");
+      assert.equal(bundleCode.includes("__vnextSafePreload"), true);
+      assert.equal(bundleCode.includes("__vnextElevatedPreload"), false);
+
+      // getState enrichment & conflicts
+      const getState = mock.ipcHandlers.get("y7nt:settings:getState");
+      const state = getState({});
+      assert.equal(state.permissions.kernelGrantsActive, false);
+      assert.deepEqual(state.permissions.grants, []);
+      assert.equal(state.conflicts.length, 1);
+      assert.deepEqual(state.conflicts[0], {
+        vnextId: "vnext-safe",
+        vnextName: "Safe VNext Tool",
+        replacesSlug: "legacy-v4",
+        replacesName: "Legacy V4 Tool",
+      });
+
+      const safeEntry = state.plugins.find((p) => p.slug === "vnext-safe");
+      assert.equal(safeEntry.pluginFormat, "vnext");
+      assert.equal(safeEntry.permissionTier, "safe");
+      assert.equal(safeEntry.permissionStatus, "approved");
+      assert.equal(safeEntry.category, "essentials");
+      assert.deepEqual(safeEntry.replaces, ["legacy-v4"]);
+      assert.deepEqual(safeEntry.conflicts, ["legacy-v4"]);
+      assert.deepEqual(safeEntry.configValues, { enabledFeature: true, maxItems: 10, theme: "auto" });
+
+      const legacyEntry = state.plugins.find((p) => p.slug === "legacy-v4");
+      assert.equal(legacyEntry.pluginFormat, "v4");
+      assert.equal(legacyEntry.permissionTier, "safe");
+      assert.equal(legacyEntry.permissionStatus, "approved");
+      assert.deepEqual(legacyEntry.conflicts, ["vnext-safe"]);
+
+      const elevatedEntry = state.plugins.find((p) => p.slug === "vnext-elevated");
+      assert.equal(elevatedEntry.permissionTier, "elevated");
+      assert.equal(elevatedEntry.permissionStatus, "pending-approval");
+      assert.deepEqual(elevatedEntry.missingPermissions, ["ipc:transform", "network:external"]);
+
+      const kernelEntry = state.plugins.find((p) => p.slug === "vnext-kernel");
+      assert.equal(kernelEntry.permissionTier, "kernel");
+      assert.equal(kernelEntry.permissionStatus, "pending-approval");
+      assert.deepEqual(kernelEntry.missingPermissions, ["native:service"]);
+
+      // Validation guards reject traversal / prototype keys
+      const grantIpc = mock.ipcHandlers.get("y7nt:settings:grantPermissions");
+      const revokeIpc = mock.ipcHandlers.get("y7nt:settings:revokePermissions");
+      const setCfgIpc = mock.ipcHandlers.get("y7nt:settings:setPluginConfig");
+      const disableConflictsIpc = mock.ipcHandlers.get("y7nt:settings:disableConflicts");
+      assert.equal((await grantIpc({}, "../evil", ["ipc:transform"])).ok, false);
+      assert.equal((await grantIpc({}, "__proto__", ["ipc:transform"])).ok, false);
+      assert.equal((await grantIpc({}, "vnext-elevated", "not-an-array")).ok, false);
+      assert.equal((await revokeIpc({}, "../evil")).ok, false);
+      assert.equal((await setCfgIpc({}, "../evil", "k", 1)).ok, false);
+      assert.equal((await setCfgIpc({}, "vnext-safe", "__proto__", {})).ok, false);
+      assert.equal((await disableConflictsIpc({}, "../evil")).ok, false);
+
+      // setPluginConfig validates against configSchema & persists atomically
+      assert.equal((await setCfgIpc({}, "vnext-safe", "maxItems", 999)).ok, false);
+      assert.equal((await setCfgIpc({}, "vnext-safe", "theme", "neon")).ok, false);
+      assert.equal((await setCfgIpc({}, "vnext-safe", "enabledFeature", "yes")).ok, false);
+      const okCfg = await setCfgIpc({}, "vnext-safe", "maxItems", 42);
+      assert.equal(okCfg.ok, true);
+      assert.equal(getState({}).plugins.find((p) => p.slug === "vnext-safe").configValues.maxItems, 42);
+
+      // disableConflicts disables legacy-v4 WITHOUT deleting its data
+      const dcRes = await disableConflictsIpc({}, "vnext-safe");
+      assert.equal(dcRes.ok, true);
+      assert.deepEqual(dcRes.disabled, ["legacy-v4"]);
+      assert.equal(dcRes.requiresRestart, true);
+      assert.equal(existsSync(join(legacyDataDir, "keep.txt")), true, "disableConflicts MUST NEVER delete plugin data");
+      assert.deepEqual(getState({}).conflicts, []);
+
+      // Grant Tier 1 elevated permissions -> activates live without restart
+      const grantElRes = await grantIpc({}, "vnext-elevated", ["ipc:transform", "network:external"], "1.2.0");
+      assert.equal(grantElRes.ok, true);
+      assert.equal(grantElRes.requiresRestart, false);
+      assert.equal(existsSync(elevatedMainMarker), true, "granted elevated plugin must activate");
+      assert.equal(getState({}).plugins.find((p) => p.slug === "vnext-elevated").permissionStatus, "approved");
+
+      // Revoke Tier 1 elevated permissions -> deactivates live
+      const revokeElRes = await revokeIpc({}, "vnext-elevated");
+      assert.equal(revokeElRes.ok, true);
+      assert.equal(revokeElRes.requiresRestart, false);
+      assert.equal(existsSync(elevatedMainMarker), false, "revoked elevated plugin must deactivate");
+      assert.equal(getState({}).plugins.find((p) => p.slug === "vnext-elevated").permissionStatus, "pending-approval");
+
+      // Grant Tier 2 kernel permission while booted in pure safe mode -> requiresRestart: true
+      const grantKernelRes = await grantIpc({}, "vnext-kernel", ["native:service"], "2.0.0");
+      assert.equal(grantKernelRes.ok, true);
+      assert.equal(grantKernelRes.requiresRestart, true);
+      assert.equal(existsSync(kernelMainMarker), false, "kernel plugin waits for restart when booted without kernel");
+
+      // Zero warnings about vNext manifests in compat loader boot log
+      await handle.dispose();
+      const bootLog = readFileSync(handle.bootLogPath, "utf8");
+      assert.equal(
+        bootLog.includes("Unsupported manifest_version"),
+        false,
+        "compat-loader MUST NOT warn on Manifest vNext plugins",
+      );
+      assert.equal(bootLog.includes("[WARN]"), false, `unexpected WARN in boot log:\n${bootLog}`);
+    } finally {
+      await handle.dispose();
+      rmSync(profileDir, { recursive: true, force: true });
+    }
+  });
+
+  it("selectively activates Layer 1 kernel + Bearer router in safe mode ONLY when an enabled vNext plugin holds a Tier 2 kernel grant", async () => {
+    const profileDir = makeTempDir("y7nt-m1-kernel-");
+    const pluginsDir = join(profileDir, "plugins");
+    const configsDir = join(profileDir, "configs");
+    const llConfigDir = join(profileDir, "data", "LiteLoader");
+    mkdirSync(configsDir, { recursive: true });
+    mkdirSync(llConfigDir, { recursive: true });
+
+    const kernelMarker = join(profileDir, "KERNEL_ACTIVE");
+    writeCompatPlugin(
+      pluginsDir,
+      "my-bot-vnext",
+      {
+        manifestVersion: 2,
+        id: "my-bot-vnext",
+        name: "My Authorized Bot",
+        version: "1.0.0",
+        securityProfile: "bot",
+        category: "bot",
+        engines: { y7nt: ">=0.9.0" },
+        mode: ["gui", "headless"],
+        platforms: ["win32", "linux", "darwin"],
+        permissions: ["native:service", "native:listener"],
+        entry: { main: "./main.cjs" },
+      },
+      {
+        "main.cjs": `
+          const fs = require("node:fs");
+          module.exports = {
+            activate() { fs.writeFileSync(${JSON.stringify(kernelMarker)}, "active"); },
+          };
+        `,
+      },
+    );
+
+    // Persist explicit Tier 2 kernel grant
+    writeFileSync(
+      join(configsDir, "y7nt-permissions.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        grants: {
+          "my-bot-vnext": {
+            granted: ["native:service", "native:listener"],
+            grantedVersion: "1.0.0",
+            grantedAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
+          },
+        },
+      }),
+      "utf8",
+    );
+
+    const mock = createMockElectron();
+    const fakeCache = { electron: { exports: mock.electronModule } };
+    const fakeRequire = (id) => (id === "electron" ? fakeCache.electron.exports : require(id));
+    fakeRequire.resolve = (id) => (id === "electron" ? "electron" : require.resolve(id));
+    fakeRequire.cache = fakeCache;
+
+    const fakeDlopenTarget = { dlopen() {} };
+    const origDlopen = fakeDlopenTarget.dlopen;
+
+    const handle = startLiveLauncher({
+      process: {
+        execPath: "C:\\Program Files\\Tencent\\QQNT\\QQ.exe",
+        argv: ["QQ.exe"],
+        processType: "browser",
+      },
+      profileOverride: profileDir,
+      resourcesPath: profileDir,
+      securityProfile: "safe",
+      chainToQQ: false,
+      requireFn: fakeRequire,
+      dlopenTarget: fakeDlopenTarget,
+    });
+
+    try {
+      const readyState = await handle.ready;
+      assert.equal(handle.securityProfile, "safe");
+      assert.equal(handle.kernelGrantsActive, true);
+      assert.notEqual(fakeDlopenTarget.dlopen, origDlopen, "selective kernel activation MUST hook dlopen");
+      assert.ok(readyState.router.port > 0, "selective kernel activation MUST start Bearer router");
+      assert.equal(readyState.milkyLoaded, false, "safe+kernel MUST NOT auto-mount bot-milky");
+      assert.equal(existsSync(kernelMarker), true, "authorized kernel plugin must activate");
+
+      const state = mock.ipcHandlers.get("y7nt:settings:getState")({});
+      assert.equal(state.permissions.kernelGrantsActive, true);
+      assert.equal(state.permissions.grants.length, 1);
+      assert.equal(state.permissions.grants[0].id, "my-bot-vnext");
+      assert.equal(state.permissions.grants[0].tier, "kernel");
+      assert.equal(JSON.stringify(state).includes(readyState.router.token), false, "no raw token leak");
+
+      await handle.dispose();
+      const bootLog = readFileSync(handle.bootLogPath, "utf8");
+      assert.ok(
+        bootLog.includes("Selective kernel activation enabled for authorized vNext plugin(s): my-bot-vnext"),
+        "boot log must record authorized kernel plugin IDs",
+      );
+      assert.equal(bootLog.includes(readyState.router.token), false);
+
+      // Disabling that plugin turns selective kernel activation back OFF on next boot!
+      writeFileSync(
+        join(llConfigDir, "config.json"),
+        JSON.stringify({ enable_plugins: true, disabled_plugins: ["my-bot-vnext"], deleting_plugins: {} }),
+        "utf8",
+      );
+      const fakeDlopenTarget2 = { dlopen() {} };
+      const origDlopen2 = fakeDlopenTarget2.dlopen;
+      const handle2 = startLiveLauncher({
+        process: {
+          execPath: "C:\\Program Files\\Tencent\\QQNT\\QQ.exe",
+          argv: ["QQ.exe"],
+          processType: "browser",
+        },
+        profileOverride: profileDir,
+        resourcesPath: profileDir,
+        securityProfile: "safe",
+        chainToQQ: false,
+        requireFn: fakeRequire,
+        dlopenTarget: fakeDlopenTarget2,
+      });
+      try {
+        const readyState2 = await handle2.ready;
+        assert.equal(handle2.kernelGrantsActive, false);
+        assert.equal(fakeDlopenTarget2.dlopen, origDlopen2);
+        assert.equal(readyState2.router.port, 0);
+      } finally {
+        await handle2.dispose();
+      }
+    } finally {
+      await handle.dispose();
+      rmSync(profileDir, { recursive: true, force: true });
+    }
+  });
+
+  it("exposes y7nt:market:* IPC bridge lazily and degrades gracefully to market-unavailable when @y7nt/plugin-market is absent", async () => {
+    const profileDir = makeTempDir("y7nt-m1-market-");
+    const mock = createMockElectron();
+    const fakeCache = { electron: { exports: mock.electronModule } };
+    const fakeRequire = (id) => (id === "electron" ? fakeCache.electron.exports : require(id));
+    fakeRequire.resolve = (id) => (id === "electron" ? "electron" : require.resolve(id));
+    fakeRequire.cache = fakeCache;
+
+    const handle = startLiveLauncher({
+      process: {
+        execPath: "C:\\Program Files\\Tencent\\QQNT\\QQ.exe",
+        argv: ["QQ.exe"],
+        processType: "browser",
+      },
+      profileOverride: profileDir,
+      resourcesPath: profileDir,
+      chainToQQ: false,
+      requireFn: fakeRequire,
+    });
+
+    try {
+      await handle.ready;
+      for (const ch of [
+        "y7nt:market:list",
+        "y7nt:market:refresh",
+        "y7nt:market:install",
+        "y7nt:market:checkUpdates",
+        "y7nt:market:getSettings",
+        "y7nt:market:setSettings",
+      ]) {
+        assert.equal(typeof mock.ipcHandlers.get(ch), "function", `missing IPC handler ${ch}`);
+      }
+
+      const initialSettings = await mock.ipcHandlers.get("y7nt:market:getSettings")({});
+      assert.equal(initialSettings.autoCheckUpdates, true);
+      const updatedSettings = await mock.ipcHandlers.get("y7nt:market:setSettings")({}, {
+        autoCheckUpdates: false,
+        mirrorPrefix: "https://mirror.example.com/",
+      });
+      assert.equal(updatedSettings.autoCheckUpdates, false);
+      assert.equal(updatedSettings.mirrorPrefix, "https://mirror.example.com/");
+      assert.equal(existsSync(join(profileDir, "configs", "y7nt-market.json")), true);
+    } finally {
+      await handle.dispose();
+      rmSync(profileDir, { recursive: true, force: true });
+    }
+
+    // Verify graceful fallback `{ ok: false, error: "market-unavailable" }` when module cannot be loaded
+    const profileDir2 = makeTempDir("y7nt-m1-market-missing-");
+    const origLoad = Module._load;
+    Module._load = function (request, parent, isMain) {
+      if (
+        typeof request === "string" &&
+        (request === "@y7nt/plugin-market" || request.includes("plugin-market"))
+      ) {
+        const err = new Error(`Cannot find module '${request}'`);
+        err.code = "MODULE_NOT_FOUND";
+        throw err;
+      }
+      return origLoad.call(this, request, parent, isMain);
+    };
+    const mock2 = createMockElectron();
+    const fakeCache2 = { electron: { exports: mock2.electronModule } };
+    const fakeRequire2 = (id) => {
+      if (id === "electron") return fakeCache2.electron.exports;
+      if (
+        typeof id === "string" &&
+        (id === "@y7nt/plugin-market" || id.includes("plugin-market"))
+      ) {
+        const err = new Error(`Cannot find module '${id}'`);
+        err.code = "MODULE_NOT_FOUND";
+        throw err;
+      }
+      return require(id);
+    };
+    fakeRequire2.resolve = (id) => (id === "electron" ? "electron" : require.resolve(id));
+    fakeRequire2.cache = fakeCache2;
+    const handle2 = startLiveLauncher({
+      process: {
+        execPath: "C:\\Program Files\\Tencent\\QQNT\\QQ.exe",
+        argv: ["QQ.exe"],
+        processType: "browser",
+      },
+      profileOverride: profileDir2,
+      resourcesPath: profileDir2,
+      chainToQQ: false,
+      requireFn: fakeRequire2,
+    });
+    try {
+      await handle2.ready;
+      for (const ch of [
+        "y7nt:market:list",
+        "y7nt:market:refresh",
+        "y7nt:market:install",
+        "y7nt:market:checkUpdates",
+        "y7nt:market:getSettings",
+        "y7nt:market:setSettings",
+      ]) {
+        const res = await mock2.ipcHandlers.get(ch)({});
+        assert.deepEqual(res, { ok: false, error: "market-unavailable" }, `expected graceful fallback on ${ch}`);
+      }
+    } finally {
+      Module._load = origLoad;
+      await handle2.dispose();
+      rmSync(profileDir2, { recursive: true, force: true });
+    }
+  });
+});

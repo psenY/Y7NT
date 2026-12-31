@@ -51,8 +51,172 @@ import {
 import type { PerfSnapshot } from "../runtime/perf-profiler";
 
 const SAFE_SLUG_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
+const UNSAFE_PLUGIN_IDS = new Set(["__proto__", "constructor", "prototype"]);
 const SKIPPED_COMPAT_SLUGS = new Set(["ipc_interceptor", "qwqnt-ipc-interceptor"]);
 const SKIPPED_COMPAT_DIRS = new Set(["qwqnt-ipc-interceptor"]);
+
+export type SettingsPermissionTier = "safe" | "elevated" | "kernel";
+export type SettingsPermissionStatus =
+  | "approved"
+  | "pending-approval"
+  | "pending-reapproval";
+
+export interface SettingsVNextPluginEntry {
+  id: string;
+  name: string;
+  version: string;
+  description?: string;
+  disabled: boolean;
+  pluginPath: string;
+  category?: string;
+  replaces?: string[];
+  thumb?: string;
+  permissionTier: SettingsPermissionTier;
+  permissionStatus: SettingsPermissionStatus;
+  requestedPermissions?: string[];
+  grantedPermissions?: string[];
+  missingPermissions?: string[];
+  addedPermissions?: string[];
+  configSchema?: Record<string, unknown>;
+  configValues?: Record<string, unknown>;
+  author?: string | { name: string; url?: string; email?: string };
+  homepage?: string;
+  error?: string;
+}
+
+export interface SettingsPermissionGrantSummary {
+  id: string;
+  name: string;
+  tier: SettingsPermissionTier;
+  granted: string[];
+  version: string;
+}
+
+export interface SettingsPermissionsSummary {
+  kernelGrantsActive: boolean;
+  grants: SettingsPermissionGrantSummary[];
+}
+
+export interface SettingsConflictSummary {
+  vnextId: string;
+  vnextName: string;
+  replacesSlug: string;
+  replacesName: string;
+}
+
+export interface MarketIpcBridge {
+  list(options?: unknown): Promise<unknown> | unknown;
+  refresh(options?: unknown): Promise<unknown> | unknown;
+  install(id: unknown, options?: unknown): Promise<unknown> | unknown;
+  checkUpdates(options?: unknown): Promise<unknown> | unknown;
+  getSettings(): Promise<unknown> | unknown;
+  setSettings(patch: unknown): Promise<unknown> | unknown;
+}
+
+/**
+ * Checks whether a directory's `manifest.json` declares Manifest vNext (`manifestVersion === 2`).
+ * Used by dual-track discovery so the LLQQNT v4 compat loader never warns/throws on vNext plugins.
+ */
+export function isVNextManifestObject(raw: unknown): boolean {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
+  const rec = raw as Record<string, unknown>;
+  return rec.manifestVersion === 2 && rec.manifest_version !== 4;
+}
+
+export function isVNextPluginDir(dir: string): boolean {
+  const manifestPath = join(dir, "manifest.json");
+  if (!existsSync(manifestPath)) return false;
+  try {
+    const raw = JSON.parse(readFileSync(manifestPath, "utf8")) as unknown;
+    return isVNextManifestObject(raw);
+  } catch {
+    return false;
+  }
+}
+
+export function validateConfigSchemaValue(
+  schema: Record<string, unknown> | undefined,
+  key: string,
+  value: unknown,
+): { ok: true } | { ok: false; error: string } {
+  if (!schema || !Object.prototype.hasOwnProperty.call(schema, key)) {
+    return { ok: true };
+  }
+  const rawField = schema[key];
+  if (!rawField || typeof rawField !== "object" || Array.isArray(rawField)) {
+    return { ok: true };
+  }
+  const field = rawField as Record<string, unknown>;
+  const type = typeof field.type === "string" ? field.type : undefined;
+  if (!type) return { ok: true };
+
+  switch (type) {
+    case "boolean":
+      if (typeof value !== "boolean") {
+        return { ok: false, error: `Config "${key}" must be a boolean` };
+      }
+      return { ok: true };
+    case "string":
+      if (typeof value !== "string") {
+        return { ok: false, error: `Config "${key}" must be a string` };
+      }
+      if (typeof field.minLength === "number" && value.length < field.minLength) {
+        return { ok: false, error: `Config "${key}" length must be >= ${field.minLength}` };
+      }
+      if (typeof field.maxLength === "number" && value.length > field.maxLength) {
+        return { ok: false, error: `Config "${key}" length must be <= ${field.maxLength}` };
+      }
+      if (typeof field.pattern === "string") {
+        try {
+          if (!new RegExp(field.pattern).test(value)) {
+            return { ok: false, error: `Config "${key}" does not match pattern ${field.pattern}` };
+          }
+        } catch {
+          // Ignore malformed schema pattern
+        }
+      }
+      return { ok: true };
+    case "number":
+      if (typeof value !== "number" || !Number.isFinite(value)) {
+        return { ok: false, error: `Config "${key}" must be a finite number` };
+      }
+      if (typeof field.minimum === "number" && value < field.minimum) {
+        return { ok: false, error: `Config "${key}" must be >= ${field.minimum}` };
+      }
+      if (typeof field.maximum === "number" && value > field.maximum) {
+        return { ok: false, error: `Config "${key}" must be <= ${field.maximum}` };
+      }
+      return { ok: true };
+    case "integer":
+      if (typeof value !== "number" || !Number.isInteger(value)) {
+        return { ok: false, error: `Config "${key}" must be an integer` };
+      }
+      if (typeof field.minimum === "number" && value < field.minimum) {
+        return { ok: false, error: `Config "${key}" must be >= ${field.minimum}` };
+      }
+      if (typeof field.maximum === "number" && value > field.maximum) {
+        return { ok: false, error: `Config "${key}" must be <= ${field.maximum}` };
+      }
+      return { ok: true };
+    case "enum":
+      if (Array.isArray(field.enum) && !field.enum.includes(value)) {
+        return { ok: false, error: `Config "${key}" must be one of: ${field.enum.join(", ")}` };
+      }
+      return { ok: true };
+    case "array":
+      if (!Array.isArray(value)) {
+        return { ok: false, error: `Config "${key}" must be an array` };
+      }
+      return { ok: true };
+    case "object":
+      if (!value || typeof value !== "object" || Array.isArray(value)) {
+        return { ok: false, error: `Config "${key}" must be an object` };
+      }
+      return { ok: true };
+    default:
+      return { ok: true };
+  }
+}
 
 export interface LiteLoaderConfigFile {
   enable_plugins?: boolean;
@@ -368,6 +532,7 @@ export function pathToLocalUrl(filePath: string): string {
 export function isSafePluginSlug(slug: string): boolean {
   if (!slug || typeof slug !== "string" || !SAFE_SLUG_RE.test(slug)) return false;
   if (
+    UNSAFE_PLUGIN_IDS.has(slug) ||
     slug === "." ||
     slug === ".." ||
     slug.includes("..") ||
@@ -944,13 +1109,39 @@ export function discoverCompatPlugins(options: {
     Array.isArray(llConfig.disabled_plugins) ? llConfig.disabled_plugins : [],
   );
 
-  const discovery = compatMod
+  const rawDiscovery = compatMod
     ? compatMod.discoverLiteLoaderPlugins(pluginsDir, dataDir, {
         platform: process.platform,
         disabledSlugs: disabledSet,
         virtualDependencies: new Set(["ipc_interceptor"]),
       })
     : { plugins: [] as CompatPluginRecord[], warnings: [] };
+
+  // Dual-track discovery: suppress v4 warnings for directories holding Manifest vNext (`manifestVersion === 2`).
+  const normalizeCmpDir = (p: string): string => {
+    const abs = resolve(p);
+    return process.platform === "win32" ? abs.toLowerCase() : abs;
+  };
+  const vnextDirSet = new Set<string>();
+  if (existsSync(pluginsDir)) {
+    try {
+      for (const entry of readdirSync(pluginsDir, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        const dir = join(pluginsDir, entry.name);
+        if (isVNextPluginDir(dir)) {
+          vnextDirSet.add(normalizeCmpDir(dir));
+        }
+      }
+    } catch {
+      // Non-fatal directory read error
+    }
+  }
+  const discovery = {
+    ...rawDiscovery,
+    warnings: rawDiscovery.warnings.filter(
+      (warn) => !vnextDirSet.has(normalizeCmpDir(warn.dir)),
+    ),
+  };
 
   const loggedWarningReasons = new Set<string>();
   for (const warn of discovery.warnings) {
@@ -1171,11 +1362,32 @@ export interface CompatLoaderBridgeOptions {
   getMilkyStatus: () => { loaded: boolean; version: string; actionsCount: number };
   addCleanup: (fn: () => void) => void;
   parseManifestV4?: (raw: unknown, sourcePath?: string) => CompatPluginRecord["manifest"];
+  getVNextPlugins?: () => SettingsVNextPluginEntry[];
+  getPermissionsSummary?: (
+    v4Plugins: readonly CompatPluginRecord[],
+  ) => SettingsPermissionsSummary;
+  onGrantPermissions?: (
+    id: string,
+    permissions: string[],
+    version?: string,
+  ) => Promise<{ ok: boolean; requiresRestart?: boolean; error?: string; record?: unknown }>;
+  onRevokePermissions?: (
+    id: string,
+    permissions?: string[],
+  ) => Promise<{ ok: boolean; requiresRestart?: boolean; error?: string; record?: unknown }>;
+  onSetPluginConfig?: (
+    id: string,
+    key: string,
+    value: unknown,
+  ) => Promise<{ ok: boolean; id?: string; key?: string; value?: unknown; config?: Record<string, unknown>; error?: string }>;
+  getMarketBridge?: () => MarketIpcBridge | undefined;
 }
 
 export interface CompatLoaderBridge {
   liteLoaderGlobal: Record<string, unknown>;
   installPluginFromFile(rawFilePath: string): PluginInstallResult;
+  setPluginDisabled(slug: string, disabled: boolean): boolean;
+  getDisabledSlugs(): Set<string>;
   registeredIpcHandlers: string[];
 }
 
@@ -1523,6 +1735,17 @@ export function installCompatLoaderBridge(
     return resolvedTarget;
   };
 
+  const getDisabledSlugs = (): Set<string> => {
+    const cfg = readJsonFile<LiteLoaderConfigFile>(llConfigPath, {
+      enable_plugins: true,
+      disabled_plugins: [],
+      deleting_plugins: {},
+    });
+    return new Set<string>(
+      Array.isArray(cfg.disabled_plugins) ? cfg.disabled_plugins : [],
+    );
+  };
+
   const buildSettingsPluginList = (perfSnapshot?: PerfSnapshot | null) => {
     const liveCfg = readJsonFile<LiteLoaderConfigFile>(llConfigPath, {
       enable_plugins: true,
@@ -1544,8 +1767,114 @@ export function installCompatLoaderBridge(
         if (key) perfBySlug.set(key, stat);
       }
     }
+
+    const vnextEntries = options.getVNextPlugins?.() ?? [];
+    const activeV4BySlug = new Map<string, CompatPluginRecord>();
+    for (const rec of discoveryPlugins) {
+      const skipped = isSkippedCompatPlugin(rec);
+      const isDisabled = skipped ? false : liveDisabled.has(rec.manifest.slug);
+      if (!skipped && !isDisabled && !rec.incompatible) {
+        activeV4BySlug.set(rec.manifest.slug, rec);
+      }
+    }
+    const activeVNextById = new Map<string, SettingsVNextPluginEntry>();
+    for (const vnext of vnextEntries) {
+      if (!liveDisabled.has(vnext.id)) {
+        activeVNextById.set(vnext.id, vnext);
+      }
+    }
+
+    // Compute active `replaces` conflicts between enabled vNext plugins and enabled v4/vNext plugins.
+    const conflicts: SettingsConflictSummary[] = [];
+    const conflictsByPluginId = new Map<string, Set<string>>();
+    const addConflictTag = (pluginKey: string, otherKey: string): void => {
+      let set = conflictsByPluginId.get(pluginKey);
+      if (!set) {
+        set = new Set<string>();
+        conflictsByPluginId.set(pluginKey, set);
+      }
+      set.add(otherKey);
+    };
+    for (const vnext of vnextEntries) {
+      if (liveDisabled.has(vnext.id)) continue;
+      if (!Array.isArray(vnext.replaces) || vnext.replaces.length === 0) continue;
+      for (const targetSlug of vnext.replaces) {
+        if (!targetSlug || targetSlug === vnext.id) continue;
+        const v4Hit = activeV4BySlug.get(targetSlug);
+        if (v4Hit) {
+          conflicts.push({
+            vnextId: vnext.id,
+            vnextName: vnext.name,
+            replacesSlug: v4Hit.manifest.slug,
+            replacesName: v4Hit.manifest.name,
+          });
+          addConflictTag(vnext.id, v4Hit.manifest.slug);
+          addConflictTag(v4Hit.manifest.slug, vnext.id);
+          continue;
+        }
+        const vnextHit = activeVNextById.get(targetSlug);
+        if (vnextHit) {
+          conflicts.push({
+            vnextId: vnext.id,
+            vnextName: vnext.name,
+            replacesSlug: vnextHit.id,
+            replacesName: vnextHit.name,
+          });
+          addConflictTag(vnext.id, vnextHit.id);
+          addConflictTag(vnextHit.id, vnext.id);
+        }
+      }
+    }
+
     const list: Array<Record<string, unknown>> = [];
     let hasIpcShimEntry = false;
+
+    for (const vnext of vnextEntries) {
+      const perfStat = perfBySlug.get(vnext.id);
+      const conflictList = conflictsByPluginId.get(vnext.id);
+      const normalizedAuthors = vnext.author
+        ? typeof vnext.author === "string"
+          ? [{ name: vnext.author }]
+          : [{ name: vnext.author.name, ...(vnext.author.url ? { link: vnext.author.url } : {}) }]
+        : undefined;
+      list.push({
+        slug: vnext.id,
+        id: vnext.id,
+        name: vnext.name,
+        version: vnext.version,
+        type: vnext.category ?? "extension",
+        description: vnext.description ?? "",
+        disabled: liveDisabled.has(vnext.id),
+        incompatible: false,
+        replacedByShim: false,
+        virtual: false,
+        pendingDelete: Object.prototype.hasOwnProperty.call(liveDeleting, vnext.id),
+        pluginPath: vnext.pluginPath,
+        pluginFormat: "vnext" as const,
+        permissionTier: vnext.permissionTier,
+        permissionStatus: vnext.permissionStatus,
+        ...(vnext.requestedPermissions ? { requestedPermissions: [...vnext.requestedPermissions] } : {}),
+        ...(vnext.grantedPermissions ? { grantedPermissions: [...vnext.grantedPermissions] } : {}),
+        ...(vnext.missingPermissions ? { missingPermissions: [...vnext.missingPermissions] } : {}),
+        ...(vnext.addedPermissions ? { addedPermissions: [...vnext.addedPermissions] } : {}),
+        ...(vnext.replaces && vnext.replaces.length > 0 ? { replaces: [...vnext.replaces] } : {}),
+        ...(conflictList && conflictList.size > 0 ? { conflicts: [...conflictList] } : {}),
+        ...(vnext.category ? { category: vnext.category } : {}),
+        ...(vnext.configSchema ? { configSchema: vnext.configSchema } : {}),
+        ...(vnext.configValues ? { configValues: vnext.configValues } : {}),
+        ...(normalizedAuthors ? { authors: normalizedAuthors } : {}),
+        ...(vnext.thumb ? { thumb: vnext.thumb } : {}),
+        ...(vnext.error ? { error: vnext.error } : {}),
+        ...(perfStat
+          ? {
+              slowCalls: perfStat.slowCalls,
+              consecutiveSlowCalls: perfStat.consecutiveSlowCalls,
+              throttled: perfStat.throttled,
+              avgMs: perfStat.avgMs,
+            }
+          : {}),
+      });
+    }
 
     for (const rec of discoveryPlugins) {
       const skipped = isSkippedCompatPlugin(rec);
@@ -1564,6 +1893,7 @@ export function installCompatLoaderBridge(
         }
       }
       const perfStat = perfBySlug.get(rec.manifest.slug);
+      const conflictList = conflictsByPluginId.get(rec.manifest.slug);
       list.push({
         slug: rec.manifest.slug,
         name: rec.manifest.name,
@@ -1579,6 +1909,10 @@ export function installCompatLoaderBridge(
           rec.manifest.slug,
         ),
         pluginPath: rec.path.plugin,
+        pluginFormat: "v4" as const,
+        permissionTier: "safe" as const,
+        permissionStatus: "approved" as const,
+        ...(conflictList && conflictList.size > 0 ? { conflicts: [...conflictList] } : {}),
         ...(rec.manifest.authors ? { authors: rec.manifest.authors } : {}),
         ...(rec.manifest.repository ? { repository: rec.manifest.repository } : {}),
         ...(rec.manifest.dependencies ? { dependencies: rec.manifest.dependencies } : {}),
@@ -1607,12 +1941,16 @@ export function installCompatLoaderBridge(
         virtual: true,
         pendingDelete: false,
         pluginPath: profile.root,
+        pluginFormat: "v4" as const,
+        permissionTier: "safe" as const,
+        permissionStatus: "approved" as const,
       });
     }
 
     return {
       enablePlugins: liveCfg.enable_plugins !== false,
       plugins: list,
+      conflicts,
     };
   };
 
@@ -1886,11 +2224,16 @@ export function installCompatLoaderBridge(
     // NOTE: `y7nt:settings:getState` MUST NEVER include the raw Bearer token.
     addHandle("y7nt:settings:getState", () => {
       const perfSnapshot = options.getPerfSnapshot?.() ?? null;
-      const { enablePlugins: liveEnable, plugins } = buildSettingsPluginList(perfSnapshot);
+      const { enablePlugins: liveEnable, plugins, conflicts } =
+        buildSettingsPluginList(perfSnapshot);
       const flags = runtimeState.getFlags();
       const snapshot = runtimeState.getSnapshot();
       const milky = getMilkyStatus();
       const activeConfig = currentUserConfig ?? DEFAULT_USER_CONFIG;
+      const permissions = options.getPermissionsSummary?.(discoveryPlugins) ?? {
+        kernelGrantsActive: false,
+        grants: [],
+      };
       return {
         y7ntVersion: Y7NT_VERSION,
         mode,
@@ -1928,6 +2271,8 @@ export function installCompatLoaderBridge(
         milkyActionsCount: milky.actionsCount,
         enablePlugins: liveEnable,
         plugins,
+        permissions,
+        conflicts,
       };
     });
     addHandle("y7nt:settings:updateConfig", async (_ev, patch) => {
@@ -1976,6 +2321,122 @@ export function installCompatLoaderBridge(
     addHandle("y7nt:settings:deletePlugin", (_ev, slug, deleteData) =>
       queueDeletePlugin(String(slug ?? ""), Boolean(deleteData), false),
     );
+    addHandle("y7nt:settings:grantPermissions", async (_ev, id, permissions, version) => {
+      const safeId = typeof id === "string" ? id.trim() : "";
+      if (!isSafePluginSlug(safeId)) {
+        return { ok: false, error: "Invalid plugin id" };
+      }
+      if (!Array.isArray(permissions) || permissions.some((p) => typeof p !== "string" || p.trim().length === 0)) {
+        return { ok: false, error: "Invalid permissions array" };
+      }
+      const cleanPerms = permissions.map((p) => p.trim());
+      const cleanVersion = typeof version === "string" && version.trim().length > 0 ? version.trim() : undefined;
+      if (!options.onGrantPermissions) {
+        return { ok: false, error: "Permission manager unavailable" };
+      }
+      try {
+        return await options.onGrantPermissions(safeId, cleanPerms, cleanVersion);
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    });
+    addHandle("y7nt:settings:revokePermissions", async (_ev, id, permissions) => {
+      const safeId = typeof id === "string" ? id.trim() : "";
+      if (!isSafePluginSlug(safeId)) {
+        return { ok: false, error: "Invalid plugin id" };
+      }
+      let cleanPerms: string[] | undefined;
+      if (permissions !== undefined) {
+        if (!Array.isArray(permissions) || permissions.some((p) => typeof p !== "string" || p.trim().length === 0)) {
+          return { ok: false, error: "Invalid permissions array" };
+        }
+        cleanPerms = permissions.map((p) => p.trim());
+      }
+      if (!options.onRevokePermissions) {
+        return { ok: false, error: "Permission manager unavailable" };
+      }
+      try {
+        return await options.onRevokePermissions(safeId, cleanPerms);
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    });
+    addHandle("y7nt:settings:setPluginConfig", async (_ev, id, key, value) => {
+      const safeId = typeof id === "string" ? id.trim() : "";
+      if (!isSafePluginSlug(safeId)) {
+        return { ok: false, error: "Invalid plugin id" };
+      }
+      const safeKey = typeof key === "string" ? key.trim() : "";
+      if (!safeKey || UNSAFE_PLUGIN_IDS.has(safeKey)) {
+        return { ok: false, error: "Invalid config key" };
+      }
+      if (!options.onSetPluginConfig) {
+        return { ok: false, error: "Plugin config handler unavailable" };
+      }
+      try {
+        return await options.onSetPluginConfig(safeId, safeKey, value);
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    });
+    addHandle("y7nt:settings:disableConflicts", (_ev, vnextId) => {
+      const safeId = typeof vnextId === "string" ? vnextId.trim() : "";
+      if (!isSafePluginSlug(safeId)) {
+        return { ok: false, error: "Invalid plugin id" };
+      }
+      const { conflicts } = buildSettingsPluginList();
+      const matching = conflicts.filter((c) => c.vnextId === safeId);
+      const disabled: string[] = [];
+      for (const conflict of matching) {
+        if (!isSafePluginSlug(conflict.replacesSlug)) continue;
+        if (setPluginDisabled(conflict.replacesSlug, true)) {
+          disabled.push(conflict.replacesSlug);
+        }
+      }
+      return {
+        ok: true,
+        vnextId: safeId,
+        disabled,
+        requiresRestart: disabled.length > 0,
+      };
+    });
+
+    const callMarket = async (
+      fn: (bridge: MarketIpcBridge) => Promise<unknown> | unknown,
+    ): Promise<unknown> => {
+      let bridge: MarketIpcBridge | undefined;
+      try {
+        bridge = options.getMarketBridge?.();
+      } catch {
+        bridge = undefined;
+      }
+      if (!bridge) {
+        return { ok: false, error: "market-unavailable" };
+      }
+      try {
+        return await fn(bridge);
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    };
+    addHandle("y7nt:market:list", (_ev, opts) =>
+      callMarket((m) => m.list(opts)),
+    );
+    addHandle("y7nt:market:refresh", (_ev, opts) =>
+      callMarket((m) => m.refresh(opts)),
+    );
+    addHandle("y7nt:market:install", (_ev, id, opts) =>
+      callMarket((m) => m.install(id, opts)),
+    );
+    addHandle("y7nt:market:checkUpdates", (_ev, opts) =>
+      callMarket((m) => m.checkUpdates(opts)),
+    );
+    addHandle("y7nt:market:getSettings", () =>
+      callMarket((m) => m.getSettings()),
+    );
+    addHandle("y7nt:market:setSettings", (_ev, patch) =>
+      callMarket((m) => m.setSettings(patch)),
+    );
   }
 
   addCleanup(() => {
@@ -1987,6 +2448,8 @@ export function installCompatLoaderBridge(
   return {
     liteLoaderGlobal,
     installPluginFromFile,
+    setPluginDisabled,
+    getDisabledSlugs,
     registeredIpcHandlers,
   };
 }

@@ -347,9 +347,15 @@ function auditSinglePlugin(
       } else {
         const raw = parsed as Record<string, unknown>;
         manifestVersion =
-          typeof raw.manifest_version === "number" ? raw.manifest_version : null;
+          typeof raw.manifestVersion === "number"
+            ? raw.manifestVersion
+            : typeof raw.manifest_version === "number"
+              ? raw.manifest_version
+              : null;
 
-        if (typeof raw.slug === "string" && raw.slug.trim()) {
+        if (manifestVersion === 2 && typeof raw.id === "string" && raw.id.trim()) {
+          slug = raw.id.trim();
+        } else if (typeof raw.slug === "string" && raw.slug.trim()) {
           slug = raw.slug.trim();
         } else if (typeof raw.id === "string" && raw.id.trim()) {
           slug = raw.id.trim();
@@ -398,7 +404,7 @@ function auditSinglePlugin(
           type = raw.type.trim();
         }
 
-        if (manifestVersion === 4) {
+        if (manifestVersion === 4 || manifestVersion === 2) {
           manifestValid =
             isSafePluginSlug(slug) &&
             typeof raw.name === "string" &&
@@ -411,8 +417,8 @@ function auditSinglePlugin(
             severity: "warn",
             message:
               manifestVersion === null
-                ? 'manifest.json is missing "manifest_version": 4.'
-                : `manifest_version is ${manifestVersion} (expected 4).`,
+                ? 'manifest.json is missing "manifest_version": 4 (or "manifestVersion": 2).'
+                : `manifest_version is ${manifestVersion} (expected 4 or manifestVersion 2).`,
           });
         }
 

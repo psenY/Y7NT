@@ -6,8 +6,8 @@
  *   - zero external dependencies, CDNs, or web fonts
  *   - zero runtime timers, XHR, or synchronous IPC
  *
- * Consumed by `settings-ui.ts` to render the adaptive light/dark 2-page
- * QQNT Settings UI (`Y7NT 信息` + `插件管理`).
+ * Consumed by `settings-ui.ts` to render the adaptive light/dark 3-page
+ * QQNT Settings UI (`Y7NT 信息` + `插件管理` + `插件商店`).
  */
 
 /** Compact geometric Y7 mark for left-nav and masthead. */
@@ -24,6 +24,12 @@ export const Y7NT_PLUGINS_ICON_SVG =
   '<rect x="13.5" y="3.5" width="7" height="7" rx="2" stroke="currentColor" stroke-width="1.6"/>' +
   '<rect x="3.5" y="13.5" width="7" height="7" rx="2" stroke="currentColor" stroke-width="1.6"/>' +
   '<path d="M17 13.5v7M13.5 17h7" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>' +
+  "</svg>";
+
+/** Store / marketplace icon for the `插件商店` left-nav entry. */
+export const Y7NT_STORE_SVG =
+  '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" aria-hidden="true">' +
+  '<path d="M4 9.5L5.6 4.5h12.8L20 9.5M4 9.5h16M4 9.5v9a1.5 1.5 0 001.5 1.5h13a1.5 1.5 0 001.5-1.5v-9M9.5 20v-5.5h5V20" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>' +
   "</svg>";
 
 /** Default fallback icon for plugins without a custom thumbnail. */
@@ -139,9 +145,8 @@ export const Y7NT_CHECK_SVG =
   "</svg>";
 
 /**
- * Compact, native QQNT adaptive stylesheet for both Y7NT Settings pages
- * (`data-slug="y7nt"` and `data-slug="y7nt-plugins"`).
- * 13.5 KB raw / 3.4 KB gzipped (lazy-loaded only in Settings window).
+ * Compact, native QQNT adaptive stylesheet for all 3 Y7NT Settings pages
+ * (`data-slug="y7nt"`, `data-slug="y7nt-plugins"`, `data-slug="y7nt-market"`).
  */
 export const SETTINGS_UI_PANEL_CSS = [
   '.setting-tab,.y7nt-panel,.y7nt-section,.y7nt-hero,.y7nt-masthead,.y7nt-telemetry-cell,.y7nt-perf-tile,.y7nt-meta-list,.y7nt-policy-list,.y7nt-policy-text,.y7nt-plugins-header-main,.y7nt-plugin-list,.y7nt-plugin-main,.y7nt-modal-body{display:flex;flex-direction:column}',
@@ -254,6 +259,22 @@ export const SETTINGS_UI_PANEL_CSS = [
   '.y7nt-modal-target code{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:11px;opacity:.82}',
   '.y7nt-modal-row{display:flex;align-items:center;justify-content:space-between;gap:12px}.y7nt-modal-row.is-armed{background:rgba(208,48,80,.09);border-color:rgba(208,48,80,.3)}',
   '.y7nt-modal-actions{display:flex;align-items:center;justify-content:flex-end;gap:8px;margin-top:4px}',
+  '.y7nt-perm-list,.y7nt-cfg-wrap{display:flex;flex-direction:column;gap:6px}',
+  '.y7nt-perm-item{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;padding:8px 10px;border-radius:7px;background:var(--si);border:1px solid var(--bd);font-size:12px}',
+  '.y7nt-perm-check{display:flex;align-items:flex-start;gap:8px;padding:9px 11px;border-radius:8px;font-size:12px;line-height:1.45;background:rgba(208,48,80,.08);border:1px solid var(--dgb);cursor:pointer}',
+  '.y7nt-perm-check input{margin-top:2px;flex-shrink:0}',
+  '.y7nt-ledger-row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 16px;border-bottom:1px solid var(--bd)}.y7nt-ledger-row:last-child{border-bottom:0}',
+  '.y7nt-ledger-main{display:flex;flex-direction:column;gap:4px;min-width:0}',
+  '.y7nt-cfg-wrap{margin-top:8px;padding:10px 12px;border-radius:8px;background:var(--si);border:1px solid var(--bd)}',
+  '.y7nt-cfg-row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:5px 0;font-size:12px}',
+  '.y7nt-cfg-input,.y7nt-cfg-select,.y7nt-market-input{height:26px;padding:0 8px;border-radius:6px;border:1px solid var(--bd);background:var(--s);color:var(--i);font:inherit;font-size:12px;outline:none;min-width:150px}',
+  '.y7nt-cfg-input:focus,.y7nt-cfg-select:focus,.y7nt-market-input:focus{border-color:var(--b)}',
+  '.y7nt-market-settings{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;padding:10px 14px}',
+  '.y7nt-market-mirror{display:flex;flex:1 1 260px;align-items:center;gap:6px;min-width:220px}',
+  '.y7nt-market-mirror .y7nt-market-input{flex:1;min-width:120px}',
+  '.y7nt-src-tabs{display:inline-flex;gap:2px;padding:2px;border-radius:8px;background:var(--si);border:1px solid var(--bd)}',
+  '.y7nt-plugin-card-col{flex-direction:column;align-items:stretch;gap:8px}',
+  '.y7nt-plugin-card-top{display:flex;align-items:flex-start;gap:12px;width:100%}',
   '@media (max-width:600px){.y7nt-telemetry-grid,.y7nt-perf-grid{grid-template-columns:1fr}.y7nt-telemetry-cell:nth-child(odd){border-right:0}.y7nt-telemetry-cell:nth-last-child(2){border-bottom:1px solid var(--bd)}.y7nt-plugins-header-cta{align-items:flex-start}.y7nt-search-box{max-width:none}}',
   '@media (prefers-reduced-motion:reduce){.y7nt-panel *,.y7nt-panel *::before,.y7nt-panel *::after{transition:none!important;animation:none!important}.y7nt-plugin-card:hover{transform:none}}',
 ].join("");

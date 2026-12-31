@@ -11,7 +11,7 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import {
   cpSync,
   existsSync,
@@ -27,8 +27,24 @@ import {
 } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { resolveProfile } from "@y7nt/core/boot";
+import {
+  classifyManifestTier,
+  countActivePermissionGrants,
+  evaluateManifestPermissions,
+  getRequiredApprovalPermissions,
+  readPermissionsStore,
+  type PermissionApprovalStatus,
+  type PermissionGrantSummary,
+  type PermissionTier,
+} from "./permissions";
 
 const SAFE_SLUG_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
+const SAFE_OFFICIAL_ID_RE = /^[a-z0-9][a-z0-9._-]{0,127}$/;
+const DEFAULT_OFFICIAL_REGISTRY_URL =
+  "https://raw.githubusercontent.com/psenY/Y7NT-Plugins/main/registry.json";
+const MAX_DOWNLOAD_BYTES = 64 * 1024 * 1024; // 64 MiB
+const MAX_REDIRECTS = 5;
+const DOWNLOAD_TIMEOUT_MS = 30_000;
 const MAX_ZIP_ENTRIES = 5000;
 const MAX_ZIP_UNCOMPRESSED_BYTES = 256 * 1024 * 1024; // 256 MiB
 const UNZIP_ZL_ENTRY_RE =
@@ -46,6 +62,7 @@ export interface PluginListEntry {
   name: string;
   version: string;
   type: string;
+  pluginFormat: "vnext" | "v4" | "unknown";
   description: string;
   authors: string[];
   repository?: string;
@@ -53,6 +70,13 @@ export interface PluginListEntry {
   disabled: boolean;
   pendingDelete: boolean;
   valid: boolean;
+  permissionTier?: PermissionTier;
+  permissionStatus?: PermissionApprovalStatus;
+  grantedPermissions?: string[];
+  missingPermissions?: string[];
+  replaces?: string[];
+  category?: string;
+  securityProfile?: "safe" | "bot";
   error?: string;
   dir: string;
 }
@@ -62,6 +86,7 @@ export interface PluginListResult {
   pluginsDir: string;
   configPath: string;
   enablePlugins: boolean;
+  grants: PermissionGrantSummary;
   plugins: PluginListEntry[];
 }
 
@@ -82,6 +107,20 @@ export interface PluginInstallResult {
   destDir: string;
   replaced: boolean;
   restartRequired: true;
+  source?: "local" | "official";
+  sha256?: string;
+  pluginFormat?: "vnext" | "v4" | "unknown";
+  permissionTier?: PermissionTier;
+  requiredPermissions?: string[];
+  permissionReminder?: string;
+}
+
+export interface OfficialInstallOptions {
+  profile?: string;
+  env?: Readonly<Record<string, string | undefined>>;
+  mirror?: string;
+  registry?: string;
+  allowInsecureHttp?: boolean;
 }
 
 export interface PluginRemoveResult {
@@ -256,6 +295,7 @@ export function listPlugins(options: {
   const cfg = readLiteLoaderConfig(configPath);
   const disabledSet = new Set<string>(cfg.disabled_plugins ?? []);
   const deletingObj = cfg.deleting_plugins ?? {};
+  const permStore = readPermissionsStore(profile.root);
   const plugins: PluginListEntry[] = [];
 
   if (existsSync(profile.plugins)) {
@@ -280,6 +320,7 @@ export function listPlugins(options: {
               name,
               version: "0.0.0",
               type: "unknown",
+              pluginFormat: "unknown",
               description: "",
               authors: [],
               dependencies: [],
@@ -307,6 +348,7 @@ export function listPlugins(options: {
           name,
           version: "0.0.0",
           type: "unknown",
+          pluginFormat: "unknown",
           description: "",
           authors: [],
           dependencies: [],
@@ -321,17 +363,33 @@ export function listPlugins(options: {
 
       try {
         const raw = JSON.parse(readFileSync(manifestPath, "utf8")) as Record<string, unknown>;
+        const pluginFormat: "vnext" | "v4" | "unknown" =
+          raw.manifestVersion === 2
+            ? "vnext"
+            : raw.manifest_version === 4
+              ? "v4"
+              : "unknown";
         const slug =
-          typeof raw.slug === "string" && raw.slug.trim()
-            ? raw.slug.trim()
-            : typeof raw.id === "string" && raw.id.trim()
-              ? raw.id.trim()
-              : name;
+          pluginFormat === "vnext" && typeof raw.id === "string" && raw.id.trim()
+            ? raw.id.trim()
+            : typeof raw.slug === "string" && raw.slug.trim()
+              ? raw.slug.trim()
+              : typeof raw.id === "string" && raw.id.trim()
+                ? raw.id.trim()
+                : name;
+        const permEval =
+          pluginFormat === "vnext"
+            ? evaluateManifestPermissions(slug, raw, permStore)
+            : undefined;
+        const replaces = Array.isArray(raw.replaces)
+          ? raw.replaces.filter((r): r is string => typeof r === "string" && r.trim().length > 0)
+          : undefined;
         plugins.push({
           slug,
           name: typeof raw.name === "string" && raw.name.trim() ? raw.name.trim() : slug,
           version: typeof raw.version === "string" && raw.version.trim() ? raw.version.trim() : "0.0.0",
           type: typeof raw.type === "string" && raw.type.trim() ? raw.type.trim() : "extension",
+          pluginFormat,
           description: typeof raw.description === "string" ? raw.description : "",
           authors: normalizeAuthors(raw.authors ?? raw.author),
           repository: normalizeRepository(raw.repository),
@@ -339,6 +397,21 @@ export function listPlugins(options: {
           disabled: disabledSet.has(slug),
           pendingDelete: Object.prototype.hasOwnProperty.call(deletingObj, slug),
           valid: isSafePluginSlug(slug),
+          ...(permEval
+            ? {
+                permissionTier: permEval.tier,
+                permissionStatus: permEval.status,
+                grantedPermissions: permEval.granted,
+                missingPermissions: permEval.missing,
+              }
+            : {}),
+          ...(replaces && replaces.length > 0 ? { replaces } : {}),
+          ...(typeof raw.category === "string" && raw.category.trim()
+            ? { category: raw.category.trim() }
+            : {}),
+          ...(raw.securityProfile === "bot" || raw.securityProfile === "safe"
+            ? { securityProfile: raw.securityProfile }
+            : {}),
           ...(isSafePluginSlug(slug) ? {} : { error: `Unsafe slug "${slug}"` }),
           dir,
         });
@@ -348,6 +421,7 @@ export function listPlugins(options: {
           name,
           version: "0.0.0",
           type: "unknown",
+          pluginFormat: "unknown",
           description: "",
           authors: [],
           dependencies: [],
@@ -361,11 +435,17 @@ export function listPlugins(options: {
     }
   }
 
+  const enabledIds = new Set(
+    plugins.filter((p) => !p.disabled && !p.pendingDelete && p.valid).map((p) => p.slug),
+  );
+  const grants = countActivePermissionGrants(profile.root, enabledIds);
+
   return {
     profile: profile.root,
     pluginsDir: profile.plugins,
     configPath,
     enablePlugins: cfg.enable_plugins !== false,
+    grants,
     plugins,
   };
 }
@@ -607,25 +687,249 @@ function safeExtractZipToDir(zipPath: string, destDir: string): void {
   }
 }
 
-function findManifestRootDir(extractedRoot: string): string | undefined {
+function findManifestRootDir(extractedRoot: string, maxDepth = 2): string | undefined {
   if (existsSync(join(extractedRoot, "manifest.json"))) return extractedRoot;
+  if (maxDepth <= 0) return undefined;
   let entries: string[];
   try {
-    entries = readdirSync(extractedRoot);
+    entries = readdirSync(extractedRoot).filter((n) => n !== "__MACOSX").sort();
   } catch {
     return undefined;
   }
   for (const name of entries) {
     const child = join(extractedRoot, name);
     try {
-      if (statSync(child).isDirectory() && existsSync(join(child, "manifest.json"))) {
-        return child;
+      if (statSync(child).isDirectory()) {
+        const found = findManifestRootDir(child, maxDepth - 1);
+        if (found) return found;
       }
     } catch {
       // Skip unreadable entry
     }
   }
   return undefined;
+}
+
+function isLoopbackHost(hostname: string): boolean {
+  const h = hostname.toLowerCase();
+  return h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]";
+}
+
+export function applyMirrorPrefix(rawUrl: string, mirrorPrefix?: string): string {
+  const url = String(rawUrl ?? "").trim();
+  const parsed = new URL(url);
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    throw new Error(`Unsupported URL scheme: ${parsed.protocol}`);
+  }
+  const prefix = typeof mirrorPrefix === "string" ? mirrorPrefix.trim() : "";
+  if (!prefix || isLoopbackHost(parsed.hostname)) {
+    return url;
+  }
+  const parsedPrefix = new URL(prefix);
+  if (parsedPrefix.protocol !== "https:" && parsedPrefix.protocol !== "http:") {
+    throw new Error(`Unsupported mirror prefix scheme: ${parsedPrefix.protocol}`);
+  }
+  if (
+    parsed.hostname === "github.com" ||
+    parsed.hostname === "raw.githubusercontent.com"
+  ) {
+    const cleanPrefix = prefix.endsWith("/") ? prefix : `${prefix}/`;
+    return `${cleanPrefix}${url}`;
+  }
+  return url;
+}
+
+async function fetchWithSafety(
+  initialUrl: string,
+  options: { allowInsecureHttp?: boolean; maxBytes: number; timeoutMs?: number },
+): Promise<Buffer> {
+  let currentUrl = initialUrl;
+  const timeoutMs = options.timeoutMs ?? DOWNLOAD_TIMEOUT_MS;
+  for (let redirects = 0; redirects <= MAX_REDIRECTS; redirects++) {
+    const parsed = new URL(currentUrl);
+    if (parsed.protocol === "http:") {
+      if (!isLoopbackHost(parsed.hostname) && !options.allowInsecureHttp) {
+        throw new Error(`Refusing insecure HTTP download outside loopback: ${currentUrl}`);
+      }
+    } else if (parsed.protocol !== "https:") {
+      throw new Error(`Unsupported URL scheme: ${parsed.protocol}`);
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    timer.unref?.();
+    let res: Response;
+    try {
+      res = await fetch(currentUrl, { redirect: "manual", signal: controller.signal });
+    } finally {
+      clearTimeout(timer);
+    }
+
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get("location");
+      if (!location) {
+        throw new Error(`Redirect response (${res.status}) missing Location header`);
+      }
+      if (redirects === MAX_REDIRECTS) {
+        throw new Error(`Exceeded maximum redirects (${MAX_REDIRECTS})`);
+      }
+      currentUrl = new URL(location, currentUrl).toString();
+      continue;
+    }
+
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status} downloading ${currentUrl}`);
+    }
+
+    const contentLength = Number(res.headers.get("content-length") ?? "0");
+    if (Number.isFinite(contentLength) && contentLength > options.maxBytes) {
+      throw new Error(`Download exceeds size cap (${options.maxBytes} bytes)`);
+    }
+
+    const reader = res.body?.getReader();
+    if (!reader) {
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (buf.byteLength > options.maxBytes) {
+        throw new Error(`Download exceeds size cap (${options.maxBytes} bytes)`);
+      }
+      return buf;
+    }
+
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          total += value.byteLength;
+          if (total > options.maxBytes) {
+            await reader.cancel().catch(() => {});
+            throw new Error(`Download exceeds size cap (${options.maxBytes} bytes)`);
+          }
+          chunks.push(value);
+        }
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    return Buffer.concat(chunks, total);
+  }
+  throw new Error(`Exceeded maximum redirects (${MAX_REDIRECTS})`);
+}
+
+function buildPermissionReminder(
+  id: string,
+  manifest: Readonly<Record<string, unknown>>,
+): {
+  pluginFormat: "vnext" | "v4" | "unknown";
+  permissionTier?: PermissionTier;
+  requiredPermissions?: string[];
+  permissionReminder?: string;
+} {
+  const pluginFormat: "vnext" | "v4" | "unknown" =
+    manifest.manifestVersion === 2
+      ? "vnext"
+      : manifest.manifest_version === 4
+        ? "v4"
+        : "unknown";
+  if (pluginFormat !== "vnext") {
+    return { pluginFormat };
+  }
+  const tier = classifyManifestTier(manifest);
+  const required = getRequiredApprovalPermissions(manifest);
+  if (tier === "safe" || required.length === 0) {
+    return { pluginFormat, permissionTier: "safe", requiredPermissions: [] };
+  }
+  const tierText = tier === "kernel" ? "Tier 2 KERNEL" : "Tier 1 ELEVATED";
+  return {
+    pluginFormat,
+    permissionTier: tier,
+    requiredPermissions: required,
+    permissionReminder: `Permission approval required (${tierText}: ${required.join(", ")}). Approve in Settings UI or run: y7nt plugin grant ${id} --all`,
+  };
+}
+
+export async function installOfficialPlugin(
+  spec: string,
+  options: OfficialInstallOptions = {},
+): Promise<PluginInstallResult> {
+  const trimmed = String(spec ?? "").trim();
+  const id = trimmed.startsWith("official/") ? trimmed.slice("official/".length) : trimmed;
+  if (!SAFE_OFFICIAL_ID_RE.test(id) || id.includes("..") || id.includes("/") || id.includes("\\")) {
+    throw new Error(`Invalid official plugin id "${spec}". Expected official/<id> matching [a-z0-9][a-z0-9._-]{0,127}.`);
+  }
+
+  const profile = resolveProfile({
+    env: options.env ?? process.env,
+    overrideRoot: options.profile,
+  });
+
+  const registryUrl = applyMirrorPrefix(
+    options.registry?.trim() || DEFAULT_OFFICIAL_REGISTRY_URL,
+    options.mirror,
+  );
+  const registryBuf = await fetchWithSafety(registryUrl, {
+    allowInsecureHttp: options.allowInsecureHttp,
+    maxBytes: 8 * 1024 * 1024,
+  });
+  let registryObj: { plugins?: unknown };
+  try {
+    registryObj = JSON.parse(registryBuf.toString("utf8")) as { plugins?: unknown };
+  } catch (err) {
+    throw new Error(`Invalid official registry JSON: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  const list = Array.isArray(registryObj.plugins) ? registryObj.plugins : [];
+  const entry = list.find(
+    (item): item is Record<string, unknown> =>
+      Boolean(item && typeof item === "object" && (item as { id?: unknown }).id === id),
+  );
+  if (!entry) {
+    throw new Error(`Official plugin "${id}" not found in registry ${registryUrl}`);
+  }
+  const expectedSha256 =
+    typeof entry.sha256 === "string" ? entry.sha256.trim().toLowerCase() : "";
+  if (!/^[a-f0-9]{64}$/.test(expectedSha256)) {
+    throw new Error(`Official plugin "${id}" is missing a valid SHA-256 digest (fail-closed)`);
+  }
+  const rawZipUrl = typeof entry.zipUrl === "string" ? entry.zipUrl.trim() : "";
+  if (!rawZipUrl) {
+    throw new Error(`Official plugin "${id}" is missing zipUrl in registry`);
+  }
+  const zipUrl = applyMirrorPrefix(rawZipUrl, options.mirror);
+  const zipBuf = await fetchWithSafety(zipUrl, {
+    allowInsecureHttp: options.allowInsecureHttp,
+    maxBytes: MAX_DOWNLOAD_BYTES,
+  });
+  const actualSha256 = createHash("sha256").update(zipBuf).digest("hex");
+  if (actualSha256 !== expectedSha256) {
+    throw new Error(
+      `SHA-256 verification failed for "${id}": expected ${expectedSha256}, got ${actualSha256}`,
+    );
+  }
+
+  let tempZipPath: string | undefined;
+  try {
+    mkdirSync(profile.cache, { recursive: true });
+    tempZipPath = join(
+      profile.cache,
+      `cli-official-${id}-${process.pid}-${randomBytes(6).toString("hex")}.zip`,
+    );
+    writeFileSync(tempZipPath, zipBuf);
+    const localRes = installPlugin(tempZipPath, {
+      profile: profile.root,
+      env: options.env,
+    });
+    return {
+      ...localRes,
+      source: "official",
+      sha256: actualSha256,
+    };
+  } finally {
+    if (tempZipPath && existsSync(tempZipPath)) {
+      rmSync(tempZipPath, { force: true });
+    }
+  }
 }
 
 export function installPlugin(
@@ -677,19 +981,17 @@ export function installPlugin(
     if (!existsSync(manifestPath)) {
       throw new Error(`manifest.json not found in ${sourceRoot}`);
     }
-    const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as {
-      slug?: unknown;
-      id?: unknown;
-      name?: unknown;
-      version?: unknown;
-    };
+    const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as Record<string, unknown>;
     const rawSlug =
-      typeof manifest.slug === "string" && manifest.slug.trim()
-        ? manifest.slug.trim()
-        : typeof manifest.id === "string" && manifest.id.trim()
-          ? manifest.id.trim()
-          : "";
+      manifest.manifestVersion === 2 && typeof manifest.id === "string" && manifest.id.trim()
+        ? manifest.id.trim()
+        : typeof manifest.slug === "string" && manifest.slug.trim()
+          ? manifest.slug.trim()
+          : typeof manifest.id === "string" && manifest.id.trim()
+            ? manifest.id.trim()
+            : "";
     const slug = assertSafeSlug(rawSlug);
+    const permMeta = buildPermissionReminder(slug, manifest);
 
     mkdirSync(profile.plugins, { recursive: true });
     const destDir = resolve(profile.plugins, slug);
@@ -729,6 +1031,8 @@ export function installPlugin(
       destDir,
       replaced,
       restartRequired: true,
+      source: "local",
+      ...permMeta,
     };
   } finally {
     if (tempExtractDir && existsSync(tempExtractDir)) {
@@ -810,10 +1114,16 @@ export function removePlugin(
 }
 
 export function formatPluginList(result: PluginListResult): string {
+  const vnextCount = result.plugins.filter((p) => p.pluginFormat === "vnext").length;
+  const v4Count = result.plugins.filter((p) => p.pluginFormat === "v4").length;
   const lines = [
-    `Y7NT Plugins (${result.plugins.length})`,
+    `Y7NT Plugins (${result.plugins.length} — ${vnextCount} vNext, ${v4Count} v4)`,
     `Profile: ${result.profile}`,
     `Dir    : ${result.pluginsDir}`,
+    `Grants : ${result.grants.elevatedGrants} elevated, ${result.grants.kernelGrants} kernel` +
+      (result.grants.kernelGrantIds.length > 0
+        ? ` (${result.grants.kernelGrantIds.join(", ")})`
+        : ""),
   ];
   if (result.plugins.length === 0) {
     lines.push("  (no plugins installed)");
@@ -821,10 +1131,18 @@ export function formatPluginList(result: PluginListResult): string {
   }
   for (const p of result.plugins) {
     const flags: string[] = [];
+    if (p.pluginFormat === "vnext") flags.push("vNext");
+    else if (p.pluginFormat === "v4") flags.push("v4");
     if (!p.valid) flags.push("INVALID");
     if (p.pendingDelete) flags.push("pending-delete");
     else if (p.disabled) flags.push("disabled");
     else flags.push("enabled");
+    if (p.pluginFormat === "vnext" && p.permissionTier) {
+      flags.push(`tier:${p.permissionTier}`);
+      if (p.permissionStatus && p.permissionStatus !== "approved") {
+        flags.push(p.permissionStatus);
+      }
+    }
     lines.push(
       `  - ${p.slug} (${p.name} v${p.version}, ${p.type}) [${flags.join(", ")}]` +
         (p.error ? ` — ${p.error}` : ""),

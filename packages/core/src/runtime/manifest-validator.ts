@@ -266,6 +266,18 @@ export interface ManifestValidationResult {
 
 const VALID_MODES = new Set<string>(["gui", "headless"]);
 const VALID_PLATFORMS = new Set<string>(["win32", "linux", "darwin"]);
+const VALID_SECURITY_PROFILES = new Set<string>(["safe", "bot"]);
+const VALID_CATEGORIES = new Set<string>([
+  "store",
+  "essentials",
+  "privacy",
+  "theme",
+  "devtools",
+  "utility",
+  "bot",
+]);
+const SAFE_SLUG_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
+const WINDOWS_DRIVE_RE = /^[a-zA-Z]:/;
 const VALID_ENTRY_KEYS = new Set<string>(["main", "preload", "renderer"]);
 const VALID_PRIVILEGE_KEYS = new Set<keyof ManifestSchemePrivileges>([
   "standard",
@@ -299,6 +311,21 @@ function isSafeRelativeEntry(entryPath: string): boolean {
   if (isAbsolute(entryPath)) return false;
   const fakeRoot = resolve("/__y7nt_plugin_root__");
   const target = resolve(fakeRoot, normalize(entryPath));
+  const rel = relative(fakeRoot, target);
+  return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
+}
+
+function isSafeRelativeIconPath(iconPath: string): boolean {
+  if (!iconPath || iconPath.trim().length === 0 || iconPath.length > 256) return false;
+  if (iconPath.includes("\0")) return false;
+  if (iconPath.startsWith("/") || iconPath.startsWith("\\")) return false;
+  if (WINDOWS_DRIVE_RE.test(iconPath)) return false;
+  if (isAbsolute(iconPath)) return false;
+  const segments = iconPath.split(/[\\/]+/);
+  if (segments.some((seg) => seg === "..")) return false;
+  const normalized = iconPath.replace(/\\/g, "/");
+  const fakeRoot = resolve("/__y7nt_plugin_root__");
+  const target = resolve(fakeRoot, normalize(normalized));
   const rel = relative(fakeRoot, target);
   return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
 }
@@ -665,6 +692,58 @@ export function validateManifest(
         }
         validateConfigField(`configSchema.${key}`, field, errors);
       }
+    }
+  }
+
+  // securityProfile (optional)
+  if (raw.securityProfile !== undefined) {
+    if (typeof raw.securityProfile !== "string" || !VALID_SECURITY_PROFILES.has(raw.securityProfile)) {
+      errors.push({
+        field: "securityProfile",
+        message: 'securityProfile must be "safe" or "bot"',
+      });
+    }
+  }
+
+  // replaces (optional)
+  if (raw.replaces !== undefined) {
+    if (!Array.isArray(raw.replaces)) {
+      errors.push({ field: "replaces", message: "replaces must be an array of plugin IDs/slugs" });
+    } else {
+      const seen = new Set<string>();
+      for (const item of raw.replaces) {
+        if (typeof item !== "string" || !SAFE_SLUG_RE.test(item) || UNSAFE_OBJECT_KEYS.has(item)) {
+          errors.push({
+            field: "replaces",
+            message: `invalid replaces identifier "${String(item)}"`,
+          });
+          continue;
+        }
+        if (seen.has(item)) {
+          errors.push({ field: "replaces", message: `duplicate replaces identifier "${item}"` });
+        }
+        seen.add(item);
+      }
+    }
+  }
+
+  // category (optional)
+  if (raw.category !== undefined) {
+    if (typeof raw.category !== "string" || !VALID_CATEGORIES.has(raw.category)) {
+      errors.push({
+        field: "category",
+        message: `category must be one of: ${[...VALID_CATEGORIES].join(", ")}`,
+      });
+    }
+  }
+
+  // icon (optional)
+  if (raw.icon !== undefined) {
+    if (typeof raw.icon !== "string" || !isSafeRelativeIconPath(raw.icon)) {
+      errors.push({
+        field: "icon",
+        message: "icon must be a safe relative path inside the plugin directory",
+      });
     }
   }
 

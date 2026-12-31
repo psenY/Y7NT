@@ -4,8 +4,18 @@ import { readFileSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { MANIFEST_VNEXT_JSON_SCHEMA } from "../dist/schema.mjs";
+import {
+  ELEVATED_PERMISSIONS,
+  KERNEL_PERMISSIONS,
+  MANIFEST_VNEXT_JSON_SCHEMA,
+  SAFE_PERMISSIONS,
+  classifyManifestTier,
+  classifyPermissionTier,
+  getPermissionDescription,
+  getRequiredApprovalPermissions,
+} from "../dist/schema.mjs";
 import * as mainEntry from "../dist/main.mjs";
+import * as indexEntry from "../dist/index.mjs";
 import * as nativeEntry from "../dist/native.mjs";
 import * as preloadEntry from "../dist/preload.mjs";
 import * as rendererEntry from "../dist/renderer.mjs";
@@ -199,5 +209,121 @@ describe("@y7nt/sdk schema and testing mocks", () => {
     assert.equal(typeof bundle.ctx.router.get, "function");
     assert.equal(bundle.ctx.router.sse, undefined);
     await bundle.disposeAll();
+  });
+
+  it("exposes Milestone 1 manifest fields and 3-tier permission helpers across entrypoints", () => {
+    const props = MANIFEST_VNEXT_JSON_SCHEMA.properties;
+    assert.equal(MANIFEST_VNEXT_JSON_SCHEMA.additionalProperties, false);
+    assert.deepEqual(props.securityProfile.enum, ["safe", "bot"]);
+    assert.equal(props.replaces.type, "array");
+    assert.equal(props.replaces.uniqueItems, true);
+    assert.deepEqual(props.category.enum, [
+      "store",
+      "essentials",
+      "privacy",
+      "theme",
+      "devtools",
+      "utility",
+      "bot",
+    ]);
+    assert.equal(props.icon.type, "string");
+
+    // Re-exported from index & main
+    assert.equal(typeof indexEntry.classifyPermissionTier, "function");
+    assert.equal(typeof indexEntry.getPermissionDescription, "function");
+    assert.equal(typeof indexEntry.getRequiredApprovalPermissions, "function");
+    assert.equal(typeof indexEntry.classifyManifestTier, "function");
+    assert.equal(typeof mainEntry.classifyPermissionTier, "function");
+    assert.deepEqual(SAFE_PERMISSIONS, [
+      "fs:plugin-data",
+      "storage:global",
+      "window:observe",
+      "preload:register",
+      "scheme:register",
+      "ipc:observe",
+    ]);
+    assert.deepEqual(ELEVATED_PERMISSIONS, [
+      "ipc:transform",
+      "window:control",
+      "network:external",
+      "router:http",
+      "router:ws",
+      "storage:account",
+    ]);
+    assert.deepEqual(KERNEL_PERMISSIONS, [
+      "native:read",
+      "native:listener",
+      "native:service",
+    ]);
+
+    for (const p of SAFE_PERMISSIONS) assert.equal(classifyPermissionTier(p), "safe");
+    for (const p of ELEVATED_PERMISSIONS) assert.equal(classifyPermissionTier(p), "elevated");
+    for (const p of KERNEL_PERMISSIONS) assert.equal(classifyPermissionTier(p), "kernel");
+
+    // Unknown custom permissions & prototype keys fail-safe to elevated
+    assert.equal(classifyPermissionTier("custom:unknown"), "elevated");
+    assert.equal(classifyPermissionTier("__proto__"), "elevated");
+    assert.equal(classifyPermissionTier("constructor"), "elevated");
+
+    // Localized Chinese descriptions
+    const safeDesc = getPermissionDescription("ipc:observe");
+    assert.equal(safeDesc.tier, "safe");
+    assert.match(safeDesc.label, /[\u4e00-\u9fff]/);
+    assert.match(safeDesc.description, /[\u4e00-\u9fff]/);
+
+    const kernelDesc = getPermissionDescription("native:service");
+    assert.equal(kernelDesc.tier, "kernel");
+    assert.match(kernelDesc.description, /[\u4e00-\u9fff]/);
+
+    const customDesc = getPermissionDescription("vendor:foo");
+    assert.equal(customDesc.tier, "elevated");
+    assert.match(customDesc.label, /vendor:foo/);
+
+    const protoDesc = getPermissionDescription("constructor");
+    assert.equal(protoDesc.tier, "elevated");
+    assert.match(protoDesc.label, /constructor/);
+
+    // Manifest tier & required approval permissions
+    const safeManifest = {
+      id: "safe-ui",
+      name: "Safe UI",
+      version: "1.0.0",
+      engines: { y7nt: ">=0.9.0" },
+      mode: ["gui"],
+      platforms: ["win32"],
+      entry: { renderer: "./r.js" },
+      permissions: ["fs:plugin-data", "ipc:observe"],
+    };
+    assert.equal(classifyManifestTier(safeManifest), "safe");
+    assert.deepEqual(getRequiredApprovalPermissions(safeManifest), []);
+
+    const elevatedManifest = {
+      ...safeManifest,
+      permissions: ["fs:plugin-data", "network:external", "custom:cap"],
+    };
+    assert.equal(classifyManifestTier(elevatedManifest), "elevated");
+    assert.deepEqual(getRequiredApprovalPermissions(elevatedManifest), [
+      "network:external",
+      "custom:cap",
+    ]);
+
+    const botNoPermManifest = {
+      ...safeManifest,
+      securityProfile: "bot",
+      permissions: ["ipc:observe"],
+    };
+    assert.equal(classifyManifestTier(botNoPermManifest), "kernel");
+    assert.deepEqual(getRequiredApprovalPermissions(botNoPermManifest), ["native:service"]);
+
+    const botWithKernelPerm = {
+      ...safeManifest,
+      securityProfile: "bot",
+      permissions: ["native:read", "router:http"],
+    };
+    assert.equal(classifyManifestTier(botWithKernelPerm), "kernel");
+    assert.deepEqual(getRequiredApprovalPermissions(botWithKernelPerm), [
+      "native:read",
+      "router:http",
+    ]);
   });
 });

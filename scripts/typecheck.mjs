@@ -9,6 +9,7 @@ const PACKAGES_ORDER = [
   "core",
   "compat-liteloader-v4",
   "bot-milky",
+  "plugin-market",
   "daemon",
   "cli",
 ];

@@ -6,6 +6,7 @@ import type { ElectronHostApi, NativeKernelApi, PluginPlatform, RuntimeMode } fr
 import { resolveProfile, type ResolvedProfile } from "../boot/profile";
 import { HmrBridge, type HmrBridgeOptions } from "./hmr-bridge";
 import { LogStore } from "./logger";
+import type { PermissionManager } from "./permission-manager";
 import { PluginManager } from "./plugin-manager";
 import { HostRouter, type HostRouterOptions } from "./router";
 import { PluginWatchdog, type WatchdogOptions } from "./watchdog";
@@ -69,6 +70,17 @@ export {
 } from "./hmr-bridge";
 
 export {
+  PermissionManager,
+  createPermissionManager,
+  assertSafePluginId,
+  type PermissionApprovalStatus,
+  type PermissionEvaluation,
+  type PermissionGrantRecord,
+  type PermissionManagerOptions,
+  type PermissionsFileSchema,
+} from "./permission-manager";
+
+export {
   PluginManager,
   type PluginState,
   type PluginStatusSnapshot,
@@ -100,6 +112,7 @@ export interface RuntimeHostOptions {
   hmr?: Omit<HmrBridgeOptions, "controller"> | boolean;
   electron?: ElectronHostApi;
   native?: NativeKernelApi;
+  permissionManager?: PermissionManager;
 }
 
 export interface RuntimeHost {
@@ -135,6 +148,7 @@ export function createRuntimeHost(options: RuntimeHostOptions = {}): RuntimeHost
     router,
     electron: options.electron,
     native: options.native,
+    permissionManager: options.permissionManager,
   });
 
   const hmr =

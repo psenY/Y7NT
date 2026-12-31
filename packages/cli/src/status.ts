@@ -74,10 +74,15 @@ export interface StatusReport {
   router: RouterProbeResult;
   plugins: {
     total: number;
+    vnext: number;
+    v4: number;
     enabled: number;
     disabled: number;
     pendingDelete: number;
     invalid: number;
+    elevatedGrants: number;
+    kernelGrants: number;
+    kernelGrantIds: string[];
   };
 }
 
@@ -314,7 +319,11 @@ export async function collectStatus(options: {
   let disabled = 0;
   let pendingDelete = 0;
   let invalid = 0;
+  let vnext = 0;
+  let v4 = 0;
   for (const p of pluginList.plugins) {
+    if (p.pluginFormat === "vnext") vnext += 1;
+    else if (p.pluginFormat === "v4") v4 += 1;
     if (!p.valid) invalid += 1;
     if (p.pendingDelete) pendingDelete += 1;
     else if (p.disabled) disabled += 1;
@@ -359,10 +368,15 @@ export async function collectStatus(options: {
     router,
     plugins: {
       total: pluginList.plugins.length,
+      vnext,
+      v4,
       enabled,
       disabled,
       pendingDelete,
       invalid,
+      elevatedGrants: pluginList.grants.elevatedGrants,
+      kernelGrants: pluginList.grants.kernelGrants,
+      kernelGrantIds: pluginList.grants.kernelGrantIds,
     },
   };
 }
@@ -378,7 +392,11 @@ export function formatStatusReport(status: StatusReport): string {
     `Runtime State  : ${status.runtime.present ? (status.runtime.stale ? `stale (pid ${status.runtime.pid} not running)` : `present${status.runtime.pid ? ` (pid ${status.runtime.pid})` : ""}`) : "not found"}`,
     `Daemon         : ${status.daemon.running ? `running (pid=${status.daemon.pid}, ${status.daemon.instances.length} instances)` : `stopped (${status.daemon.reason ?? "inactive"})`}`,
     `Router         : ${status.router.configured ? `${status.router.url} (${status.router.reachable ? `reachable HTTP ${status.router.statusCode}` : `unreachable: ${status.router.error ?? "error"}`}, token: ${status.router.hasToken ? "redacted" : "none"})` : "disabled"}`,
-    `Plugins        : ${status.plugins.total} total (${status.plugins.enabled} enabled, ${status.plugins.disabled} disabled, ${status.plugins.pendingDelete} pending-delete, ${status.plugins.invalid} invalid)`,
+    `Plugins        : ${status.plugins.total} total (${status.plugins.enabled} enabled, ${status.plugins.disabled} disabled, ${status.plugins.pendingDelete} pending-delete, ${status.plugins.invalid} invalid | ${status.plugins.vnext} vNext, ${status.plugins.v4} v4)`,
+    `Permissions    : ${status.plugins.elevatedGrants} elevated, ${status.plugins.kernelGrants} kernel` +
+      (status.plugins.kernelGrantIds.length > 0
+        ? ` (${status.plugins.kernelGrantIds.join(", ")})`
+        : ""),
   ];
   return lines.join("\n");
 }

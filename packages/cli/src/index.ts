@@ -25,13 +25,21 @@ import { linkLauncher, unlinkLauncher } from "./link";
 import { formatLogsReport, readBootLogs } from "./logs";
 import { formatMigrateResult, migrateProfile } from "./migrate";
 import {
+  applyMirrorPrefix,
   formatPluginList,
+  installOfficialPlugin,
   installPlugin,
   isSafePluginSlug,
   listPlugins,
   removePlugin,
   setPluginEnabled,
 } from "./plugin";
+import {
+  formatPluginPermissionsReport,
+  getPluginPermissions,
+  grantPluginPermissions,
+  revokePluginPermissions,
+} from "./permissions";
 import {
   collectStatus,
   formatStatusReport,
@@ -47,9 +55,11 @@ export {
   isStrictChildPath,
   validateZipEntryName,
   inspectUnzipListOutput,
+  applyMirrorPrefix,
   listPlugins,
   setPluginEnabled,
   installPlugin,
+  installOfficialPlugin,
   removePlugin,
   formatPluginList,
   type LiteLoaderConfigShape,
@@ -57,8 +67,36 @@ export {
   type PluginListResult,
   type PluginToggleResult,
   type PluginInstallResult,
+  type OfficialInstallOptions,
   type PluginRemoveResult,
 } from "./plugin";
+
+export {
+  Y7NT_PERMISSIONS_FILENAME,
+  SAFE_PERMISSIONS,
+  ELEVATED_PERMISSIONS,
+  KERNEL_PERMISSIONS,
+  classifyPermissionTier,
+  getPermissionDescription,
+  getRequiredApprovalPermissions,
+  classifyManifestTier,
+  getPermissionsFilePath,
+  readPermissionsStore,
+  evaluateManifestPermissions,
+  getPluginPermissions,
+  grantPluginPermissions,
+  revokePluginPermissions,
+  countActivePermissionGrants,
+  formatPluginPermissionsReport,
+  type PermissionTier,
+  type PermissionApprovalStatus,
+  type PermissionGrantRecord,
+  type PermissionsStoreFile,
+  type PermissionEvaluation,
+  type PluginPermissionsReport,
+  type PermissionMutationResult,
+  type PermissionGrantSummary,
+} from "./permissions";
 
 export {
   collectStatus,
@@ -197,7 +235,7 @@ const COMMAND_BOOLEAN_FLAGS: Readonly<Record<string, ReadonlySet<string>>> = {
   migrate: new Set(["skip-redirect-pic", "dry-run"]),
   launch: new Set(["zero-disk", "dry-run"]),
   daemon: new Set(["standalone", "foreground", "hmr", "json"]),
-  plugin: new Set(["json", "delete-data", "immediate"]),
+  plugin: new Set(["json", "delete-data", "immediate", "all", "allow-insecure-http"]),
 };
 
 function parseBooleanLiteral(flagName: string, raw: string): boolean {
@@ -282,9 +320,12 @@ function getHelpText(): string {
     "  y7nt logs [--profile <dir>] [--lines <N>] [--level INFO|WARN|ERROR] [--json]",
     "  y7nt plugin list [--profile <dir>] [--json]",
     "  y7nt plugin audit [--profile <dir>] [--json]",
+    "  y7nt plugin permissions <id> [--profile <dir>] [--json]",
+    "  y7nt plugin grant <id> [--all | --perm <p>] [--profile <dir>] [--json]",
+    "  y7nt plugin revoke <id> [--all | --perm <p>] [--profile <dir>] [--json]",
     "  y7nt plugin enable <slug> [--profile <dir>] [--json]",
     "  y7nt plugin disable <slug> [--profile <dir>] [--json]",
-    "  y7nt plugin install <path.zip|manifest.json|dir> [--profile <dir>] [--json]",
+    "  y7nt plugin install <path.zip|manifest.json|dir|official/<id>> [--mirror <url>] [--registry <url>] [--profile <dir>] [--json]",
     "  y7nt plugin remove <slug> [--profile <dir>] [--delete-data] [--immediate] [--json]",
     "  y7nt link --app-dir <resources/app> --entry <entry.js> [--profile <dir>]",
     "  y7nt unlink --app-dir <resources/app>",
@@ -392,11 +433,16 @@ export async function runCli(
         const invalidPlugins = pluginList.plugins.filter((p) => !p.valid);
         const pluginHealth = {
           total: pluginList.plugins.length,
+          vnext: pluginList.plugins.filter((p) => p.pluginFormat === "vnext").length,
+          v4: pluginList.plugins.filter((p) => p.pluginFormat === "v4").length,
           enabled: pluginList.plugins.filter((p) => !p.disabled && !p.pendingDelete).length,
           disabled: pluginList.plugins.filter((p) => p.disabled && !p.pendingDelete).length,
           pendingDelete: pluginList.plugins.filter((p) => p.pendingDelete).length,
           invalid: invalidPlugins.length,
           invalidSlugs: invalidPlugins.map((p) => p.slug),
+          elevatedGrants: pluginList.grants.elevatedGrants,
+          kernelGrants: pluginList.grants.kernelGrants,
+          kernelGrantIds: pluginList.grants.kernelGrantIds,
         };
 
         const extraWarnings = [...report.warnings];
@@ -456,7 +502,11 @@ export async function runCli(
             `Settings UI  : ${settingsUiLazy ? `lazy (y7nt://internal/settings-ui.js${settingsUiBytes !== null ? `, ${(settingsUiBytes / 1024).toFixed(1)} KB` : ""})` : "inline / not generated"}`,
             `Runtime File : ${runtime.present ? (runtime.stale ? `stale (pid ${runtime.pid} not running)` : `fresh${runtime.pid ? ` (pid ${runtime.pid})` : ""}`) : "not present"}${runtime.source === "data" ? " (legacy data/ fallback)" : ""}`,
             `Daemon       : ${daemonStatus.running ? `running (pid=${daemonStatus.pid}, ${daemonStatus.instances.length} instances)` : `stopped (${"reason" in daemonStatus ? daemonStatus.reason : "inactive"})`}`,
-            `Plugins Dir  : ${pluginHealth.total} total (${pluginHealth.enabled} enabled, ${pluginHealth.disabled} disabled, ${pluginHealth.invalid} invalid)`,
+            `Plugins Dir  : ${pluginHealth.total} total (${pluginHealth.enabled} enabled, ${pluginHealth.disabled} disabled, ${pluginHealth.invalid} invalid | ${pluginHealth.vnext} vNext, ${pluginHealth.v4} v4)`,
+            `Permissions  : ${pluginHealth.elevatedGrants} elevated, ${pluginHealth.kernelGrants} kernel` +
+              (pluginHealth.kernelGrantIds.length > 0
+                ? ` (${pluginHealth.kernelGrantIds.join(", ")})`
+                : ""),
             `Router Probe : ${routerProbe.configured ? `${routerProbe.url} (${routerProbe.reachable ? `HTTP ${routerProbe.statusCode} in ${routerProbe.latencyMs}ms` : `unreachable: ${routerProbe.error ?? "error"}`}, token: ${routerProbe.hasToken ? "redacted" : "none"})` : "disabled"}`,
           ];
           if (extraWarnings.length > 0) {
@@ -610,6 +660,65 @@ export async function runCli(
           }
           return 0;
         }
+        if (sub === "permissions") {
+          const id = positionals[1];
+          if (!id) {
+            io.stderr("Usage: y7nt plugin permissions <id> [--profile <dir>] [--json]");
+            return 1;
+          }
+          const res = getPluginPermissions(id, { profile: profileDir });
+          if (flags.get("json")) {
+            io.stdout(JSON.stringify(res, null, 2));
+          } else {
+            io.stdout(formatPluginPermissionsReport(res));
+          }
+          return 0;
+        }
+        if (sub === "grant") {
+          const id = positionals[1];
+          if (!id) {
+            io.stderr("Usage: y7nt plugin grant <id> [--all | --perm <p>] [--profile <dir>] [--json]");
+            return 1;
+          }
+          const perm = typeof flags.get("perm") === "string" ? (flags.get("perm") as string) : undefined;
+          const res = grantPluginPermissions(id, {
+            profile: profileDir,
+            all: Boolean(flags.get("all")),
+            perm,
+          });
+          if (res.warning) {
+            io.stderr(res.warning);
+          }
+          if (flags.get("json")) {
+            io.stdout(JSON.stringify(res, null, 2));
+          } else {
+            io.stdout(
+              `[granted] ${res.id} tier=${res.tier} (+${res.changedPermissions.join(", ") || "none"}) -> ${res.storePath}`,
+            );
+          }
+          return 0;
+        }
+        if (sub === "revoke") {
+          const id = positionals[1];
+          if (!id) {
+            io.stderr("Usage: y7nt plugin revoke <id> [--all | --perm <p>] [--profile <dir>] [--json]");
+            return 1;
+          }
+          const perm = typeof flags.get("perm") === "string" ? (flags.get("perm") as string) : undefined;
+          const res = revokePluginPermissions(id, {
+            profile: profileDir,
+            all: Boolean(flags.get("all")),
+            perm,
+          });
+          if (flags.get("json")) {
+            io.stdout(JSON.stringify(res, null, 2));
+          } else {
+            io.stdout(
+              `[revoked] ${res.id} tier=${res.tier} (-${res.changedPermissions.join(", ") || "none"}) -> ${res.storePath}`,
+            );
+          }
+          return 0;
+        }
         if (sub === "enable" || sub === "disable") {
           const slug = positionals[1];
           if (!slug) {
@@ -631,15 +740,35 @@ export async function runCli(
         if (sub === "install") {
           const srcPath = positionals[1];
           if (!srcPath) {
-            io.stderr("Usage: y7nt plugin install <path.zip|manifest.json|dir> [--profile <dir>] [--json]");
+            io.stderr(
+              "Usage: y7nt plugin install <path.zip|manifest.json|dir|official/<id>> [--mirror <url>] [--registry <url>] [--profile <dir>] [--json]",
+            );
             return 1;
           }
-          const res = installPlugin(srcPath, { profile: profileDir });
+          const res = srcPath.startsWith("official/")
+            ? await installOfficialPlugin(srcPath, {
+                profile: profileDir,
+                mirror:
+                  typeof flags.get("mirror") === "string"
+                    ? (flags.get("mirror") as string)
+                    : undefined,
+                registry:
+                  typeof flags.get("registry") === "string"
+                    ? (flags.get("registry") as string)
+                    : undefined,
+                allowInsecureHttp: Boolean(flags.get("allow-insecure-http")),
+              })
+            : installPlugin(srcPath, { profile: profileDir });
+          if (res.permissionReminder) {
+            io.stderr(res.permissionReminder);
+          }
           if (flags.get("json")) {
             io.stdout(JSON.stringify(res, null, 2));
           } else {
             io.stdout(
-              `[${res.replaced ? "updated" : "installed"}] ${res.slug} (${res.name} v${res.version}) -> ${res.destDir}`,
+              `[${res.replaced ? "updated" : "installed"}] ${res.slug} (${res.name} v${res.version}` +
+                (res.source === "official" ? ", official sha256 verified" : "") +
+                `) -> ${res.destDir}`,
             );
           }
           return 0;
@@ -669,7 +798,7 @@ export async function runCli(
           return 0;
         }
         io.stderr(
-          `Unknown plugin subcommand: "${sub}". Expected list, audit, enable, disable, install, or remove.`,
+          `Unknown plugin subcommand: "${sub}". Expected list, audit, permissions, grant, revoke, enable, disable, install, or remove.`,
         );
         return 1;
       }

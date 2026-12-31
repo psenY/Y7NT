@@ -9,20 +9,27 @@
  *   - `preload-bundle.ts`: 0-sync-XHR / 0-sendSync inline preload bundle with `__y7ntBootMeta`
  */
 
-import { appendFileSync, mkdirSync, readFileSync } from "node:fs";
+import { existsSync, appendFileSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
-import type { RuntimeMode } from "@y7nt/sdk";
+import { dirname, join, resolve } from "node:path";
+import {
+  classifyPermissionTier,
+  type ManifestVNext,
+  type PluginPlatform,
+  type RuntimeMode,
+} from "@y7nt/sdk";
 
 import {
   FRAMEWORK_BUNDLE_PRELOAD_ID,
   canAssignExports,
   createDaemonBridge,
   createPerfProfiler,
+  createPermissionManager,
   createY7NTHost,
   resolveProfile,
   serializeSettingsUiSource,
   shouldActivateHost,
+  validateManifest,
   type DaemonBridge,
   type DlopenBinding,
   type PerfProfiler,
@@ -41,10 +48,20 @@ import {
 import {
   discoverCompatPlugins,
   installCompatLoaderBridge,
+  isPathWithinRoots,
+  isVNextManifestObject,
   loadCompatMainPlugins,
+  pathToLocalUrl,
   readSanitizedQqPackage,
+  validateConfigSchemaValue,
   type CompatModuleExports,
   type CompatPluginHooks,
+  type CompatPluginRecord,
+  type LiteLoaderConfigFile,
+  type MarketIpcBridge,
+  type SettingsPermissionGrantSummary,
+  type SettingsPermissionTier,
+  type SettingsVNextPluginEntry,
 } from "./launcher/compat-loader";
 import {
   installElectronBridge,
@@ -67,6 +84,7 @@ import {
   loadUserConfig,
   mountMilkyPlugin,
   parseNumericUin,
+  readJsonFile,
   resolveSecurityProfile,
   type MilkyMountStatus,
   type NativeFlagSource,
@@ -140,7 +158,9 @@ export interface LiveLauncherHandle {
   readonly bootLogPath?: string;
   readonly runtimePath?: string;
   readonly loadedCompatPlugins: string[];
+  readonly loadedVNextPlugins: string[];
   readonly skippedPlugins: string[];
+  readonly kernelGrantsActive?: boolean;
   readonly wrapperLoaded: () => boolean;
   readonly engineAttached: () => boolean;
   readonly sessionAttached: () => boolean;
@@ -163,6 +183,101 @@ function describeNativePropFlags(obj: unknown, key: string): string {
     return `${key}=absent`;
   }
   return `${key}(w=${desc.writable ? "1" : "0"},c=${desc.configurable ? "1" : "0"})`;
+}
+
+interface DiscoveredVNextPlugin {
+  manifest: ManifestVNext;
+  pluginDir: string;
+}
+
+function scanVNextPlugins(
+  pluginsDir: string,
+  options: {
+    hostVersion: string;
+    mode: RuntimeMode;
+    platform: PluginPlatform;
+  },
+): DiscoveredVNextPlugin[] {
+  const results: DiscoveredVNextPlugin[] = [];
+  if (!existsSync(pluginsDir)) return results;
+  let entries: import("node:fs").Dirent[];
+  try {
+    entries = readdirSync(pluginsDir, { withFileTypes: true }).sort((a, b) =>
+      a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
+    );
+  } catch {
+    return results;
+  }
+  const seenIds = new Set<string>();
+  for (const dirent of entries) {
+    if (!dirent.isDirectory()) continue;
+    const pluginDir = join(pluginsDir, dirent.name);
+    const manifestPath = join(pluginDir, "manifest.json");
+    if (!existsSync(manifestPath)) continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(readFileSync(manifestPath, "utf8")) as unknown;
+    } catch {
+      continue;
+    }
+    if (!isVNextManifestObject(parsed)) continue;
+    const validation = validateManifest(parsed, {
+      hostVersion: options.hostVersion,
+      nodeVersion: process.versions.node,
+      electronVersion: process.versions.electron,
+      mode: options.mode,
+      platform: options.platform,
+    });
+    if (!validation.valid || !validation.manifest) continue;
+    if (seenIds.has(validation.manifest.id)) continue;
+    seenIds.add(validation.manifest.id);
+    results.push({ manifest: validation.manifest, pluginDir });
+  }
+  return results;
+}
+
+function highestPermissionTier(permissions: readonly string[]): SettingsPermissionTier {
+  let highest: SettingsPermissionTier = "safe";
+  for (const perm of permissions) {
+    const tier = classifyPermissionTier(perm);
+    if (tier === "kernel") return "kernel";
+    if (tier === "elevated") highest = "elevated";
+  }
+  return highest;
+}
+
+function readVNextConfigValues(
+  configsDir: string,
+  manifest: ManifestVNext,
+): Record<string, unknown> {
+  const defaults: Record<string, unknown> = {};
+  if (manifest.configSchema) {
+    for (const [key, field] of Object.entries(manifest.configSchema)) {
+      if (field.default !== undefined) defaults[key] = field.default;
+    }
+  }
+  const configPath = join(configsDir, manifest.id, "config.json");
+  const persisted = readJsonFile<unknown>(configPath, {});
+  if (persisted && typeof persisted === "object" && !Array.isArray(persisted)) {
+    return { ...defaults, ...(persisted as Record<string, unknown>) };
+  }
+  return defaults;
+}
+
+interface MarketInstalledPluginInfo {
+  id: string;
+  version: string;
+  source?: "official" | "community-v4";
+  permissions?: string[];
+  name?: string;
+  dir?: string;
+}
+
+interface MarketModuleExports {
+  createMarketService?: (options: {
+    profileDir: string;
+    getInstalledPlugins?: () => MarketInstalledPluginInfo[];
+  }) => MarketIpcBridge & { dispose?: () => void };
 }
 
 export function startLiveLauncher(
@@ -229,18 +344,57 @@ export function startLiveLauncher(
     securityProfile,
   };
   const isSafeMode = securityProfile === "safe";
+  const hostPlatform: PluginPlatform =
+    process.platform === "win32" || process.platform === "darwin"
+      ? process.platform
+      : "linux";
+
+  const permissionManager = createPermissionManager(previewProfile);
+  const llConfigPreviewPath = join(previewProfile.data, "LiteLoader", "config.json");
+  const llConfigPreview = readJsonFile<LiteLoaderConfigFile>(llConfigPreviewPath, {
+    enable_plugins: true,
+    disabled_plugins: [],
+    deleting_plugins: {},
+  });
+  const enablePluginsPreview = llConfigPreview.enable_plugins !== false;
+  const disabledSetPreview = new Set<string>(
+    Array.isArray(llConfigPreview.disabled_plugins)
+      ? llConfigPreview.disabled_plugins
+      : [],
+  );
+  const discoveredVNext = scanVNextPlugins(previewProfile.plugins, {
+    hostVersion: Y7NT_VERSION,
+    mode: previewMode,
+    platform: hostPlatform,
+  });
+  const enabledVNextIds = enablePluginsPreview
+    ? discoveredVNext
+        .map((entry) => entry.manifest.id)
+        .filter((id) => !disabledSetPreview.has(id))
+    : [];
+  const kernelGrantPluginIds = enabledVNextIds.filter((id) =>
+    permissionManager.hasKernelGrants([id]),
+  );
+  const kernelGrantsActive =
+    isSafeMode &&
+    kernelGrantPluginIds.length > 0 &&
+    permissionManager.hasKernelGrants(enabledVNextIds);
+  const activateKernel = !isSafeMode || kernelGrantsActive;
 
   const host = createY7NTHost({
     process: guardInput,
     env,
     profileOverride: options.profileOverride,
     mode: options.mode,
+    hostVersion: Y7NT_VERSION,
+    platform: hostPlatform,
     installDlopenHook: false,
     autoLoadPlugins: false,
     native: nativeOptions as Y7NTHostOptions["native"],
     electron: { ipc: { auditPassThrough: false } },
     runtime: {
-      startRouter: !isSafeMode,
+      permissionManager,
+      startRouter: activateKernel,
       router: { host: "127.0.0.1", port: requestedPort },
     },
   });
@@ -252,6 +406,7 @@ export function startLiveLauncher(
       guard: host.guard,
       profile: host.profile,
       loadedCompatPlugins: [],
+      loadedVNextPlugins: [],
       skippedPlugins: [],
       wrapperLoaded: () => false,
       engineAttached: () => false,
@@ -280,17 +435,23 @@ export function startLiveLauncher(
 
   logBoot(
     "INFO",
-    `Y7NT live launcher starting (v${Y7NT_VERSION}, mode=${host.mode}, securityProfile=${securityProfile}, profile=${host.profile.root}, pid=${process.pid})`,
+    `Y7NT live launcher starting (v${Y7NT_VERSION}, mode=${host.mode}, securityProfile=${securityProfile}, kernelGrantsActive=${kernelGrantsActive}, profile=${host.profile.root}, pid=${process.pid})`,
   );
-  if (isSafeMode) {
+  if (isSafeMode && !kernelGrantsActive) {
     logBoot(
       "INFO",
       "Security profile: safe (zero wrapper.node hook, zero local TCP port, zero protocol touch)",
+    );
+  } else if (kernelGrantsActive) {
+    logBoot(
+      "INFO",
+      `Selective kernel activation enabled for authorized vNext plugin(s): ${kernelGrantPluginIds.join(", ")}`,
     );
   }
 
   const milkyStatus: MilkyMountStatus = { loaded: false, version: "1.3.0", actionsCount: 0 };
   const loadedCompatPlugins: string[] = [];
+  const loadedVNextPlugins: string[] = [];
   let skippedPlugins: string[] = [];
   const compatHooks = new Map<string, CompatPluginHooks>();
   const loginEmittedUids = new Set<string>();
@@ -322,6 +483,73 @@ export function startLiveLauncher(
   let offSessionInit: (() => unknown) | undefined;
   let liteLoaderGlobal: Record<string, unknown> | undefined;
   let daemonBridge: DaemonBridge | undefined;
+  let marketServiceCache: (MarketIpcBridge & { dispose?: () => void }) | null | undefined;
+  const vnextById = new Map<string, DiscoveredVNextPlugin>(
+    discoveredVNext.map((entry) => [entry.manifest.id, entry]),
+  );
+  let compatPluginsRef: readonly CompatPluginRecord[] = [];
+
+  const resolveMarketBridge = (): MarketIpcBridge | undefined => {
+    if (marketServiceCache !== undefined) {
+      return marketServiceCache ?? undefined;
+    }
+    try {
+      const marketMod = loadSiblingWorkspaceModule<MarketModuleExports>(
+        "@y7nt/plugin-market",
+        "../../plugin-market/dist/index.cjs",
+        reqFn,
+      );
+      if (typeof marketMod?.createMarketService !== "function") {
+        marketServiceCache = null;
+        return undefined;
+      }
+      const svc = marketMod.createMarketService({
+        profileDir: host.profile.root,
+        getInstalledPlugins: () => {
+          const out: MarketInstalledPluginInfo[] = [];
+          for (const entry of discoveredVNext) {
+            out.push({
+              id: entry.manifest.id,
+              version: entry.manifest.version,
+              source: "official",
+              permissions: entry.manifest.permissions
+                ? [...entry.manifest.permissions]
+                : [],
+              name: entry.manifest.name,
+              dir: entry.pluginDir,
+            });
+          }
+          for (const rec of compatPluginsRef) {
+            out.push({
+              id: rec.manifest.slug,
+              version: rec.manifest.version,
+              source: "community-v4",
+              permissions: rec.manifest.permissions
+                ? [...rec.manifest.permissions]
+                : [],
+              name: rec.manifest.name,
+              dir: rec.path.plugin,
+            });
+          }
+          return out;
+        },
+      });
+      marketServiceCache = svc;
+      if (typeof svc.dispose === "function") {
+        addCleanup(() => {
+          try {
+            svc.dispose?.();
+          } catch {
+            // Ignore market teardown error
+          }
+        });
+      }
+      return svc;
+    } catch {
+      marketServiceCache = null;
+      return undefined;
+    }
+  };
 
   const perfProfiler = createPerfProfiler({
     autoThrottleSlowPlugins: effectiveUserConfig.autoThrottleSlowPlugins,
@@ -442,7 +670,7 @@ export function startLiveLauncher(
   emitLoginRef = emitLogin;
 
   try {
-    if (!isSafeMode) {
+    if (activateKernel) {
       if (host.native) {
         const offEngineInit = host.native.api.onLifecycle(
           "onWrapperEngineInit",
@@ -526,6 +754,7 @@ export function startLiveLauncher(
       logBoot,
     });
     skippedPlugins = compat.loadedSkipped.skippedPlugins;
+    compatPluginsRef = compat.discovery.plugins;
 
     let rawElectron: LauncherElectronModuleLike | undefined = options.electronModule;
     let electronCacheKey: string | undefined;
@@ -563,7 +792,7 @@ export function startLiveLauncher(
         else g.IpcInterceptor = prevIpcInterceptor;
       });
 
-      if (!isSafeMode) {
+      if (activateKernel) {
         const observeOpts = {
           direction: "down" as const,
           pluginId: "y7nt-host",
@@ -598,6 +827,82 @@ export function startLiveLauncher(
       }
     }
 
+    const buildVNextSettingsEntries = (
+      disabledSlugs: ReadonlySet<string>,
+    ): SettingsVNextPluginEntry[] => {
+      const statusById = new Map(
+        (host.runtime?.plugins.list() ?? []).map((s) => [s.id, s]),
+      );
+      const out: SettingsVNextPluginEntry[] = [];
+      for (const entry of discoveredVNext) {
+        const { manifest, pluginDir } = entry;
+        const evalRes = permissionManager.evaluate(manifest);
+        const runtimeSnap = statusById.get(manifest.id);
+        let thumbUrl: string | undefined;
+        if (manifest.icon) {
+          const candidateThumb = resolve(pluginDir, manifest.icon);
+          if (
+            existsSync(candidateThumb) &&
+            isPathWithinRoots(candidateThumb, [pluginDir])
+          ) {
+            thumbUrl = pathToLocalUrl(candidateThumb);
+          }
+        }
+        out.push({
+          id: manifest.id,
+          name: manifest.name,
+          version: manifest.version,
+          ...(manifest.description ? { description: manifest.description } : {}),
+          disabled: disabledSlugs.has(manifest.id),
+          pluginPath: pluginDir,
+          ...(manifest.category ? { category: manifest.category } : {}),
+          ...(manifest.replaces && manifest.replaces.length > 0
+            ? { replaces: [...manifest.replaces] }
+            : {}),
+          ...(thumbUrl ? { thumb: thumbUrl } : {}),
+          permissionTier: evalRes.tier,
+          permissionStatus: evalRes.status,
+          requestedPermissions: evalRes.required,
+          grantedPermissions: evalRes.granted,
+          missingPermissions: evalRes.missing,
+          addedPermissions: evalRes.addedSinceGrant,
+          ...(manifest.configSchema
+            ? {
+                configSchema: manifest.configSchema as unknown as Record<string, unknown>,
+                configValues: readVNextConfigValues(host.profile.configs, manifest),
+              }
+            : {}),
+          ...(manifest.author ? { author: manifest.author } : {}),
+          ...(manifest.homepage ? { homepage: manifest.homepage } : {}),
+          ...(runtimeSnap?.error ? { error: runtimeSnap.error } : {}),
+        });
+      }
+      return out;
+    };
+
+    const buildPermissionsSummary = (
+      v4Plugins: readonly CompatPluginRecord[],
+    ): { kernelGrantsActive: boolean; grants: SettingsPermissionGrantSummary[] } => {
+      const grantsMap = permissionManager.listGrants();
+      const v4NameBySlug = new Map(
+        v4Plugins.map((rec) => [rec.manifest.slug, rec.manifest.name]),
+      );
+      const grants: SettingsPermissionGrantSummary[] = [];
+      for (const [id, rec] of Object.entries(grantsMap)) {
+        if (!rec.granted || rec.granted.length === 0) continue;
+        const vnextName = vnextById.get(id)?.manifest.name;
+        const name = vnextName ?? v4NameBySlug.get(id) ?? id;
+        grants.push({
+          id,
+          name,
+          tier: highestPermissionTier(rec.granted),
+          granted: [...rec.granted],
+          version: rec.grantedVersion,
+        });
+      }
+      return { kernelGrantsActive, grants };
+    };
+
     const compatBridge = installCompatLoaderBridge({
       profile: host.profile,
       bootLogPath,
@@ -623,8 +928,170 @@ export function startLiveLauncher(
       getRouterToken: () => currentRouterToken,
       getMilkyStatus: () => milkyStatus,
       addCleanup,
+      getVNextPlugins: () =>
+        buildVNextSettingsEntries(compatBridge.getDisabledSlugs()),
+      getPermissionsSummary: buildPermissionsSummary,
+      onGrantPermissions: async (id, permissions, version) => {
+        const entry = vnextById.get(id);
+        const targetVersion = version ?? entry?.manifest.version ?? "0.0.0";
+        const record = permissionManager.grant(id, permissions, targetVersion);
+        const grantsKernel = permissions.some(
+          (p) => classifyPermissionTier(p) === "kernel",
+        );
+        const requiresRestart = !activateKernel && grantsKernel;
+        if (!requiresRestart && entry && host.runtime?.plugins) {
+          const disabledSlugs = compatBridge.getDisabledSlugs();
+          if (!disabledSlugs.has(id)) {
+            const evalRes = permissionManager.evaluate(entry.manifest);
+            if (evalRes.status === "approved") {
+              try {
+                await host.runtime.plugins.loadPlugin(id);
+                if (!loadedVNextPlugins.includes(id)) {
+                  loadedVNextPlugins.push(id);
+                }
+              } catch (err) {
+                logBoot(
+                  "ERROR",
+                  `Failed to activate vNext plugin "${id}" after grant: ${formatErrorDetail(err)}`,
+                );
+              }
+            }
+          }
+        }
+        logBoot(
+          "INFO",
+          `Granted permissions for "${id}" (${permissions.join(", ")}, requiresRestart=${requiresRestart})`,
+        );
+        return { ok: true, requiresRestart, record };
+      },
+      onRevokePermissions: async (id, permissions) => {
+        const prior = permissionManager.getGrant(id);
+        const revokedSet =
+          permissions === undefined ? prior?.granted ?? [] : permissions;
+        const revokedKernel = revokedSet.some(
+          (p) => classifyPermissionTier(p) === "kernel",
+        );
+        const record = permissionManager.revoke(id, permissions);
+        let requiresRestart = false;
+        if (revokedKernel && kernelGrantsActive) {
+          requiresRestart = true;
+        }
+        const status = host.runtime?.plugins.getStatus(id);
+        if (status && status.state === "active") {
+          try {
+            await host.runtime!.plugins.disablePlugin(id, { suspendDependents: true });
+            const idx = loadedVNextPlugins.indexOf(id);
+            if (idx >= 0) loadedVNextPlugins.splice(idx, 1);
+          } catch (err) {
+            logBoot(
+              "WARN",
+              `Failed to deactivate plugin "${id}" on permission revoke: ${formatErrorDetail(err)}`,
+            );
+          }
+        }
+        logBoot(
+          "INFO",
+          `Revoked permissions for "${id}" (${permissions ? permissions.join(", ") : "ALL"}, requiresRestart=${requiresRestart})`,
+        );
+        return { ok: true, requiresRestart, record };
+      },
+      onSetPluginConfig: async (id, key, value) => {
+        const entry = vnextById.get(id);
+        const schema = entry?.manifest.configSchema as
+          | Record<string, unknown>
+          | undefined;
+        const validation = validateConfigSchemaValue(schema, key, value);
+        if (!validation.ok) {
+          return { ok: false, error: validation.error };
+        }
+        const configPath = join(host.profile.configs, id, "config.json");
+        const existing = readJsonFile<Record<string, unknown>>(configPath, {});
+        const base =
+          existing && typeof existing === "object" && !Array.isArray(existing)
+            ? { ...existing }
+            : {};
+        base[key] = value;
+        await atomicWriteFileAsync(configPath, JSON.stringify(base, null, 2));
+        return { ok: true, id, key, value, config: base };
+      },
+      getMarketBridge: resolveMarketBridge,
     });
     liteLoaderGlobal = compatBridge.liteLoaderGlobal;
+
+    // Register enabled & permission-approved vNext plugins' preload/renderer entries into the preload bundle.
+    if (enablePluginsPreview) {
+      for (const entry of discoveredVNext) {
+        const { manifest, pluginDir } = entry;
+        if (disabledSetPreview.has(manifest.id)) continue;
+        const evalRes = permissionManager.evaluate(manifest);
+        if (evalRes.status !== "approved") continue;
+        let preloadSource: string | undefined;
+        let preloadAbs: string | undefined;
+        if (manifest.entry.preload) {
+          const candidatePreload = resolve(pluginDir, manifest.entry.preload);
+          if (
+            existsSync(candidatePreload) &&
+            isPathWithinRoots(candidatePreload, [pluginDir])
+          ) {
+            try {
+              preloadAbs = candidatePreload;
+              preloadSource = readFileSync(candidatePreload, "utf8");
+            } catch (err) {
+              logBoot(
+                "WARN",
+                `Failed to read preload for vNext plugin "${manifest.id}": ${err instanceof Error ? err.message : String(err)}`,
+              );
+            }
+          }
+        }
+        let rendererUrl: string | undefined;
+        if (manifest.entry.renderer) {
+          const candidateRenderer = resolve(pluginDir, manifest.entry.renderer);
+          if (
+            existsSync(candidateRenderer) &&
+            isPathWithinRoots(candidateRenderer, [pluginDir])
+          ) {
+            rendererUrl = pathToLocalUrl(candidateRenderer);
+            if (!compat.installVueHelper) {
+              try {
+                const rendererText = readFileSync(candidateRenderer, "utf8");
+                if (
+                  rendererText.includes("__VUE__") ||
+                  rendererText.includes("onVueComponentMount") ||
+                  rendererText.includes("onVueComponentUnmount")
+                ) {
+                  compat.installVueHelper = true;
+                }
+              } catch {
+                // Ignore renderer scan failure
+              }
+            }
+          }
+        }
+        if (preloadSource !== undefined || rendererUrl !== undefined) {
+          let thumbUrl: string | undefined;
+          if (manifest.icon) {
+            const candidateThumb = resolve(pluginDir, manifest.icon);
+            if (
+              existsSync(candidateThumb) &&
+              isPathWithinRoots(candidateThumb, [pluginDir])
+            ) {
+              thumbUrl = pathToLocalUrl(candidateThumb);
+            }
+          }
+          compat.bundlePluginEntries.push({
+            slug: manifest.id,
+            name: manifest.name,
+            thumb: thumbUrl,
+            pluginPath: pluginDir,
+            filename: preloadAbs,
+            dirname: preloadAbs ? dirname(preloadAbs) : undefined,
+            preloadSource,
+            rendererUrl,
+          });
+        }
+      }
+    }
 
     let lazyVirtualAssets:
       | Map<string, () => Promise<{ body: string; contentType: string }>>
@@ -751,10 +1218,10 @@ export function startLiveLauncher(
       logBoot,
     });
 
-    // In `safe` mode, avoid attaching a permanent wildcard `"*"` IPC observer.
+    // In `safe` mode without selective kernel activation, avoid attaching a permanent wildcard "*" IPC observer.
     // Only register a targeted O(1) cmdName observer when at least one loaded
     // compat plugin defines `onLogin(uid)`.
-    if (isSafeMode && ipcInterceptor) {
+    if (isSafeMode && !kernelGrantsActive && ipcInterceptor) {
       const hasOnLoginPlugin = Array.from(compatHooks.values()).some(
         (h) => typeof h.onLogin === "function",
       );
@@ -800,7 +1267,7 @@ export function startLiveLauncher(
       currentRouterToken = startResult.router?.token || undefined;
 
       let daemonModeActive = false;
-      if (!isSafeMode && env.Y7NT_DAEMON === "1") {
+      if (activateKernel && env.Y7NT_DAEMON === "1") {
         const bridge = createDaemonBridge({
           profileRoot: host.profile.root,
           mode: host.mode,
@@ -822,6 +1289,38 @@ export function startLiveLauncher(
             "WARN",
             `Y7NT_DAEMON=1 requested but daemon unreachable (${connRes.fallbackReason ?? "unknown"}); falling back to in-process mode`,
           );
+        }
+      }
+
+      // Discover & load enabled vNext plugins (PermissionManager gates Tier 1/2 automatically).
+      if (host.runtime && discoveredVNext.length > 0) {
+        host.runtime.plugins.discover();
+        for (const entry of discoveredVNext) {
+          const id = entry.manifest.id;
+          if (!enablePluginsPreview || disabledSetPreview.has(id)) {
+            await host.runtime.plugins.disablePlugin(id, { suspendDependents: false });
+          }
+        }
+        if (enablePluginsPreview) {
+          const loadRes = await host.runtime.plugins.loadAll();
+          for (const id of loadRes.loaded) {
+            const snap = host.runtime.plugins.getStatus(id);
+            if (snap?.state === "active") {
+              loadedVNextPlugins.push(id);
+            } else if (snap?.state === "pending-approval" || snap?.state === "pending-reapproval") {
+              logBoot(
+                "INFO",
+                `vNext plugin "${id}" skipped (${snap.state}); awaiting user permission approval`,
+              );
+            }
+          }
+          for (const id of loadRes.failed) {
+            const snap = host.runtime.plugins.getStatus(id);
+            logBoot(
+              "ERROR",
+              `Failed to load vNext plugin "${id}": ${snap?.error ?? "unknown error"}`,
+            );
+          }
         }
       }
 
@@ -875,7 +1374,9 @@ export function startLiveLauncher(
     bootLogPath,
     runtimePath,
     loadedCompatPlugins,
+    loadedVNextPlugins,
     skippedPlugins,
+    kernelGrantsActive,
     wrapperLoaded: () => runtimeState.getFlags().wrapperLoaded,
     engineAttached: () => runtimeState.getFlags().engineAttached,
     sessionAttached: () => runtimeState.getFlags().sessionAttached,

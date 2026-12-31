@@ -17,6 +17,7 @@ import {
   SETTINGS_UI_PANEL_CSS,
   Y7NT_LOGO_SVG,
   Y7NT_PLUGINS_ICON_SVG,
+  Y7NT_STORE_SVG,
   Y7NT_DEFAULT_PLUGIN_SVG,
   Y7NT_SHIELD_SVG,
   Y7NT_BOT_SVG,
@@ -62,8 +63,8 @@ let _cachedSettingsUiSource: string | null = null;
  * Returns a self-contained ES2020 IIFE script safe for execution in the
  * Electron renderer main world. Registers all 12 `setting-*` custom elements,
  * installs `globalThis.__y7ntRendererRegistry` + the leak-free Vue component
- * hook proxy, and mounts the 2-page Y7NT v0.9.0 Settings UI (`Y7NT 信息` and
- * `插件管理`) on both `#/setting` and `/setting/settings/*` routes.
+ * hook proxy, and mounts the 3-page Y7NT v0.9.0 Settings UI (`Y7NT 信息`,
+ * `插件管理`, and `插件商店`) on both `#/setting` and `/setting/settings/*` routes.
  */
 export function serializeSettingsUiSource(): string {
   if (_cachedSettingsUiSource !== null) return _cachedSettingsUiSource;
@@ -85,6 +86,7 @@ export function serializeSettingsUiSource(): string {
   var PANEL_CSS = ${JSON.stringify(SETTINGS_UI_PANEL_CSS)};
   var Y7NT_LOGO_SVG = ${JSON.stringify(Y7NT_LOGO_SVG)};
   var PLUGINS_ICON_SVG = ${JSON.stringify(Y7NT_PLUGINS_ICON_SVG)};
+  var STORE_ICON_SVG = ${JSON.stringify(Y7NT_STORE_SVG)};
   var DEFAULT_PLUGIN_SVG = ${JSON.stringify(Y7NT_DEFAULT_PLUGIN_SVG)};
   var SHIELD_SVG = ${JSON.stringify(Y7NT_SHIELD_SVG)};
   var BOT_SVG = ${JSON.stringify(Y7NT_BOT_SVG)};
@@ -896,8 +898,75 @@ export function serializeSettingsUiSource(): string {
   }
 
   // -------------------------------------------------------------------------
-  // 3. Y7NT v0.9.0 Settings UI (2-page: Y7NT 信息 + 插件管理)
+  // 3. Y7NT v0.9.0 Settings UI (3-page: Y7NT 信息 + 插件管理 + 插件商店)
   // -------------------------------------------------------------------------
+
+  var PERM_INFO = {
+    "fs:plugin-data": ["safe", "插件数据目录", "读写插件自身数据目录"],
+    "storage:global": ["safe", "全局配置存储", "读写非账号隔离全局配置"],
+    "window:observe": ["safe", "窗口观察", "监听窗口创建与生命周期（只读）"],
+    "preload:register": ["safe", "Preload 注册", "注入受限 preload 脚本"],
+    "scheme:register": ["safe", "自定义协议", "注册隔离的自定义资源协议"],
+    "ipc:observe": ["safe", "IPC 观察", "只读观察 IPC 消息事件"],
+    "ipc:transform": ["elevated", "IPC 拦截修改", "拦截并修改 QQ 进程间 IPC 消息"],
+    "window:control": ["elevated", "窗口控制", "调整 QQ 窗口置顶、尺寸与样式"],
+    "network:external": ["elevated", "外部网络访问", "向外部地址发起 HTTP/WS 请求"],
+    "router:http": ["elevated", "本地 HTTP 路由", "暴露受 Token 保护的本地 HTTP API"],
+    "router:ws": ["elevated", "本地 WebSocket 路由", "暴露本地 WebSocket 推送通道"],
+    "storage:account": ["elevated", "账号隔离存储", "按登录账号哈希隔离读写数据"],
+    "native:read": ["kernel", "内核只读访问", "读取底层 wrapper.node 内核状态（高风险）"],
+    "native:listener": ["kernel", "内核事件监听", "挂载底层内核事件监听器（高风险）"],
+    "native:service": ["kernel", "内核服务调用", "调用底层内核服务 / Bot 动作（最高风险）"],
+  };
+
+  function getPermMeta(perm) {
+    if (Object.prototype.hasOwnProperty.call(PERM_INFO, perm)) {
+      var row = PERM_INFO[perm];
+      return { tier: row[0], label: row[1], desc: row[2] };
+    }
+    return { tier: "elevated", label: perm, desc: "自定义扩展权限，需确认后启用" };
+  }
+
+  function tierLabel(tier) {
+    if (tier === "kernel") return "内核权限";
+    if (tier === "elevated") return "扩展权限";
+    return "安全";
+  }
+
+  function tierBadgeClass(tier) {
+    if (tier === "kernel") return "y7nt-badge y7nt-badge-danger";
+    if (tier === "elevated") return "y7nt-badge y7nt-badge-warn";
+    return "y7nt-badge y7nt-badge-ok";
+  }
+
+  function invokeBridge(ns, method, channel) {
+    var args = Array.prototype.slice.call(arguments, 3);
+    var y = __root.y7nt;
+    if (y && y[ns] && typeof y[ns][method] === "function") {
+      return Promise.resolve(y[ns][method].apply(y[ns], args));
+    }
+    if (y && typeof y.invoke === "function") {
+      return Promise.resolve(y.invoke.apply(y, [channel].concat(args)));
+    }
+    return Promise.resolve({ ok: false, error: ns === "market" ? "market-unavailable" : "ipc-unavailable" });
+  }
+
+  function normalizeConfigSchema(raw) {
+    if (!raw || typeof raw !== "object") return [];
+    var src = raw.properties && typeof raw.properties === "object" && !Array.isArray(raw.properties)
+      ? raw.properties
+      : raw;
+    var out = [];
+    var keys = Object.keys(src);
+    for (var i = 0; i < keys.length; i++) {
+      var k = keys[i];
+      if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
+      var def = src[k];
+      if (!def || typeof def !== "object" || Array.isArray(def)) continue;
+      out.push({ key: k, def: def });
+    }
+    return out;
+  }
 
   function injectPanelStyles() {
     if (typeof document === "undefined" || !document.head) return;
@@ -1120,6 +1189,7 @@ export function serializeSettingsUiSource(): string {
 
   function createY7ntController() {
     var listeners = [];
+    var approvalHandler = null;
     var store = {
       state: null,
       perf: null,
@@ -1129,6 +1199,12 @@ export function serializeSettingsUiSource(): string {
       noticeMsg: "",
       noticeTone: "info",
       errorMsg: "",
+      marketEntries: [],
+      marketUpdates: [],
+      marketSettings: { autoCheckUpdates: true, mirrorPrefix: "" },
+      marketLoaded: false,
+      marketError: "",
+      marketLoading: false,
     };
 
     function notify() {
@@ -1136,6 +1212,12 @@ export function serializeSettingsUiSource(): string {
         try {
           listeners[i]();
         } catch (_e) {}
+      }
+    }
+
+    function openApprovalModal(req) {
+      if (approvalHandler && req && req.id) {
+        approvalHandler(req);
       }
     }
 
@@ -1244,12 +1326,203 @@ export function serializeSettingsUiSource(): string {
         if (res && res.ok) {
           if (res.slug) store.pendingRestartSlugs.add(res.slug);
           showRestartBanner("已安装 " + (res.name || res.slug) + "，重启 QQ 后生效");
-          void refreshState();
+          void refreshState().then(function () {
+            maybePromptApprovalAfterInstall(res);
+          });
         } else {
           showNotice("安装失败: " + ((res && res.error) || "无效插件包"), "danger");
         }
       }).catch(function (err) {
         showNotice("安装失败: " + (err && err.message ? err.message : String(err)), "danger");
+      });
+    }
+
+    function maybePromptApprovalAfterInstall(res) {
+      if (!res || !res.slug) return;
+      var installed = null;
+      for (var i = 0; i < store.plugins.length; i++) {
+        var p = store.plugins[i];
+        if (p && p.slug === res.slug) { installed = p; break; }
+      }
+      var perms =
+        (installed && Array.isArray(installed.missingPermissions) && installed.missingPermissions.length > 0 && installed.missingPermissions) ||
+        (installed && Array.isArray(installed.requestedPermissions) && installed.requestedPermissions) ||
+        (Array.isArray(res.requiredPermissions) ? res.requiredPermissions : []);
+      var needs =
+        Boolean(res.requiresApproval) ||
+        Boolean(installed && (installed.permissionStatus === "pending-approval" || installed.permissionStatus === "pending-reapproval"));
+      if (needs && perms.length > 0) {
+        openApprovalModal({
+          id: res.slug,
+          name: (installed && installed.name) || res.name || res.slug,
+          version: (installed && installed.version) || res.version || "0.0.0",
+          tier: (installed && installed.permissionTier) || res.permissionTier || "elevated",
+          permissions: perms,
+          added: (installed && installed.addedPermissions) || res.addedPermissions || [],
+        });
+      }
+    }
+
+    function grantPermissions(id, permissions, version) {
+      return invokeBridge("settings", "grantPermissions", "y7nt:settings:grantPermissions", id, permissions, version).then(function (res) {
+        if (res && res.ok) {
+          store.pendingRestartSlugs.add(id);
+          if (res.requiresRestart) showRestartBanner("已授权 " + id + "，重启 QQ 后生效");
+          else showNotice("已授权 " + id, "info");
+          void refreshState();
+        } else {
+          showNotice("授权失败: " + ((res && res.error) || "未知错误"), "danger");
+        }
+        return res;
+      }).catch(function (err) {
+        showNotice("授权失败: " + (err && err.message ? err.message : String(err)), "danger");
+        return { ok: false };
+      });
+    }
+
+    function revokePermissions(id, permissions) {
+      return invokeBridge("settings", "revokePermissions", "y7nt:settings:revokePermissions", id, permissions).then(function (res) {
+        if (res && res.ok) {
+          store.pendingRestartSlugs.add(id);
+          if (res.requiresRestart) showRestartBanner("已撤销 " + id + " 权限，重启 QQ 后生效");
+          else showNotice("已撤销 " + id + " 权限", "info");
+          void refreshState();
+        } else {
+          showNotice("撤销失败: " + ((res && res.error) || "未知错误"), "danger");
+        }
+        return res;
+      }).catch(function (err) {
+        showNotice("撤销失败: " + (err && err.message ? err.message : String(err)), "danger");
+        return { ok: false };
+      });
+    }
+
+    function disableConflicts(vnextId) {
+      return invokeBridge("settings", "disableConflicts", "y7nt:settings:disableConflicts", vnextId).then(function (res) {
+        if (res && res.ok) {
+          showRestartBanner("已停用与 " + vnextId + " 冲突的旧插件，重启 QQ 后生效");
+          void refreshState();
+        } else {
+          showNotice("停用冲突插件失败: " + ((res && res.error) || "未知错误"), "danger");
+        }
+        return res;
+      }).catch(function (err) {
+        showNotice("停用冲突插件失败: " + (err && err.message ? err.message : String(err)), "danger");
+        return { ok: false };
+      });
+    }
+
+    function setPluginConfig(id, key, value) {
+      return invokeBridge("settings", "setPluginConfig", "y7nt:settings:setPluginConfig", id, key, value).then(function (res) {
+        if (res && res.ok === false) {
+          showNotice("保存配置失败: " + (res.error || "未知错误"), "danger");
+          return res;
+        }
+        showNotice("已保存 " + id + " 配置: " + key, "info");
+        void refreshState();
+        return res;
+      }).catch(function (err) {
+        showNotice("保存配置失败: " + (err && err.message ? err.message : String(err)), "danger");
+        return { ok: false };
+      });
+    }
+
+    function loadMarketList(forceRefresh) {
+      store.marketLoading = true;
+      store.marketError = "";
+      notify();
+      var ch = forceRefresh ? "y7nt:market:refresh" : "y7nt:market:list";
+      var m = forceRefresh ? "refresh" : "list";
+      return invokeBridge("market", m, ch, m === "refresh" ? { force: true } : undefined).then(function (res) {
+        store.marketLoading = false;
+        if (!res || res.ok === false) {
+          store.marketError = (res && res.error) || "market-unavailable";
+          store.marketEntries = [];
+        } else {
+          store.marketEntries = Array.isArray(res.entries) ? res.entries : (Array.isArray(res.plugins) ? res.plugins : (Array.isArray(res) ? res : []));
+          store.marketLoaded = true;
+        }
+        notify();
+      }).catch(function (err) {
+        store.marketLoading = false;
+        store.marketError = err && err.message ? err.message : String(err);
+        notify();
+      });
+    }
+
+    function loadMarketSettings() {
+      return invokeBridge("market", "getSettings", "y7nt:market:getSettings").then(function (res) {
+        if (res && res.ok !== false) {
+          var s = res.settings || res;
+          store.marketSettings = {
+            autoCheckUpdates: s.autoCheckUpdates !== false,
+            mirrorPrefix: typeof s.mirrorPrefix === "string" ? s.mirrorPrefix : "",
+          };
+          notify();
+        }
+      }).catch(function () {});
+    }
+
+    function saveMarketSettings(patch) {
+      return invokeBridge("market", "setSettings", "y7nt:market:setSettings", patch).then(function (res) {
+        if (res && res.ok !== false) {
+          var s = res.settings || patch;
+          store.marketSettings = {
+            autoCheckUpdates: s.autoCheckUpdates !== undefined ? Boolean(s.autoCheckUpdates) : store.marketSettings.autoCheckUpdates,
+            mirrorPrefix: typeof s.mirrorPrefix === "string" ? s.mirrorPrefix : store.marketSettings.mirrorPrefix,
+          };
+          showNotice("商店设置已保存", "info");
+        } else {
+          showNotice("保存商店设置失败: " + ((res && res.error) || "未知错误"), "danger");
+        }
+        notify();
+      }).catch(function () {
+        showNotice("保存商店设置失败", "danger");
+      });
+    }
+
+    function checkMarketUpdates(force) {
+      return invokeBridge("market", "checkUpdates", "y7nt:market:checkUpdates", { force: Boolean(force) }).then(function (res) {
+        if (res && res.ok !== false) {
+          store.marketUpdates = Array.isArray(res.updates) ? res.updates : (Array.isArray(res) ? res : []);
+          if (force) {
+            showNotice(
+              store.marketUpdates.length > 0
+                ? "发现 " + store.marketUpdates.length + " 个官方插件可更新"
+                : "所有官方插件均为最新版本",
+              "info",
+            );
+          }
+          notify();
+        }
+      }).catch(function () {});
+    }
+
+    function installFromMarket(entry) {
+      return invokeBridge("market", "install", "y7nt:market:install", entry).then(function (res) {
+        if (res && res.ok) {
+          var installedId = res.id || res.slug || entry.id;
+          store.pendingRestartSlugs.add(installedId);
+          showRestartBanner("已从商店安装 " + (entry.name || installedId) + "，重启 QQ 后生效");
+          void refreshState().then(function () {
+            maybePromptApprovalAfterInstall({
+              slug: installedId,
+              name: entry.name || installedId,
+              version: res.version || entry.version,
+              requiresApproval: res.requiresApproval || (entry.tier && entry.tier !== "safe"),
+              permissionTier: res.permissionTier || entry.tier,
+              requiredPermissions: res.requiredPermissions || entry.permissions,
+              addedPermissions: res.addedPermissions,
+            });
+          });
+          void checkMarketUpdates(false);
+        } else {
+          showNotice("安装失败: " + ((res && res.error) || "未知错误"), "danger");
+        }
+        return res;
+      }).catch(function (err) {
+        showNotice("安装失败: " + (err && err.message ? err.message : String(err)), "danger");
+        return { ok: false };
       });
     }
 
@@ -1338,6 +1611,17 @@ export function serializeSettingsUiSource(): string {
       togglePlugin: togglePlugin,
       installFromFile: installFromFile,
       deletePlugin: deletePlugin,
+      grantPermissions: grantPermissions,
+      revokePermissions: revokePermissions,
+      disableConflicts: disableConflicts,
+      setPluginConfig: setPluginConfig,
+      loadMarketList: loadMarketList,
+      loadMarketSettings: loadMarketSettings,
+      saveMarketSettings: saveMarketSettings,
+      checkMarketUpdates: checkMarketUpdates,
+      installFromMarket: installFromMarket,
+      setApprovalHandler: function (fn) { approvalHandler = fn; },
+      openApprovalModal: openApprovalModal,
       copyRouterToken: copyRouterToken,
       copyDiagnostics: copyDiagnostics,
       showNotice: showNotice,
@@ -1368,10 +1652,15 @@ export function serializeSettingsUiSource(): string {
     var versionPill = el("span", "y7nt-badge y7nt-badge-brand y7nt-badge-mono", "v" + Y7NT_VERSION);
     var securityPill = el("span", "y7nt-badge");
     securityPill.style.display = "none";
+    var kernelWarnPill = el("span", "y7nt-badge y7nt-badge-danger y7nt-badge-shield");
+    kernelWarnPill.style.display = "none";
+    kernelWarnPill.innerHTML = WARNING_SVG;
+    kernelWarnPill.appendChild(el("span", "", "内核权限已授权"));
     var wrapperPill = el("span", "y7nt-badge", "wrapper: ...");
-    var milkyPill = el("span", "y7nt-badge", "Milky: ...");
+    var milkyPill = el("span", "y7nt-badge", "OneBot v11: 推荐");
     heroPills.appendChild(versionPill);
     heroPills.appendChild(securityPill);
+    heroPills.appendChild(kernelWarnPill);
     heroPills.appendChild(wrapperPill);
     heroPills.appendChild(milkyPill);
     hero.appendChild(heroPills);
@@ -1447,12 +1736,22 @@ export function serializeSettingsUiSource(): string {
     var profileLink = el("setting-link", "y7nt-kv-val", "...");
     makeMetaRow("Profile 路径", profileLink);
 
-    var milkyVal = el("span", "y7nt-kv-val", "...");
-    makeMetaRow("@y7nt/bot-milky", milkyVal);
+    var milkyVal = el("span", "y7nt-kv-val", "OneBot v11 (y7nt-bot-onebot11) · Milky 可选兼容");
+    makeMetaRow("推荐 Bot 协议", milkyVal);
 
     metaCard.appendChild(metaList);
     metaSec.appendChild(metaCard);
     root.appendChild(metaSec);
+
+    // 4b. Permissions Ledger Section
+    var permSec = makeSection("权限管理");
+    var permCard = el("div", "y7nt-card");
+    var permList = el("div", "y7nt-meta-list");
+    var permEmpty = el("div", "y7nt-empty", "暂无已授权的扩展或内核权限（全部插件运行在安全沙箱）");
+    permCard.appendChild(permList);
+    permCard.appendChild(permEmpty);
+    permSec.appendChild(permCard);
+    root.appendChild(permSec);
 
     // 5. Per-Plugin Latency Table
     var perfSec = makeSection("插件延迟排行");
@@ -1675,22 +1974,62 @@ export function serializeSettingsUiSource(): string {
           wrapperPill.className = "y7nt-badge " + (state.wrapperHooked ? "y7nt-badge-ok" : "y7nt-badge-warn");
         }
 
+        var permsObj = state.permissions && typeof state.permissions === "object" ? state.permissions : null;
+        var kernelActive = Boolean(permsObj && permsObj.kernelGrantsActive);
+        kernelWarnPill.style.display = kernelActive ? "inline-flex" : "none";
+
         var mCount = typeof state.milkyActionsCount === "number" ? state.milkyActionsCount : 0;
         var mVer = state.milkyVersion || "1.3.0";
         if (state.milkyLoaded) {
           milkyPill.textContent = "";
           milkyPill.className = "y7nt-badge y7nt-badge-ok";
           milkyPill.appendChild(el("span", "y7nt-live-dot"));
-          milkyPill.appendChild(el("span", "", "Milky v" + mVer + " · " + mCount));
-          milkyVal.textContent = "已加载 · Milky v" + mVer + " · " + mCount + " actions";
+          milkyPill.appendChild(el("span", "", "OneBot v11 推荐 · Milky v" + mVer));
+          milkyVal.textContent = "推荐 OneBot v11 (y7nt-bot-onebot11)；Milky 可选兼容已加载 (" + mCount + " actions)";
         } else if (isSafeMode) {
-          milkyPill.textContent = "Milky: 待机";
-          milkyPill.className = "y7nt-badge";
-          milkyVal.textContent = "安全模式下按需待机（零端口）";
+          milkyPill.textContent = "OneBot v11: 推荐";
+          milkyPill.className = "y7nt-badge y7nt-badge-brand";
+          milkyVal.textContent = "推荐 OneBot v11 (y7nt-bot-onebot11) · Milky 可选兼容（安全模式零端口）";
         } else {
-          milkyPill.textContent = "Milky: 未加载";
-          milkyPill.className = "y7nt-badge y7nt-badge-warn";
-          milkyVal.textContent = "未加载";
+          milkyPill.textContent = "OneBot v11: 推荐";
+          milkyPill.className = "y7nt-badge";
+          milkyVal.textContent = "推荐 OneBot v11 (y7nt-bot-onebot11) · Milky 可选兼容（未加载）";
+        }
+
+        // Render Permissions Ledger
+        var grants = permsObj && Array.isArray(permsObj.grants) ? permsObj.grants : [];
+        permList.textContent = "";
+        if (grants.length === 0) {
+          permList.style.display = "none";
+          permEmpty.style.display = "block";
+        } else {
+          permList.style.display = "flex";
+          permEmpty.style.display = "none";
+          for (var gi = 0; gi < grants.length; gi++) {
+            (function (g) {
+              var gRow = el("div", "y7nt-ledger-row");
+              var gMain = el("div", "y7nt-ledger-main");
+              var gHead = el("div", "y7nt-pill-row");
+              gHead.appendChild(el("strong", "", g.name || g.id));
+              gHead.appendChild(el("span", "y7nt-badge y7nt-badge-mono", "v" + (g.version || "0.0.0")));
+              gHead.appendChild(el("span", tierBadgeClass(g.tier), tierLabel(g.tier)));
+              var gPerms = el("div", "y7nt-pill-row");
+              var list = Array.isArray(g.granted) ? g.granted : [];
+              for (var pi = 0; pi < list.length; pi++) {
+                var pm = getPermMeta(list[pi]);
+                gPerms.appendChild(el("span", "y7nt-chip-dep", pm.label + " (" + list[pi] + ")"));
+              }
+              gMain.appendChild(gHead);
+              gMain.appendChild(gPerms);
+              var revBtn = makeBtn("y7nt-btn y7nt-btn-sm y7nt-btn-danger-ghost", "", "撤销");
+              revBtn.btn.addEventListener("click", function () {
+                void ctrl.revokePermissions(g.id);
+              });
+              gRow.appendChild(gMain);
+              gRow.appendChild(revBtn.btn);
+              permList.appendChild(gRow);
+            })(grants[gi]);
+          }
         }
 
         var perfBoostVal = state.perfBoost !== undefined ? state.perfBoost : (cfg.perfBoost !== undefined ? cfg.perfBoost : true);
@@ -1760,8 +2099,24 @@ export function serializeSettingsUiSource(): string {
     // 2. Banners (synced with shared controller)
     var restartBanner = makeBanner("", WARNING_SVG);
     var noticeBanner = makeBanner("y7nt-banner-info", INFO_SVG);
+    var conflictBanner = el("div", "y7nt-banner");
+    conflictBanner.setAttribute("data-banner", "conflicts");
+    var conflictMain = el("div", "y7nt-banner-main");
+    conflictMain.appendChild(svgSpan("", WARNING_SVG));
+    var conflictText = el("span", "", "");
+    conflictMain.appendChild(conflictText);
+    var conflictBtn = makeBtn("y7nt-btn y7nt-btn-sm", "", "一键停用旧插件");
+    var activeConflictVnextId = "";
+    conflictBtn.btn.addEventListener("click", function () {
+      if (activeConflictVnextId) void ctrl.disableConflicts(activeConflictVnextId);
+    });
+    conflictBanner.appendChild(conflictMain);
+    conflictBanner.appendChild(conflictBtn.btn);
     root.appendChild(restartBanner.bar);
+    root.appendChild(conflictBanner);
     root.appendChild(noticeBanner.bar);
+
+    var expandedConfigs = new Set();
 
     // 3. Search & Segmented Filter Toolbar
     var toolbar = el("div", "y7nt-toolbar");
@@ -2028,8 +2383,11 @@ export function serializeSettingsUiSource(): string {
         var lat = latMap[p.slug];
         parts.push(
           p.slug + "|" + (p.name || "") + "|" + (p.version || "") + "|" + (p.type || "") + "|" +
+          (p.pluginFormat || "") + "|" + (p.permissionTier || "") + "|" + (p.permissionStatus || "") + "|" +
           (p.description || "") + "|" + (p.disabled ? 1 : 0) + "|" + (p.pendingDelete ? 1 : 0) + "|" +
           (p.incompatible ? 1 : 0) + "|" + (p.replacedByShim ? 1 : 0) + "|" + (p.virtual ? 1 : 0) + "|" +
+          (expandedConfigs.has(p.slug) ? 1 : 0) + "|" + (p.configValues ? JSON.stringify(p.configValues) : "") + "|" +
+          (Array.isArray(p.conflicts) ? p.conflicts.join(",") : "") + "|" +
           formatAuthorsText(p.authors) + "|" + normalizeSafeHttpUrl(p.repository) + "|" +
           (Array.isArray(p.dependencies) ? p.dependencies.join(",") : "") + "|" + (p.thumb || "") + "|" +
           (lat ? (lat.calls || lat.count || 0) + ":" + (lat.avgMs ?? lat.meanMs ?? "") + ":" + (lat.slowCalls || 0) + ":" + (lat.throttled || lat.isolated ? 1 : 0) : ""),
@@ -2107,11 +2465,14 @@ export function serializeSettingsUiSource(): string {
 
       for (var mi = 0; mi < matched.length; mi++) {
         (function (p) {
-          var card = el("div", "y7nt-plugin-card");
+          var cfgFields = p.pluginFormat === "vnext" ? normalizeConfigSchema(p.configSchema) : [];
+          var hasCfg = cfgFields.length > 0;
+          var card = el("div", "y7nt-plugin-card" + (hasCfg ? " y7nt-plugin-card-col" : ""));
           card.setAttribute("data-slug", p.slug);
           if (p.disabled) card.classList.add("y7nt-plugin-disabled");
           if (p.pendingDelete) card.classList.add("y7nt-plugin-deleted");
           if (p.incompatible) card.classList.add("y7nt-plugin-incompatible");
+          var cardTop = hasCfg ? el("div", "y7nt-plugin-card-top") : card;
 
           var tile = el("div", "y7nt-plugin-tile " + hashTileClass(p.slug, p.replacedByShim));
           var thumbSrc = normalizeThumbUrl(p.thumb);
@@ -2133,7 +2494,24 @@ export function serializeSettingsUiSource(): string {
           var head = el("div", "y7nt-plugin-head");
           head.appendChild(el("span", "y7nt-plugin-name", p.name || p.slug));
           head.appendChild(el("span", "y7nt-badge y7nt-badge-mono", "v" + (p.version || "0.0.0")));
+          if (p.pluginFormat === "vnext") {
+            head.appendChild(el("span", "y7nt-badge y7nt-badge-brand", "vNext"));
+          } else if (p.pluginFormat === "v4") {
+            head.appendChild(el("span", "y7nt-badge", "LLQQNT v4"));
+          }
           if (p.type) head.appendChild(el("span", "y7nt-badge", p.type));
+          if (p.permissionStatus === "pending-reapproval") {
+            head.appendChild(el("span", "y7nt-badge y7nt-badge-danger", "需重审"));
+          } else if (p.permissionStatus === "pending-approval") {
+            head.appendChild(el("span", "y7nt-badge y7nt-badge-warn", "待授权"));
+          }
+          if (p.permissionTier === "kernel") {
+            head.appendChild(el("span", "y7nt-badge y7nt-badge-danger", "内核权限"));
+          } else if (p.permissionTier === "elevated") {
+            head.appendChild(el("span", "y7nt-badge y7nt-badge-warn", "扩展权限"));
+          } else if (p.pluginFormat === "vnext") {
+            head.appendChild(el("span", "y7nt-badge y7nt-badge-ok", "安全"));
+          }
           if (p.replacedByShim) {
             head.appendChild(el("span", "y7nt-badge y7nt-badge-brand", "Y7NT Clean-Room 替代"));
           } else if (p.incompatible) {
@@ -2205,6 +2583,30 @@ export function serializeSettingsUiSource(): string {
           }
 
           var actions = el("div", "y7nt-plugin-actions");
+          var needsApproval = p.permissionStatus === "pending-approval" || p.permissionStatus === "pending-reapproval";
+          if (needsApproval) {
+            var approveBtn = makeBtn("y7nt-btn y7nt-btn-sm y7nt-btn-primary", "", p.permissionStatus === "pending-reapproval" ? "重新授权" : "授权并启用");
+            approveBtn.btn.addEventListener("click", function () {
+              ctrl.openApprovalModal({
+                id: p.slug,
+                name: p.name || p.slug,
+                version: p.version || "0.0.0",
+                tier: p.permissionTier || "elevated",
+                permissions: (Array.isArray(p.requestedPermissions) && p.requestedPermissions.length > 0) ? p.requestedPermissions : (p.missingPermissions || []),
+                added: p.addedPermissions || [],
+              });
+            });
+            actions.appendChild(approveBtn.btn);
+          }
+          if (hasCfg) {
+            var cfgToggle = makeBtn("y7nt-btn y7nt-btn-sm", "", expandedConfigs.has(p.slug) ? "收起配置" : "配置");
+            cfgToggle.btn.addEventListener("click", function () {
+              if (expandedConfigs.has(p.slug)) expandedConfigs.delete(p.slug);
+              else expandedConfigs.add(p.slug);
+              renderList(true);
+            });
+            actions.appendChild(cfgToggle.btn);
+          }
           var sw = el("setting-switch");
           var enabled = !p.disabled;
           safeToggleAttr(sw, "is-active", enabled);
@@ -2232,9 +2634,74 @@ export function serializeSettingsUiSource(): string {
             actions.appendChild(del.btn);
           }
 
-          card.appendChild(tile);
-          card.appendChild(main);
-          card.appendChild(actions);
+          cardTop.appendChild(tile);
+          cardTop.appendChild(main);
+          cardTop.appendChild(actions);
+          if (hasCfg) {
+            card.appendChild(cardTop);
+            if (expandedConfigs.has(p.slug)) {
+              var cfgWrap = el("div", "y7nt-cfg-wrap");
+              cfgWrap.setAttribute("data-config-for", p.slug);
+              var cfgVals = p.configValues && typeof p.configValues === "object" ? p.configValues : {};
+              for (var ci = 0; ci < cfgFields.length; ci++) {
+                (function (f) {
+                  var d = f.def;
+                  var row = el("div", "y7nt-cfg-row");
+                  var lblBox = el("div", "y7nt-policy-text");
+                  lblBox.appendChild(el("div", "y7nt-policy-title", d.title || d.label || f.key));
+                  if (d.description) lblBox.appendChild(el("div", "y7nt-policy-desc", d.description));
+                  row.appendChild(lblBox);
+                  var curVal = Object.prototype.hasOwnProperty.call(cfgVals, f.key) ? cfgVals[f.key] : d.default;
+                  if (Array.isArray(d.enum)) {
+                    var sel = el("select", "y7nt-cfg-select");
+                    sel.setAttribute("data-cfg-key", f.key);
+                    for (var ei = 0; ei < d.enum.length; ei++) {
+                      var ov = String(d.enum[ei]);
+                      var opt = el("option", "", ov);
+                      opt.value = ov;
+                      if (String(curVal) === ov) opt.selected = true;
+                      sel.appendChild(opt);
+                    }
+                    sel.addEventListener("change", function () {
+                      void ctrl.setPluginConfig(p.slug, f.key, sel.value);
+                    });
+                    row.appendChild(sel);
+                  } else if (d.type === "boolean") {
+                    var csw = el("setting-switch");
+                    csw.setAttribute("data-cfg-key", f.key);
+                    safeToggleAttr(csw, "is-active", Boolean(curVal));
+                    csw.addEventListener("click", function () {
+                      var nv = !csw.hasAttribute("is-active");
+                      safeToggleAttr(csw, "is-active", nv);
+                      void ctrl.setPluginConfig(p.slug, f.key, nv);
+                    });
+                    row.appendChild(csw);
+                  } else if (d.type === "number" || d.type === "integer") {
+                    var ninp = el("input", "y7nt-cfg-input");
+                    ninp.type = "number";
+                    ninp.setAttribute("data-cfg-key", f.key);
+                    ninp.value = curVal !== undefined && curVal !== null ? String(curVal) : "";
+                    ninp.addEventListener("change", function () {
+                      var parsed = d.type === "integer" ? parseInt(ninp.value, 10) : parseFloat(ninp.value);
+                      if (Number.isFinite(parsed)) void ctrl.setPluginConfig(p.slug, f.key, parsed);
+                    });
+                    row.appendChild(ninp);
+                  } else {
+                    var tinp = el("input", "y7nt-cfg-input");
+                    tinp.type = d.secret === true ? "password" : "text";
+                    tinp.setAttribute("data-cfg-key", f.key);
+                    tinp.value = curVal !== undefined && curVal !== null ? String(curVal) : "";
+                    tinp.addEventListener("change", function () {
+                      void ctrl.setPluginConfig(p.slug, f.key, tinp.value);
+                    });
+                    row.appendChild(tinp);
+                  }
+                  cfgWrap.appendChild(row);
+                })(cfgFields[ci]);
+              }
+              card.appendChild(cfgWrap);
+            }
+          }
           listEl.appendChild(card);
         })(matched[mi]);
       }
@@ -2242,6 +2709,23 @@ export function serializeSettingsUiSource(): string {
 
     function sync() {
       ctrl.syncBanners(restartBanner, noticeBanner);
+      var st = ctrl.store.state;
+      var conflicts = st && Array.isArray(st.conflicts) ? st.conflicts : [];
+      if (conflicts.length > 0) {
+        activeConflictVnextId = conflicts[0].vnextId || "";
+        var names = [];
+        for (var ci = 0; ci < conflicts.length; ci++) {
+          var c = conflicts[ci];
+          if (c && c.vnextId === activeConflictVnextId) {
+            names.push(c.replacesName || c.replacesSlug);
+          }
+        }
+        conflictText.textContent = "检测到替代冲突：" + (conflicts[0].vnextName || activeConflictVnextId) + " 与旧插件 " + names.join("、") + " 同时启用";
+        conflictBanner.classList.add("is-visible");
+      } else {
+        activeConflictVnextId = "";
+        conflictBanner.classList.remove("is-visible");
+      }
       syncFilterPills();
       renderList();
     }
@@ -2249,6 +2733,356 @@ export function serializeSettingsUiSource(): string {
     ctrl.subscribe(sync);
     view.appendChild(root);
     sync();
+  }
+
+  function createPermissionModal(hostRoot, ctrl) {
+    var modal = el("setting-modal");
+    modal.setAttribute("data-title", "权限授权确认");
+    modal.setAttribute("data-modal", "permissions");
+    var body = el("div", "y7nt-modal-body");
+    var target = el("div", "y7nt-modal-target");
+    var tName = el("strong", "", "");
+    var tMeta = el("span", "", "");
+    var tTier = el("span", "y7nt-badge", "");
+    target.appendChild(tName);
+    target.appendChild(el("span", "", " "));
+    target.appendChild(tMeta);
+    target.appendChild(el("span", "", " "));
+    target.appendChild(tTier);
+
+    var permList = el("div", "y7nt-perm-list");
+    var kernelLabel = el("label", "y7nt-perm-check");
+    var kernelBox = el("input");
+    kernelBox.type = "checkbox";
+    kernelBox.setAttribute("data-confirm-kernel", "1");
+    kernelLabel.appendChild(kernelBox);
+    kernelLabel.appendChild(el("span", "", "我已知晓内核权限风险（允许访问底层 wrapper.node / Bot 服务），同意为此插件授予内核权限。"));
+
+    var actions = el("div", "y7nt-modal-actions");
+    var cancelBtn = makeBtn("y7nt-btn", "", "取消");
+    var confirmBtn = makeBtn("y7nt-btn y7nt-btn-primary", "", "同意授权");
+    confirmBtn.btn.setAttribute("data-perm-confirm", "1");
+    actions.appendChild(cancelBtn.btn);
+    actions.appendChild(confirmBtn.btn);
+
+    body.appendChild(target);
+    body.appendChild(permList);
+    body.appendChild(kernelLabel);
+    body.appendChild(actions);
+    modal.appendChild(body);
+    hostRoot.appendChild(modal);
+
+    var activeReq = null;
+    function close() {
+      activeReq = null;
+      safeToggleAttr(modal, "is-active", false);
+    }
+    kernelBox.addEventListener("change", function () {
+      if (activeReq && activeReq.tier === "kernel") {
+        confirmBtn.btn.disabled = !kernelBox.checked;
+      }
+    });
+    cancelBtn.btn.addEventListener("click", close);
+    confirmBtn.btn.addEventListener("click", function () {
+      if (!activeReq) return;
+      if (activeReq.tier === "kernel" && !kernelBox.checked) return;
+      var req = activeReq;
+      close();
+      void ctrl.grantPermissions(req.id, req.permissions, req.version);
+    });
+
+    ctrl.setApprovalHandler(function (req) {
+      activeReq = req;
+      var perms = Array.isArray(req.permissions) ? req.permissions : [];
+      var addedSet = new Set(Array.isArray(req.added) ? req.added : []);
+      var tier = req.tier || "elevated";
+      for (var i = 0; i < perms.length; i++) {
+        if (getPermMeta(perms[i]).tier === "kernel") tier = "kernel";
+      }
+      activeReq.tier = tier;
+      tName.textContent = req.name || req.id;
+      tMeta.textContent = req.id + " v" + (req.version || "0.0.0");
+      tTier.className = tierBadgeClass(tier);
+      tTier.textContent = tierLabel(tier);
+
+      permList.textContent = "";
+      for (var pi = 0; pi < perms.length; pi++) {
+        var p = perms[pi];
+        var pm = getPermMeta(p);
+        var item = el("div", "y7nt-perm-item");
+        var left = el("div", "y7nt-policy-text");
+        var titleRow = el("div", "y7nt-pill-row");
+        titleRow.appendChild(el("strong", "", pm.label));
+        titleRow.appendChild(el("span", "y7nt-badge y7nt-badge-mono", p));
+        if (addedSet.has(p)) {
+          titleRow.appendChild(el("span", "y7nt-badge y7nt-badge-danger", "新增"));
+        }
+        left.appendChild(titleRow);
+        left.appendChild(el("div", "y7nt-policy-desc", pm.desc));
+        item.appendChild(left);
+        item.appendChild(el("span", tierBadgeClass(pm.tier), tierLabel(pm.tier)));
+        permList.appendChild(item);
+      }
+
+      kernelBox.checked = false;
+      kernelLabel.style.display = tier === "kernel" ? "flex" : "none";
+      confirmBtn.btn.disabled = tier === "kernel";
+      safeToggleAttr(modal, "is-active", true);
+    });
+  }
+
+  function buildY7ntMarketPanel(view, ctrl) {
+    view.textContent = "";
+    var root = el("div", "y7nt-panel");
+    var sourceFilter = "official";
+    var catFilter = "all";
+    var searchQuery = "";
+    var installingIds = new Set();
+
+    // 1. Header
+    var header = el("div", "y7nt-plugins-header");
+    var headerMain = el("div", "y7nt-plugins-header-main");
+    headerMain.appendChild(el("div", "y7nt-hero-title", "插件商店"));
+    headerMain.appendChild(el("div", "y7nt-hero-sub", "Y7NT 官方 Manifest vNext 插件（SHA-256 校验）与 LLQQNT v4 社区列表"));
+    var headerBtns = el("div", "y7nt-btn-group");
+    var checkUpdBtn = makeBtn("y7nt-btn", REFRESH_SVG, "检查更新");
+    var refreshBtn = makeBtn("y7nt-btn y7nt-btn-primary", REFRESH_SVG, "刷新列表");
+    checkUpdBtn.btn.addEventListener("click", function () { void ctrl.checkMarketUpdates(true); });
+    refreshBtn.btn.addEventListener("click", function () { void ctrl.loadMarketList(true); });
+    headerBtns.appendChild(checkUpdBtn.btn);
+    headerBtns.appendChild(refreshBtn.btn);
+    header.appendChild(headerMain);
+    header.appendChild(headerBtns);
+    root.appendChild(header);
+
+    // 2. Banners
+    var updateBanner = makeBanner("y7nt-banner-info", INFO_SVG);
+    updateBanner.bar.setAttribute("data-banner", "market-updates");
+    var restartBanner = makeBanner("", WARNING_SVG);
+    var noticeBanner = makeBanner("y7nt-banner-info", INFO_SVG);
+    root.appendChild(updateBanner.bar);
+    root.appendChild(restartBanner.bar);
+    root.appendChild(noticeBanner.bar);
+
+    // 3. Mirror & Auto-check settings strip
+    var settingsCard = el("div", "y7nt-card y7nt-market-settings");
+    var mirrorWrap = el("div", "y7nt-market-mirror");
+    mirrorWrap.appendChild(el("span", "y7nt-meta-key", "镜像前缀"));
+    var mirrorInput = el("input", "y7nt-market-input");
+    mirrorInput.type = "text";
+    mirrorInput.setAttribute("placeholder", "可选，如 https://ghproxy.example/");
+    mirrorInput.setAttribute("data-market-mirror", "1");
+    var saveMirrorBtn = makeBtn("y7nt-btn y7nt-btn-sm", "", "保存");
+    saveMirrorBtn.btn.addEventListener("click", function () {
+      void ctrl.saveMarketSettings({ mirrorPrefix: mirrorInput.value.trim() });
+    });
+    mirrorWrap.appendChild(mirrorInput);
+    mirrorWrap.appendChild(saveMirrorBtn.btn);
+
+    var autoWrap = el("div", "y7nt-router-row");
+    autoWrap.appendChild(el("span", "y7nt-meta-key", "每日静默检查官方更新"));
+    var autoSw = el("setting-switch");
+    autoSw.setAttribute("data-market-autoupdate", "1");
+    autoSw.addEventListener("click", function () {
+      var next = !autoSw.hasAttribute("is-active");
+      safeToggleAttr(autoSw, "is-active", next);
+      void ctrl.saveMarketSettings({ autoCheckUpdates: next });
+    });
+    autoWrap.appendChild(autoSw);
+    settingsCard.appendChild(mirrorWrap);
+    settingsCard.appendChild(autoWrap);
+    root.appendChild(settingsCard);
+
+    // 4. Source tabs + search + category pills
+    var toolbar = el("div", "y7nt-toolbar");
+    var srcTabs = el("div", "y7nt-src-tabs");
+    var srcBtns = {};
+    var srcDefs = [["official", "Y7NT 官方"], ["community-v4", "LLQQNT 社区"]];
+    for (var si = 0; si < srcDefs.length; si++) {
+      (function (k, label) {
+        var b = el("button", "y7nt-filter-pill" + (k === sourceFilter ? " is-active" : ""), label);
+        b.type = "button";
+        b.setAttribute("data-source", k);
+        b.addEventListener("click", function () {
+          sourceFilter = k;
+          render();
+        });
+        srcTabs.appendChild(b);
+        srcBtns[k] = b;
+      })(srcDefs[si][0], srcDefs[si][1]);
+    }
+    var searchBox = el("div", "y7nt-search-box");
+    searchBox.appendChild(svgSpan("y7nt-search-icon", SEARCH_SVG));
+    var searchInput = el("input", "y7nt-search-input");
+    searchInput.type = "search";
+    searchInput.setAttribute("placeholder", "搜索商店插件...");
+    searchInput.addEventListener("input", function () {
+      searchQuery = String(searchInput.value || "");
+      render();
+    });
+    searchBox.appendChild(searchInput);
+    toolbar.appendChild(srcTabs);
+    toolbar.appendChild(searchBox);
+    root.appendChild(toolbar);
+
+    var catBar = el("div", "y7nt-filter-bar");
+    var catBtns = {};
+    var catDefs = [
+      ["all", "全部"],
+      ["bot", "Bot"],
+      ["essentials", "精华"],
+      ["privacy", "隐私"],
+      ["theme", "主题"],
+      ["utility", "工具"],
+      ["devtools", "开发"],
+    ];
+    for (var ci = 0; ci < catDefs.length; ci++) {
+      (function (k, label) {
+        var b = el("button", "y7nt-filter-pill" + (k === catFilter ? " is-active" : ""), label);
+        b.type = "button";
+        b.setAttribute("data-category", k);
+        b.addEventListener("click", function () {
+          catFilter = k;
+          render();
+        });
+        catBar.appendChild(b);
+        catBtns[k] = b;
+      })(catDefs[ci][0], catDefs[ci][1]);
+    }
+    root.appendChild(catBar);
+
+    // 5. Store cards container
+    var listEl = el("div", "y7nt-plugin-list");
+    root.appendChild(listEl);
+
+    function render() {
+      ctrl.syncBanners(restartBanner, noticeBanner);
+      var ms = ctrl.store.marketSettings || {};
+      if (mirrorInput.value !== ms.mirrorPrefix && (typeof document === "undefined" || document.activeElement !== mirrorInput)) {
+        mirrorInput.value = ms.mirrorPrefix || "";
+      }
+      safeToggleAttr(autoSw, "is-active", ms.autoCheckUpdates !== false);
+
+      var updMap = {};
+      var updates = ctrl.store.marketUpdates || [];
+      if (updates.length > 0) {
+        var ids = [];
+        for (var ui = 0; ui < updates.length; ui++) {
+          updMap[updates[ui].id] = updates[ui];
+          ids.push(updates[ui].id);
+        }
+        updateBanner.text.textContent = "发现 " + updates.length + " 个官方插件可更新：" + ids.join("、");
+        updateBanner.bar.classList.add("is-visible");
+      } else {
+        updateBanner.bar.classList.remove("is-visible");
+      }
+
+      for (var sk in srcBtns) srcBtns[sk].classList.toggle("is-active", sk === sourceFilter);
+      for (var ck in catBtns) catBtns[ck].classList.toggle("is-active", ck === catFilter);
+
+      listEl.textContent = "";
+      if (ctrl.store.marketLoading) {
+        listEl.appendChild(el("div", "y7nt-empty", "正在加载插件商店..."));
+        return;
+      }
+      if (ctrl.store.marketError) {
+        var errBox = el("div", "y7nt-empty-state");
+        errBox.appendChild(svgSpan("", EMPTY_SVG));
+        errBox.appendChild(el("div", "y7nt-empty-title", ctrl.store.marketError === "market-unavailable" ? "插件商店模块未加载" : "加载失败"));
+        errBox.appendChild(el("div", "y7nt-empty-desc", ctrl.store.marketError === "market-unavailable" ? "当前运行环境未包含 @y7nt/plugin-market，请确认安装包完整后重试。" : ctrl.store.marketError));
+        listEl.appendChild(errBox);
+        return;
+      }
+
+      var installedMap = {};
+      for (var ip = 0; ip < ctrl.store.plugins.length; ip++) {
+        var pl = ctrl.store.plugins[ip];
+        if (pl && pl.slug) installedMap[pl.slug] = pl;
+      }
+
+      var q = searchQuery.trim().toLowerCase();
+      var allEntries = ctrl.store.marketEntries || [];
+      var shown = [];
+      for (var i = 0; i < allEntries.length; i++) {
+        var e = allEntries[i];
+        if (!e) continue;
+        var src = e.source || "official";
+        if (src !== sourceFilter) continue;
+        if (catFilter !== "all" && String(e.category || "").toLowerCase() !== catFilter) continue;
+        if (q) {
+          var hay = (String(e.name || "") + " " + String(e.id || "") + " " + String(e.description || "")).toLowerCase();
+          if (hay.indexOf(q) < 0) continue;
+        }
+        shown.push(e);
+      }
+
+      if (shown.length === 0) {
+        var emptyBox = el("div", "y7nt-empty-state");
+        emptyBox.appendChild(svgSpan("", EMPTY_SVG));
+        emptyBox.appendChild(el("div", "y7nt-empty-title", "暂无匹配插件"));
+        emptyBox.appendChild(el("div", "y7nt-empty-desc", "可切换来源标签、调整分类筛选或点击“刷新列表”。"));
+        listEl.appendChild(emptyBox);
+        return;
+      }
+
+      for (var mi = 0; mi < shown.length; mi++) {
+        (function (e) {
+          var card = el("div", "y7nt-plugin-card");
+          card.setAttribute("data-market-id", e.id);
+          var tile = el("div", "y7nt-plugin-tile " + hashTileClass(e.id, false));
+          tile.textContent = getMonogram(e.name, e.id);
+
+          var main = el("div", "y7nt-plugin-main");
+          var head = el("div", "y7nt-plugin-head");
+          head.appendChild(el("span", "y7nt-plugin-name", e.name || e.id));
+          head.appendChild(el("span", "y7nt-badge y7nt-badge-mono", "v" + (e.version || "0.0.0")));
+          var isOfficial = (e.source || "official") === "official";
+          head.appendChild(el("span", isOfficial ? "y7nt-badge y7nt-badge-brand" : "y7nt-badge", isOfficial ? "Y7NT 官方" : "LLQQNT 社区"));
+          if (e.tier) head.appendChild(el("span", tierBadgeClass(e.tier), tierLabel(e.tier)));
+          if (e.archived) head.appendChild(el("span", "y7nt-badge y7nt-badge-danger", "已归档"));
+          var risks = Array.isArray(e.risks) ? e.risks : [];
+          for (var ri = 0; ri < risks.length; ri++) {
+            head.appendChild(el("span", "y7nt-badge y7nt-badge-warn", String(risks[ri])));
+          }
+          var upd = updMap[e.id];
+          if (upd) {
+            head.appendChild(el("span", "y7nt-badge y7nt-badge-brand", "可更新 v" + upd.latestVersion));
+            if (upd.requiresReapproval) head.appendChild(el("span", "y7nt-badge y7nt-badge-danger", "需重审"));
+          }
+          main.appendChild(head);
+          if (e.description) main.appendChild(el("div", "y7nt-plugin-desc", e.description));
+          var metaLine = el("div", "y7nt-plugin-meta");
+          metaLine.appendChild(el("span", "", "id: " + e.id));
+          if (e.category) metaLine.appendChild(el("span", "", "· " + e.category));
+          if (installedMap[e.id]) metaLine.appendChild(el("span", "", "· 已安装 v" + (installedMap[e.id].version || "0.0.0")));
+          main.appendChild(metaLine);
+
+          var actions = el("div", "y7nt-plugin-actions");
+          var busy = installingIds.has(e.id);
+          var actLabel = busy ? "安装中..." : (upd ? "更新" : (installedMap[e.id] ? "重装" : "安装"));
+          var instBtn = makeBtn("y7nt-btn y7nt-btn-sm " + (upd || !installedMap[e.id] ? "y7nt-btn-primary" : ""), "", actLabel);
+          instBtn.btn.disabled = busy;
+          instBtn.btn.addEventListener("click", function () {
+            installingIds.add(e.id);
+            render();
+            void ctrl.installFromMarket(e).then(function () {
+              installingIds.delete(e.id);
+              render();
+            });
+          });
+          actions.appendChild(instBtn.btn);
+
+          card.appendChild(tile);
+          card.appendChild(main);
+          card.appendChild(actions);
+          listEl.appendChild(card);
+        })(shown[mi]);
+      }
+    }
+
+    ctrl.subscribe(render);
+    view.appendChild(root);
+    render();
   }
 
   // -------------------------------------------------------------------------
@@ -2479,8 +3313,9 @@ export function serializeSettingsUiSource(): string {
       mountedTabs.activeSlug = null;
     });
 
-    // 1. Create shared state controller & mount the 2 dedicated Y7NT tabs
+    // 1. Create shared state controller & mount the 3 dedicated Y7NT tabs
     var controller = createY7ntController();
+    createPermissionModal(mainContent, controller);
     var y7ntInfoView = document.createElement("div");
     y7ntInfoView.classList.add("tab-view", "y7nt_config_view");
     createNavItem("y7nt", "Y7NT 信息", Y7NT_LOGO_SVG, "", y7ntInfoView);
@@ -2490,6 +3325,20 @@ export function serializeSettingsUiSource(): string {
     y7ntPluginsView.classList.add("tab-view", "y7nt_plugins_view");
     createNavItem("y7nt-plugins", "插件管理", PLUGINS_ICON_SVG, "", y7ntPluginsView);
     buildY7ntPluginsPanel(y7ntPluginsView, controller);
+
+    var y7ntMarketView = document.createElement("div");
+    y7ntMarketView.classList.add("tab-view", "y7nt_market_view");
+    var marketNav = createNavItem("y7nt-market", "插件商店", STORE_ICON_SVG, "", y7ntMarketView);
+    buildY7ntMarketPanel(y7ntMarketView, controller);
+    var marketBooted = false;
+    marketNav.addEventListener("click", function () {
+      if (!marketBooted) {
+        marketBooted = true;
+        void controller.loadMarketSettings();
+        void controller.loadMarketList(false);
+        void controller.checkMarketUpdates(false);
+      }
+    });
 
     void controller.refreshState();
 
