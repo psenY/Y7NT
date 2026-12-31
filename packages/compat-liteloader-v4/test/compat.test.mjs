@@ -483,5 +483,147 @@ test("createLiteLoaderCompatAdapter integrates plugin discovery, ipc_interceptor
   }
 });
 
-// Keep unused resolve import quiet
+  // Keep unused resolve import quiet
 void resolve;
+
+test("local://root/, local://profile/, binary virtualAssets, and allowMediaOutsideRoots security", async () => {
+  const rootDir = mkdtempSync(join(tmpdir(), "y7nt-local-root-"));
+  const profileDir = mkdtempSync(join(tmpdir(), "y7nt-local-profile-"));
+  const outsideDir = mkdtempSync(join(tmpdir(), "y7nt-local-outside-"));
+  try {
+    mkdirSync(join(rootDir, "src"), { recursive: true });
+    writeFileSync(join(rootDir, "src", "hello.txt"), "from-root", "utf8");
+    mkdirSync(join(profileDir, "data"), { recursive: true });
+    writeFileSync(join(profileDir, "data", "p.txt"), "from-profile", "utf8");
+
+    const imgBytes = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=",
+      "base64",
+    );
+    const outsidePng = join(outsideDir, "wallpaper.png");
+    const outsideTxt = join(outsideDir, "secret.txt");
+    const outsideJs = join(outsideDir, "evil.js");
+    const outsideJson = join(outsideDir, "config.json");
+    const outsideHtml = join(outsideDir, "page.html");
+    writeFileSync(outsidePng, imgBytes);
+    writeFileSync(outsideTxt, "TOP_SECRET", "utf8");
+    writeFileSync(outsideJs, "alert(1)", "utf8");
+    writeFileSync(outsideJson, '{"token":"nope"}', "utf8");
+    writeFileSync(outsideHtml, "<h1>no</h1>", "utf8");
+
+    const virtualAssets = new Map([
+      ["root/src/common/static/default.png", { body: imgBytes, contentType: "image/png" }],
+    ]);
+
+    const strictHandler = compat.createLocalProtocolHandler({
+      allowedRoots: [profileDir],
+      rootDir,
+      profileDir,
+      virtualAssets,
+      allowMediaOutsideRoots: false,
+    });
+    assert.equal(await (await strictHandler(new Request("local://root/src/hello.txt"))).text(), "from-root");
+    assert.equal(await (await strictHandler(new Request("local://profile/data/p.txt"))).text(), "from-profile");
+    assert.throws(
+      () => compat.resolveLocalProtocolUrl("local://root/../../secret.txt", { allowedRoots: [profileDir], rootDir, profileDir }),
+      (err) => err instanceof compat.LocalProtocolError && err.statusCode === 403,
+    );
+    assert.equal((await strictHandler(new Request("local://root/..%2f..%2fsecret.txt"))).status, 403);
+    assert.equal((await strictHandler(new Request(compat.pathToLocalProtocolUrl(outsidePng)))).status, 403);
+
+    const defResp = await strictHandler(new Request("local://root/src/common/static/default.png"));
+    assert.equal(defResp.status, 200);
+    assert.equal(defResp.headers.get("content-type"), "image/png");
+    assert.equal(Buffer.from(await defResp.arrayBuffer()).byteLength, imgBytes.byteLength);
+
+    const mediaHandler = compat.createLocalProtocolHandler({
+      allowedRoots: [profileDir],
+      rootDir,
+      profileDir,
+      virtualAssets,
+      allowMediaOutsideRoots: true,
+    });
+    const okImg = await mediaHandler(new Request(compat.pathToLocalProtocolUrl(outsidePng)));
+    assert.equal(okImg.status, 200);
+    assert.equal(okImg.headers.get("content-type"), "image/png");
+    assert.equal((await mediaHandler(new Request(compat.pathToLocalProtocolUrl(outsideTxt)))).status, 403);
+    assert.equal((await mediaHandler(new Request(compat.pathToLocalProtocolUrl(outsideJs)))).status, 403);
+    assert.equal((await mediaHandler(new Request(compat.pathToLocalProtocolUrl(outsideJson)))).status, 403);
+    assert.equal((await mediaHandler(new Request(compat.pathToLocalProtocolUrl(outsideHtml)))).status, 403);
+    assert.equal(
+      (await mediaHandler(new Request(`${compat.pathToLocalProtocolUrl(outsideDir)}/sub/..%2fwallpaper.png`))).status,
+      403,
+    );
+    assert.throws(
+      () =>
+        compat.resolveLocalProtocolUrl(
+          `${compat.pathToLocalProtocolUrl(outsideDir)}/sub/../wallpaper.png`,
+          { allowedRoots: [profileDir], rootDir, profileDir, allowMediaOutsideRoots: true },
+        ),
+      (err) => err instanceof compat.LocalProtocolError && err.statusCode === 403,
+    );
+  } finally {
+    rmSync(rootDir, { recursive: true, force: true });
+    rmSync(profileDir, { recursive: true, force: true });
+    rmSync(outsideDir, { recursive: true, force: true });
+  }
+});
+
+test("preload shim forwards plugin.delete(slug, flags, now), plugin.disable(slug, disabled), and qqPackage metadata", async () => {
+  const calls = [];
+  const snap = compat.createLiteLoaderSnapshot({
+    versions: { qqnt: "9.9.33-51728" },
+    qqPackage: { name: "QQ", buildVersion: "51728", version: "9.9.33-51728" },
+    paths: {
+      root: "C:\\y7nt",
+      profile: "C:\\profile",
+      data: "C:\\profile\\data",
+      plugins: "C:\\profile\\plugins",
+    },
+    invoke: async (channel, ...args) => {
+      calls.push({ channel, args });
+      return true;
+    },
+  });
+  assert.equal(snap.package.qqnt.buildVersion, "51728");
+  assert.equal(snap.package.liteloader.repository?.url, "https://github.com/psenY/Y7NT");
+  await snap.api.plugin.delete("demo", [false, false], true);
+  await snap.api.plugin.disable("demo", false);
+  await snap.api.plugin.disable("demo", true);
+  assert.deepEqual(calls, [
+    { channel: "y7nt:ll:plugin:delete", args: ["demo", [false, false], true] },
+    { channel: "y7nt:ll:plugin:disable", args: ["demo", false] },
+    { channel: "y7nt:ll:plugin:disable", args: ["demo", true] },
+  ]);
+
+  const source = compat.generatePreloadShimSource({
+    versions: { qqnt: "9.9.33-51728" },
+    paths: {
+      root: "C:\\y7nt",
+      profile: "C:\\profile",
+      data: "C:\\profile\\data",
+      plugins: "C:\\profile\\plugins",
+    },
+  });
+  const exposed = {};
+  const ipcCalls = [];
+  const fn = new Function("electron", source);
+  fn({
+    contextBridge: { exposeInMainWorld: (k, v) => { exposed[k] = v; } },
+    ipcRenderer: { invoke: async (ch, ...a) => { ipcCalls.push({ ch, a }); return true; } },
+  });
+  await exposed.LiteLoader.api.plugin.delete("p1", [true, false], true);
+  await exposed.LiteLoader.api.plugin.disable("p1", false);
+  assert.deepEqual(ipcCalls, [
+    { ch: "y7nt:ll:plugin:delete", a: ["p1", [true, false], true] },
+    { ch: "y7nt:ll:plugin:disable", a: ["p1", false] },
+  ]);
+});
+
+test("manifest v4 preserves permissions array", () => {
+  const parsed = compat.parseManifestV4({
+    ...LITE_TOOLS_MANIFEST,
+    permissions: ["vue-hook", "  "],
+  });
+  assert.deepEqual(parsed.permissions, ["vue-hook"]);
+});

@@ -72,6 +72,10 @@ export interface LauncherIpcMainLike {
 }
 
 export interface LauncherAppLike extends ElectronAppReadyLike {
+  commandLine?: {
+    getSwitchValue?(name: string): string;
+    appendSwitch?(name: string, value?: string): void;
+  };
   whenReady?(): Promise<void>;
   on?(event: string, listener: (...args: unknown[]) => void): unknown;
   once?(event: string, listener: (...args: unknown[]) => void): unknown;
@@ -101,6 +105,7 @@ export const LOCAL_SCHEME_PRIVILEGES: SchemeDefinition = {
     secure: true,
     supportFetchAPI: true,
     bypassCSP: true,
+    allowServiceWorkers: true,
     stream: true,
   },
 };
@@ -181,19 +186,55 @@ export interface InstallElectronBridgeOptions {
   electronCacheKey?: string;
   reqFn?: NodeRequire;
   allowedRoots: readonly string[];
+  rootDir?: string;
+  profileDir?: string;
+  allowMediaOutsideRoots?: boolean;
   virtualAssets?: ReadonlyMap<string, { body: string; contentType: string }>;
+  localVirtualAssets?: ReadonlyMap<
+    string,
+    { body: string | Uint8Array; contentType: string }
+  >;
   perfBoost?: boolean;
   rendererCssBoost?: boolean;
   perfProfiler?: PerfProfiler;
   createLocalHandler?: (options: {
     allowedRoots: readonly string[];
+    rootDir?: string;
+    profileDir?: string;
+    allowMediaOutsideRoots?: boolean;
     platform?: NodeJS.Platform;
-    virtualAssets?: ReadonlyMap<string, { body: string; contentType: string }>;
+    virtualAssets?: ReadonlyMap<
+      string,
+      { body: string | Uint8Array; contentType: string }
+    >;
   }) => (req: Request) => Promise<Response>;
   compatHooks: Map<string, CompatPluginHooks>;
   ipcInterceptor?: LiveIpcInterceptor;
   logBoot: BootLogger;
   addCleanup: (fn: () => void) => void;
+}
+
+function appendFetchSchemesSwitch(app: LauncherAppLike | undefined): void {
+  const cli = app?.commandLine;
+  if (!cli || typeof cli.appendSwitch !== "function") return;
+  try {
+    const existingRaw =
+      typeof cli.getSwitchValue === "function"
+        ? cli.getSwitchValue("fetch-schemes")
+        : "";
+    const schemes = new Set<string>();
+    if (typeof existingRaw === "string" && existingRaw.length > 0) {
+      for (const part of existingRaw.split(",")) {
+        const trimmed = part.trim();
+        if (trimmed) schemes.add(trimmed);
+      }
+    }
+    schemes.add("local");
+    schemes.add("y7nt");
+    cli.appendSwitch("fetch-schemes", [...schemes].join(","));
+  } catch {
+    // Non-fatal if commandLine switch is unavailable or frozen
+  }
 }
 
 export function installElectronBridge(options: InstallElectronBridgeOptions): void {
@@ -203,7 +244,11 @@ export function installElectronBridge(options: InstallElectronBridgeOptions): vo
     electronCacheKey,
     reqFn,
     allowedRoots,
+    rootDir,
+    profileDir,
+    allowMediaOutsideRoots = false,
     virtualAssets,
+    localVirtualAssets,
     perfBoost = true,
     rendererCssBoost = false,
     perfProfiler,
@@ -213,10 +258,34 @@ export function installElectronBridge(options: InstallElectronBridgeOptions): vo
     addCleanup,
   } = options;
 
+  let mergedLocalVirtualAssets:
+    | ReadonlyMap<string, { body: string | Uint8Array; contentType: string }>
+    | undefined = virtualAssets;
+  if (localVirtualAssets && localVirtualAssets.size > 0) {
+    const merged = new Map<
+      string,
+      { body: string | Uint8Array; contentType: string }
+    >();
+    if (virtualAssets) {
+      for (const [k, v] of virtualAssets) merged.set(k, v);
+    }
+    for (const [k, v] of localVirtualAssets) merged.set(k, v);
+    mergedLocalVirtualAssets = merged;
+  }
+
   const localHandler = options.createLocalHandler
-    ? options.createLocalHandler({ allowedRoots, platform: process.platform, virtualAssets })
+    ? options.createLocalHandler({
+        allowedRoots,
+        rootDir,
+        profileDir,
+        allowMediaOutsideRoots,
+        platform: process.platform,
+        virtualAssets: mergedLocalVirtualAssets,
+      })
     : createSafeAssetHandler({ allowedRoots, virtualAssets });
   const y7ntHandler = createSafeAssetHandler({ allowedRoots, virtualAssets });
+
+  appendFetchSchemesSwitch(rawElectron.app);
 
   const protocolHookedSessions = new WeakSet<object>();
   const settingsNotifiedWindows = new WeakSet<object>();
@@ -432,6 +501,27 @@ export function installElectronBridge(options: InstallElectronBridgeOptions): vo
   const proxiedBrowserWindow = rawElectron.BrowserWindow
     ? getCachedWindowProxy(rawElectron.BrowserWindow, {
         construct(target, args, newTarget) {
+          for (const [slug, hooks] of compatHooks) {
+            if (typeof hooks.onBrowserWindowCreating !== "function") continue;
+            if (perfProfiler?.shouldSkipPlugin(slug)) continue;
+            const t0 = perfProfiler ? performance.now() : 0;
+            try {
+              hooks.onBrowserWindowCreating(args[0]);
+            } catch (err) {
+              logBoot(
+                "ERROR",
+                `Compat plugin "${slug}" threw in onBrowserWindowCreating: ${err instanceof Error ? err.message : String(err)}`,
+              );
+            } finally {
+              if (perfProfiler) {
+                perfProfiler.recordPluginTiming(
+                  slug,
+                  performance.now() - t0,
+                  "onBrowserWindowCreating",
+                );
+              }
+            }
+          }
           const win = Reflect.construct(
             target,
             args,

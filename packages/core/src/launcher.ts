@@ -31,6 +31,7 @@ import {
   type Y7NTHost,
   type Y7NTHostOptions,
 } from "./index";
+import { serializeVueHookSource } from "./electron/vue-hook";
 import {
   createLiveIpcInterceptor,
   extractCmdName,
@@ -40,6 +41,7 @@ import {
   discoverCompatPlugins,
   installCompatLoaderBridge,
   loadCompatMainPlugins,
+  readSanitizedQqPackage,
   type CompatModuleExports,
   type CompatPluginHooks,
 } from "./launcher/compat-loader";
@@ -502,13 +504,18 @@ export function startLiveLauncher(
 
     const qqPkgPath = resourcesPath ? join(resourcesPath, "app", "package.json") : "";
     const qqVersion = qqPkgPath ? readPackageVersion(qqPkgPath, "0.0.0") : "0.0.0";
+    const qqPackage = qqPkgPath
+      ? readSanitizedQqPackage(qqPkgPath, qqVersion)
+      : { version: qqVersion };
+    const liteLoaderRoot = options.liteLoaderRoot ?? host.profile.root;
     const compat = discoverCompatPlugins({
       compatMod,
       profileRoot: host.profile.root,
       pluginsDir: host.profile.plugins,
       dataDir: host.profile.data,
-      liteLoaderRoot: options.liteLoaderRoot ?? host.profile.root,
+      liteLoaderRoot,
       qqVersion,
+      qqPackage,
       logBoot,
     });
     skippedPlugins = compat.loadedSkipped.skippedPlugins;
@@ -606,6 +613,9 @@ export function startLiveLauncher(
     liteLoaderGlobal = compatBridge.liteLoaderGlobal;
 
     let virtualAssets: Map<string, { body: string; contentType: string }> | undefined;
+    let localVirtualAssets:
+      | Map<string, { body: string | Uint8Array; contentType: string }>
+      | undefined;
     if (host.electron) {
       const settingsUiSource = serializeSettingsUiSource();
       settingsUiPath = join(host.profile.root, ".cache", "y7nt-settings-ui.js");
@@ -621,6 +631,20 @@ export function startLiveLauncher(
           },
         ],
       ]);
+      // Minimal valid 1x1 transparent PNG fallback for `local://root/src/common/static/default.png`
+      const defaultPng = Buffer.from(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=",
+        "base64",
+      );
+      localVirtualAssets = new Map([
+        [
+          "root/src/common/static/default.png",
+          {
+            body: defaultPng,
+            contentType: "image/png",
+          },
+        ],
+      ]);
 
       const bundleCode = buildLivePreloadBundleCode({
         liteLoaderData: compat.liteLoaderData,
@@ -628,6 +652,7 @@ export function startLiveLauncher(
         y7ntVersion: Y7NT_VERSION,
         plugins: compat.bundlePluginEntries,
         installVueHelper: compat.installVueHelper,
+        vueHookSource: compat.installVueHelper ? serializeVueHookSource() : undefined,
         settingsUiUrl: "y7nt://internal/settings-ui.js",
         perfBoost: effectiveUserConfig.perfBoost,
       });
@@ -660,7 +685,11 @@ export function startLiveLauncher(
           host.profile.cache,
           ...(options.extraLocalRoots ?? []),
         ],
+        rootDir: liteLoaderRoot,
+        profileDir: host.profile.root,
+        allowMediaOutsideRoots: true,
         virtualAssets,
+        localVirtualAssets,
         perfBoost: effectiveUserConfig.perfBoost,
         rendererCssBoost: effectiveUserConfig.rendererCssBoost,
         perfProfiler,
@@ -679,6 +708,35 @@ export function startLiveLauncher(
       reqFn,
       logBoot,
     });
+
+    // In `safe` mode, avoid attaching a permanent wildcard `"*"` IPC observer.
+    // Only register a targeted O(1) cmdName observer when at least one loaded
+    // compat plugin defines `onLogin(uid)`.
+    if (isSafeMode && ipcInterceptor) {
+      const hasOnLoginPlugin = Array.from(compatHooks.values()).some(
+        (h) => typeof h.onLogin === "function",
+      );
+      if (hasOnLoginPlugin) {
+        const offSafeLogin = ipcInterceptor.onIpcSendEvents(
+          "nodeIKernelSessionListener/onSessionInitComplete",
+          (channel, ...args) => {
+            if (typeof channel !== "string" || !channel.startsWith("RM_IPCFROM_")) return;
+            for (const arg of args) {
+              if (!arg || typeof arg !== "object") continue;
+              const payload = (arg as { payload?: { uid?: unknown; uin?: unknown } }).payload;
+              if (payload && typeof payload.uid === "string" && payload.uid.length > 0) {
+                void emitLogin(payload.uid, parseNumericUin(payload.uin) || undefined);
+                break;
+              }
+            }
+          },
+          { pluginId: "y7nt-host" },
+        );
+        addCleanup(() => {
+          offSafeLogin();
+        });
+      }
+    }
   } catch (err) {
     logBoot("ERROR", `Non-fatal Y7NT setup failure (continuing to chainToQQApp): ${formatErrorDetail(err)}`);
   }

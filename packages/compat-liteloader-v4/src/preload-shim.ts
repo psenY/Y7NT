@@ -40,25 +40,45 @@ export interface LiteLoaderAsyncConfigApi {
   set<T = Record<string, unknown>>(slug: string, newConfig: T): Promise<void>;
 }
 
+export type LiteLoaderDeleteFlags =
+  | boolean
+  | readonly [boolean, boolean]
+  | { self?: boolean; data?: boolean; delete_self?: boolean; delete_data?: boolean };
+
 export interface LiteLoaderAsyncPluginApi {
   install(pluginZipPath: string): Promise<boolean>;
+  /**
+   * Queues or immediately executes plugin deletion.
+   * Matches official LLQQNT 1.4.1 3-arg signature `(slug, [self, data], now)`
+   * while remaining backward-compatible with boolean 2-arg callers.
+   */
+  delete(slug: string, flags?: LiteLoaderDeleteFlags, now?: boolean): Promise<boolean>;
   uninstall(slug: string, removeData?: boolean): Promise<boolean>;
-  disable(slug: string): Promise<boolean>;
+  /**
+   * Matches official LLQQNT 1.4.1 polarity (`src/main/store.js:70-76`):
+   * `disabled=true` removes from `disabled_plugins` (enables);
+   * `disabled=false` adds to `disabled_plugins` (disables).
+   */
+  disable(slug: string, disabled?: boolean): Promise<boolean>;
 }
 
 export interface LiteLoaderAsyncApi {
   config: LiteLoaderAsyncConfigApi;
   plugin: LiteLoaderAsyncPluginApi;
-  openExternal(url: string): Promise<void>;
-  openPath(targetPath: string): Promise<string>;
+  openExternal(url: string): Promise<boolean>;
+  openPath(targetPath: string): Promise<boolean>;
 }
 
 export interface LiteLoaderSnapshot {
   readonly versions: Readonly<LiteLoaderVersions>;
   readonly os: Readonly<{ platform: NodeJS.Platform }>;
   readonly package: Readonly<{
-    liteloader: Readonly<{ name: string; version: string }>;
-    qqnt: Readonly<{ version: string }>;
+    liteloader: Readonly<{
+      name: string;
+      version: string;
+      repository?: Readonly<{ url: string }>;
+    }>;
+    qqnt: Readonly<{ version: string; buildVersion?: string } & Readonly<Record<string, unknown>>>;
   }>;
   readonly path: Readonly<LiteLoaderHostPaths>;
   readonly plugins: Readonly<Record<string, Readonly<LiteLoaderPluginSnapshotEntry>>>;
@@ -70,6 +90,8 @@ export interface CreateLiteLoaderSnapshotOptions {
   platform?: NodeJS.Platform;
   paths: LiteLoaderHostPaths;
   plugins?: readonly LiteLoaderPluginRecord[];
+  /** Optional sanitized QQNT `package.json` metadata (preserves `buildVersion`, etc.). */
+  qqPackage?: Readonly<Record<string, unknown>>;
   /**
    * Optional async invoke transport used by `api.config` / `api.plugin`.
    * Defaults to throwing a clear error if invoked without a host bridge.
@@ -143,8 +165,10 @@ export function createLiteLoaderSnapshot(
       liteloader: {
         name: "LiteLoaderQQNT (Y7NT Compat v4)",
         version: versions.liteloader,
+        repository: { url: "https://github.com/psenY/Y7NT" },
       },
       qqnt: {
+        ...(options.qqPackage ?? {}),
         version: versions.qqnt,
       },
     },
@@ -165,15 +189,17 @@ export function createLiteLoaderSnapshot(
       plugin: {
         install: (pluginZipPath: string) =>
           invoke<boolean>(`${prefix}plugin:install`, pluginZipPath),
+        delete: (slug: string, flags?: LiteLoaderDeleteFlags, now = false) =>
+          invoke<boolean>(`${prefix}plugin:delete`, slug, flags, Boolean(now)),
         uninstall: (slug: string, removeData = false) =>
           invoke<boolean>(`${prefix}plugin:uninstall`, slug, removeData),
-        disable: (slug: string) =>
-          invoke<boolean>(`${prefix}plugin:disable`, slug),
+        disable: (slug: string, disabled?: boolean) =>
+          invoke<boolean>(`${prefix}plugin:disable`, slug, disabled),
       },
       openExternal: (url: string) =>
-        invoke<void>(`${prefix}shell:openExternal`, url),
+        invoke<boolean>(`${prefix}shell:openExternal`, url),
       openPath: (targetPath: string) =>
-        invoke<string>(`${prefix}shell:openPath`, targetPath),
+        invoke<boolean>(`${prefix}shell:openPath`, targetPath),
     },
   };
 
@@ -248,11 +274,14 @@ export function generatePreloadShimSource(
         install: function (pluginZipPath) {
           return invoke(PREFIX + "plugin:install", pluginZipPath);
         },
+        delete: function (slug, flags, now) {
+          return invoke(PREFIX + "plugin:delete", slug, flags, Boolean(now));
+        },
         uninstall: function (slug, removeData) {
           return invoke(PREFIX + "plugin:uninstall", slug, Boolean(removeData));
         },
-        disable: function (slug) {
-          return invoke(PREFIX + "plugin:disable", slug);
+        disable: function (slug, disabled) {
+          return invoke(PREFIX + "plugin:disable", slug, disabled);
         },
       },
       openExternal: function (url) {

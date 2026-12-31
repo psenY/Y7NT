@@ -24,35 +24,46 @@ export interface LiveIpcInterceptorOptions {
 
 export type LiveIpcCallback = (...args: unknown[]) => unknown;
 export type LiveIpcCallbackInput = LiveIpcCallback | readonly LiveIpcCallback[];
+export type LiveIpcTargetInput = string | readonly string[];
 
 export interface LiveIpcInterceptor {
   interceptIpcSend(
-    channelOrCallback: string | LiveIpcCallbackInput,
+    channelOrCallback: LiveIpcTargetInput | LiveIpcCallbackInput,
     callbacksOrOptions?: LiveIpcCallbackInput | LiveIpcInterceptorOptions,
     options?: LiveIpcInterceptorOptions,
   ): () => void;
   interceptIpcReceive(
-    channelOrCallback: string | LiveIpcCallbackInput,
+    channelOrCallback: LiveIpcTargetInput | LiveIpcCallbackInput,
     callbacksOrOptions?: LiveIpcCallbackInput | LiveIpcInterceptorOptions,
     options?: LiveIpcInterceptorOptions,
   ): () => void;
   interceptIpcSendEvents(
-    cmdName: string,
+    cmdName: LiveIpcTargetInput,
     callbacks: LiveIpcCallbackInput,
     options?: LiveIpcInterceptorOptions,
   ): () => void;
   interceptIpcReceiveEvents(
-    cmdName: string,
+    cmdName: LiveIpcTargetInput,
     callbacks: LiveIpcCallbackInput,
     options?: LiveIpcInterceptorOptions,
   ): () => void;
+  onIpcSend(
+    channelOrCallback: LiveIpcTargetInput | LiveIpcCallbackInput,
+    callbacksOrOptions?: LiveIpcCallbackInput | LiveIpcInterceptorOptions,
+    options?: LiveIpcInterceptorOptions,
+  ): () => void;
+  onIpcReceive(
+    channelOrCallback: LiveIpcTargetInput | LiveIpcCallbackInput,
+    callbacksOrOptions?: LiveIpcCallbackInput | LiveIpcInterceptorOptions,
+    options?: LiveIpcInterceptorOptions,
+  ): () => void;
   onIpcSendEvents(
-    cmdNameOrCallback: string | LiveIpcCallbackInput,
+    cmdNameOrCallback: LiveIpcTargetInput | LiveIpcCallbackInput,
     callbacksOrOptions?: LiveIpcCallbackInput | LiveIpcInterceptorOptions,
     options?: LiveIpcInterceptorOptions,
   ): () => void;
   onIpcReceiveEvents(
-    cmdNameOrCallback: string | LiveIpcCallbackInput,
+    cmdNameOrCallback: LiveIpcTargetInput | LiveIpcCallbackInput,
     callbacksOrOptions?: LiveIpcCallbackInput | LiveIpcInterceptorOptions,
     options?: LiveIpcInterceptorOptions,
   ): () => void;
@@ -478,26 +489,64 @@ export function createLiveIpcInterceptor(
     maybeDetachBusHook(bucket);
   };
 
+  const isTargetArray = (value: unknown): value is readonly string[] =>
+    Array.isArray(value) && value.every((item) => typeof item === "string");
+
   const splitOverload = (
-    channelOrCallback: string | LiveIpcCallbackInput,
+    channelOrCallback: LiveIpcTargetInput | LiveIpcCallbackInput,
     callbacksOrOptions?: LiveIpcCallbackInput | LiveIpcInterceptorOptions,
     options?: LiveIpcInterceptorOptions,
   ): {
-    filter: string | undefined;
+    filters: string[] | undefined;
     fns: LiveIpcCallback[];
     opts: LiveIpcInterceptorOptions | undefined;
   } => {
     if (typeof channelOrCallback === "string") {
       return {
-        filter: channelOrCallback,
+        filters: [channelOrCallback],
+        fns: toCallbackArray(callbacksOrOptions as LiveIpcCallbackInput),
+        opts: options,
+      };
+    }
+    if (isTargetArray(channelOrCallback)) {
+      const unique = [...new Set(channelOrCallback.filter((s) => s.length > 0))];
+      return {
+        filters: unique,
         fns: toCallbackArray(callbacksOrOptions as LiveIpcCallbackInput),
         opts: options,
       };
     }
     return {
-      filter: undefined,
+      filters: undefined,
       fns: toCallbackArray(channelOrCallback),
       opts: callbacksOrOptions as LiveIpcInterceptorOptions | undefined,
+    };
+  };
+
+  const registerMulti = (
+    mode: Mode,
+    direction: Direction,
+    filters: string[] | undefined,
+    matchKind: MatchKind,
+    fns: LiveIpcCallback[],
+    opts?: LiveIpcInterceptorOptions,
+  ): (() => void) => {
+    if (fns.length === 0) return () => {};
+    if (!filters) {
+      return registerEntry(mode, direction, undefined, "any", fns, opts);
+    }
+    if (filters.length === 0) return () => {};
+    if (filters.length === 1) {
+      return registerEntry(mode, direction, filters[0], matchKind, fns, opts);
+    }
+    const disposers = filters.map((filter) =>
+      registerEntry(mode, direction, filter, matchKind, fns, opts),
+    );
+    let disposed = false;
+    return () => {
+      if (disposed) return;
+      disposed = true;
+      for (const off of disposers) off();
     };
   };
 
@@ -547,42 +596,64 @@ export function createLiveIpcInterceptor(
 
   return {
     interceptIpcSend(channelOrCallback, callbacksOrOptions, options) {
-      const { filter, fns, opts } = splitOverload(
+      const { filters, fns, opts } = splitOverload(
         channelOrCallback,
         callbacksOrOptions,
         options,
       );
-      return registerEntry("transform", "down", filter, filter ? "channel" : "any", fns, opts);
+      return registerMulti("transform", "down", filters, "channel", fns, opts);
     },
     interceptIpcReceive(channelOrCallback, callbacksOrOptions, options) {
-      const { filter, fns, opts } = splitOverload(
+      const { filters, fns, opts } = splitOverload(
         channelOrCallback,
         callbacksOrOptions,
         options,
       );
-      return registerEntry("transform", "up", filter, filter ? "channel" : "any", fns, opts);
+      return registerMulti("transform", "up", filters, "channel", fns, opts);
     },
     interceptIpcSendEvents(cmdName, callbacks, options) {
-      return registerEntry("transform", "down", cmdName, "cmdName", toCallbackArray(callbacks), options);
+      const filters = Array.isArray(cmdName)
+        ? [...new Set(cmdName.filter((s) => typeof s === "string" && s.length > 0))]
+        : [cmdName];
+      return registerMulti("transform", "down", filters, "cmdName", toCallbackArray(callbacks), options);
     },
     interceptIpcReceiveEvents(cmdName, callbacks, options) {
-      return registerEntry("transform", "up", cmdName, "cmdName", toCallbackArray(callbacks), options);
+      const filters = Array.isArray(cmdName)
+        ? [...new Set(cmdName.filter((s) => typeof s === "string" && s.length > 0))]
+        : [cmdName];
+      return registerMulti("transform", "up", filters, "cmdName", toCallbackArray(callbacks), options);
+    },
+    onIpcSend(channelOrCallback, callbacksOrOptions, options) {
+      const { filters, fns, opts } = splitOverload(
+        channelOrCallback,
+        callbacksOrOptions,
+        options,
+      );
+      return registerMulti("observe", "down", filters, "channel", fns, opts);
+    },
+    onIpcReceive(channelOrCallback, callbacksOrOptions, options) {
+      const { filters, fns, opts } = splitOverload(
+        channelOrCallback,
+        callbacksOrOptions,
+        options,
+      );
+      return registerMulti("observe", "up", filters, "channel", fns, opts);
     },
     onIpcSendEvents(cmdNameOrCallback, callbacksOrOptions, options) {
-      const { filter, fns, opts } = splitOverload(
+      const { filters, fns, opts } = splitOverload(
         cmdNameOrCallback,
         callbacksOrOptions,
         options,
       );
-      return registerEntry("observe", "down", filter, filter ? "cmdName" : "any", fns, opts);
+      return registerMulti("observe", "down", filters, "cmdName", fns, opts);
     },
     onIpcReceiveEvents(cmdNameOrCallback, callbacksOrOptions, options) {
-      const { filter, fns, opts } = splitOverload(
+      const { filters, fns, opts } = splitOverload(
         cmdNameOrCallback,
         callbacksOrOptions,
         options,
       );
-      return registerEntry("observe", "up", filter, filter ? "cmdName" : "any", fns, opts);
+      return registerMulti("observe", "up", filters, "cmdName", fns, opts);
     },
     interceptWindowSession(webContentsId) {
       const st = ensureState(webContentsId);

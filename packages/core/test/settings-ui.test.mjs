@@ -17,6 +17,7 @@ const {
   Y7NT_UI_VERSION,
   SETTING_ELEMENT_TAGS,
   serializeSettingsUiSource,
+  serializeVueHookSource,
   createSafeAssetHandler,
   resolveSafeAssetPath,
 } = require(electronEntryPath);
@@ -568,8 +569,8 @@ function createMockDomEnv({ hash = "", pathname = "/index.html", bootMeta = unde
     return { settingTab, nativeItem, nativeView, settingTitle, mainContent, titleText };
   }
 
-  function emitWindow(type) {
-    for (const fn of events.get(type) || []) fn({});
+  function emitWindow(type, ev = {}) {
+    for (const fn of events.get(type) || []) fn(ev);
   }
 
   return {
@@ -613,15 +614,26 @@ describe("settings-ui/source-and-elements", () => {
     section.setTitle("基础设置");
     assert.equal(section.shadowRoot.querySelector("h1").textContent, "基础设置");
 
-    // setting-switch
+    // setting-switch (supports [is-active], .is-active, disabled, and clean consumer toggle)
     const sw = env.document.createElement("setting-switch");
     sw.setActive(true);
     assert.equal(sw.getActive(), true);
     assert.equal(sw.hasAttribute("is-active"), true);
     sw.setActive(false);
     assert.equal(sw.getActive(), false);
+    sw.addEventListener("click", () => {
+      if (!sw.getDisabled()) sw.setActive(!sw.getActive());
+    });
+    sw.click();
+    assert.equal(sw.getActive(), true);
+    sw.setDisabled(true);
+    sw.click();
+    assert.equal(sw.getActive(), true, "disabled switch must not toggle");
+    sw.setDisabled(false);
+    sw.click();
+    assert.equal(sw.getActive(), false);
 
-    // setting-select / setting-option -> custom event "selected"
+    // setting-select / setting-option -> custom event "selected" + open/close menu
     const select = env.document.createElement("setting-select");
     const optA = env.document.createElement("setting-option");
     optA.setValue("a");
@@ -633,40 +645,69 @@ describe("settings-ui/source-and-elements", () => {
     select.appendChild(optA);
     select.appendChild(optB);
     select.connectedCallback();
+    assert.equal(optA.getValue(), "a");
+    assert.equal(optA.getSelected(), true);
+    const menuBtn = select.shadowRoot.querySelector(".menu-button");
+    const ul = select.shadowRoot.querySelector("ul");
+    menuBtn.click();
+    assert.equal(ul.classList.contains("hidden"), false, "menu opens on button click");
     let selectedDetail = null;
+    let selectedEvent = null;
     select.addEventListener("selected", (e) => {
+      selectedEvent = e;
       selectedDetail = e.detail;
     });
-    const ul = select.shadowRoot.querySelector("ul");
     ul.dispatchEvent({ type: "click", target: optB, bubbles: false });
     assert.equal(optA.getSelected(), false);
     assert.equal(optB.getSelected(), true);
+    assert.equal(selectedEvent.bubbles, true);
+    assert.equal(selectedEvent.composed, true);
     assert.deepEqual({ ...selectedDetail }, { name: "选项B", value: "b" });
+    assert.equal(ul.classList.contains("hidden"), true, "menu closes on selection");
+    // Open again and verify outside pointerup closes dropdown
+    menuBtn.click();
+    assert.equal(ul.classList.contains("hidden"), false);
+    env.emitWindow("pointerup", { target: env.document.body });
+    assert.equal(ul.classList.contains("hidden"), true, "menu closes on outside pointerup");
+    select.disconnectedCallback();
 
-    // setting-list collapsible
+    // setting-list collapsible + MutationObserver disconnects on disconnect
+    const obsCountBefore = env.observerInstances.length;
     const list = env.document.createElement("setting-list");
     list.setTitle("折叠组");
     list.setCollapsible(true);
     list.connectedCallback();
+    const listObs = env.observerInstances[obsCountBefore];
+    assert.ok(listObs && listObs.active, "setting-list installs MutationObserver when connected");
     const headItem = list.shadowRoot.querySelector("setting-item");
     headItem.click();
     assert.equal(list.getActive(), true);
     list.disconnectedCallback();
+    assert.equal(listObs.disconnected, true, "setting-list disconnects MutationObserver on disconnect");
 
-    // setting-modal
+    // setting-modal close via .close and backdrop click
     const modal = env.document.createElement("setting-modal");
     modal.setTitle("确认");
     modal.setActive(true);
     modal.connectedCallback();
     modal.shadowRoot.querySelector(".close").click();
     assert.equal(modal.getActive(), false);
+    modal.setActive(true);
+    modal.shadowRoot.querySelector(".modal").click();
+    assert.equal(modal.getActive(), false);
+    modal.disconnectedCallback();
 
-    // setting-link
+    // setting-link: URL -> openExternal, local path -> LiteLoader.api.openPath, kind -> y7nt.settings.openPath
     const link = env.document.createElement("setting-link");
     link.setValue("https://example.com");
     link.connectedCallback();
     link.click();
     assert.deepEqual(env.openExternalCalls, ["https://example.com"]);
+    link.setValue("C:\\some\\user\\folder");
+    link.click();
+    link.setValue("profile");
+    link.click();
+    assert.deepEqual(env.openPathCalls, ["C:\\some\\user\\folder", "profile"]);
   });
 });
 
@@ -790,8 +831,8 @@ describe("settings-ui/injector-and-hooks", () => {
     });
   }
 
-  it("uses Y7NT_UI_VERSION = 0.6.1 and reads dynamic bootMeta.version", async () => {
-    assert.equal(Y7NT_UI_VERSION, "0.6.1");
+  it("uses Y7NT_UI_VERSION = 0.7.0 and reads dynamic bootMeta.version", async () => {
+    assert.equal(Y7NT_UI_VERSION, "0.7.0");
 
     const env = createMockDomEnv({
       hash: "",
@@ -1073,6 +1114,145 @@ describe("settings-ui/injector-and-hooks", () => {
     trayEnv.sandbox.__y7ntRendererRegistry.onVueComponentUnmount(() => {});
     assert.equal(trayEnv.sandbox.Proxy, trayOrigProxy);
   });
+
+  it("removes .vue-component class when last component unmounts and auto-registers module Vue hooks", () => {
+    const env = createMockDomEnv({
+      hash: "",
+      pathname: "/main",
+      bootMeta: { version: Y7NT_UI_VERSION, installVueHelper: true },
+    });
+    vm.runInNewContext(serializeSettingsUiSource(), env.sandbox);
+    const mounted = [];
+    const unmounted = [];
+    env.sandbox.__y7ntRendererRegistry.register({
+      slug: "auto-vue-plugin",
+      name: "Auto Vue Plugin",
+      module: {
+        onVueComponentMount: (c) => mounted.push(c.uid),
+        onVueComponentUnmount: (c) => unmounted.push(c.uid),
+      },
+    });
+    assert.equal(env.sandbox.__y7ntVueMountListeners.size, 1);
+    assert.equal(env.sandbox.__y7ntVueUnmountListeners.size, 1);
+
+    const hostEl = env.document.createElement("div");
+    const c1 = { uid: 10, vnode: { el: hostEl }, isUnmounted: false };
+    const c2 = { uid: 11, vnode: { el: hostEl }, isUnmounted: false };
+    new env.sandbox.Proxy({ _: c1 }, {});
+    new env.sandbox.Proxy({ _: c2 }, {});
+    assert.deepEqual(mounted, [10, 11]);
+    assert.equal(hostEl.classList.contains("vue-component"), true);
+    assert.equal(hostEl.__VUE__.length, 2);
+
+    c1.isUnmounted = true;
+    assert.deepEqual(unmounted, [10]);
+    assert.equal(hostEl.__VUE__.length, 1);
+    assert.equal(hostEl.classList.contains("vue-component"), true);
+
+    c2.isUnmounted = true;
+    assert.deepEqual(unmounted, [10, 11]);
+    assert.equal(hostEl.__VUE__.length, 0);
+    assert.equal(hostEl.classList.contains("vue-component"), false);
+  });
+});
+
+describe("vue-hook/standalone", () => {
+  it("emits compact valid ES2020 JS with 0 XHR, 0 sendSync, 0 setInterval", () => {
+    const src = serializeVueHookSource();
+    assert.doesNotThrow(() => new Function(src));
+    assert.equal(/XMLHttpRequest/i.test(src), false);
+    assert.equal(/\.sendSync\s*\(/.test(src), false);
+    assert.equal(/\bsetInterval\s*\(/.test(src), false);
+    const bytes = Buffer.byteLength(src, "utf8");
+    assert.ok(bytes > 1000 && bytes <= 4096, `Expected compact vue-hook bundle (<= 4 KB), got ${bytes} bytes`);
+  });
+
+  it("works standalone on #/main without settings-ui.js, handles vnode.el assignment, unmount cleanup, detached nodes, non-configurable descriptors, and idempotency", () => {
+    const env = createMockDomEnv({ hash: "#/main", pathname: "/index.html" });
+    const origProxy = env.sandbox.Proxy;
+
+    // Preload stub buffered a plugin with Vue hooks before vue-hook ran
+    const pendingMounted = [];
+    const pendingUnmounted = [];
+    env.sandbox.__y7ntPendingPlugins = [
+      {
+        slug: "lite-tools",
+        module: {
+          onVueComponentMount: (c) => pendingMounted.push(c.uid),
+          onVueComponentUnmount: (c) => pendingUnmounted.push(c.uid),
+        },
+      },
+    ];
+
+    vm.runInNewContext(serializeVueHookSource(), env.sandbox);
+    const hookedProxy = env.sandbox.Proxy;
+    assert.notEqual(hookedProxy, origProxy);
+    assert.equal(env.sandbox[Symbol.for("y7nt.vue.hook.installed")], true);
+    assert.equal(env.sandbox[Symbol.for("y7nt.vue.proxy.hooked")], true);
+    assert.ok(env.sandbox.__y7ntVueHookDispatch);
+    assert.ok(env.sandbox.__y7ntVueMountListeners instanceof Set);
+    assert.ok(env.sandbox.__y7ntVueUnmountListeners instanceof Set);
+
+    // Loading twice must be strictly idempotent (no double-wrap, no double-fire)
+    vm.runInNewContext(serializeVueHookSource(), env.sandbox);
+    assert.equal(env.sandbox.Proxy, hookedProxy);
+
+    // Also subscribe directly via shared listener Set
+    const directMounted = [];
+    const directUnmounted = [];
+    env.sandbox.__y7ntVueMountListeners.add((c) => directMounted.push(c.uid));
+    env.sandbox.__y7ntVueUnmountListeners.add((c) => directUnmounted.push(c.uid));
+
+    // Deferred mount: vnode.el starts null, then assigned later
+    const comp1 = { uid: 1, vnode: { el: null }, isUnmounted: false };
+    new env.sandbox.Proxy({ _: comp1 }, {});
+    assert.deepEqual(pendingMounted, []);
+    assert.deepEqual(directMounted, []);
+
+    const hostEl = env.document.createElement("div");
+    comp1.vnode.el = hostEl;
+    assert.deepEqual(pendingMounted, [1]);
+    assert.deepEqual(directMounted, [1]);
+    assert.equal(hostEl.__VUE__.length, 1);
+    assert.equal(hostEl.__VUE__[0], comp1);
+    assert.equal(hostEl.classList.contains("vue-component"), true);
+
+    // Unmount splices component and removes .vue-component when empty
+    comp1.isUnmounted = true;
+    assert.deepEqual(pendingUnmounted, [1]);
+    assert.deepEqual(directUnmounted, [1]);
+    assert.equal(hostEl.__VUE__.length, 0);
+    assert.equal(hostEl.classList.contains("vue-component"), false);
+
+    // Detached/non-HTMLElement node must NOT crash on null.parentElement
+    const orphanNode = { nodeType: 3, parentElement: null, parentNode: null };
+    const orphanComp = { uid: 2, vnode: { el: orphanNode }, isUnmounted: false };
+    assert.doesNotThrow(() => new env.sandbox.Proxy({ _: orphanComp }, {}));
+    assert.deepEqual(directMounted, [1, 2]);
+    orphanComp.isUnmounted = true;
+    assert.deepEqual(directUnmounted, [1, 2]);
+
+    // Non-configurable vnode.el / isUnmounted descriptors must NOT throw
+    const lockedVnode = {};
+    Object.defineProperty(lockedVnode, "el", { value: null, writable: true, configurable: false, enumerable: true });
+    const lockedComp = { uid: 3, vnode: lockedVnode };
+    Object.defineProperty(lockedComp, "isUnmounted", { value: false, writable: true, configurable: false, enumerable: true });
+    assert.doesNotThrow(() => new env.sandbox.Proxy({ _: lockedComp }, {}));
+
+    // Loading settings-ui.js afterward must NOT double-wrap Proxy or double-fire listeners
+    vm.runInNewContext(serializeSettingsUiSource(), env.sandbox);
+    assert.equal(env.sandbox.Proxy, hookedProxy);
+    const hostEl2 = env.document.createElement("div");
+    const comp4 = { uid: 4, vnode: { el: hostEl2 }, isUnmounted: false };
+    new env.sandbox.Proxy({ _: comp4 }, {});
+    assert.deepEqual(pendingMounted, [1, 2, 4]);
+    assert.deepEqual(directMounted, [1, 2, 4]);
+    comp4.isUnmounted = true;
+    assert.deepEqual(pendingUnmounted, [1, 2, 4]);
+    assert.deepEqual(directUnmounted, [1, 2, 4]);
+    assert.equal(hostEl2.__VUE__.length, 0);
+    assert.equal(hostEl2.classList.contains("vue-component"), false);
+  });
 });
 
 describe("preload-bundle/lazy-settings-and-perf-boost", () => {
@@ -1243,7 +1423,7 @@ describe("safe-asset-and-local-protocol/virtual-and-lru", () => {
       writeFileSync(secretFile, "top-secret", "utf8");
 
       const virtualAssets = new Map([
-        ["internal/settings-ui.js", { body: "export const ui = '0.6.1';", contentType: "text/javascript; charset=utf-8" }],
+        ["internal/settings-ui.js", { body: "export const ui = '0.7.0';", contentType: "text/javascript; charset=utf-8" }],
       ]);
 
       const safeHandler = createSafeAssetHandler({
@@ -1254,7 +1434,7 @@ describe("safe-asset-and-local-protocol/virtual-and-lru", () => {
       // Virtual asset served from memory without disk read
       const virtRes = await safeHandler({ url: "y7nt://internal/settings-ui.js" });
       assert.equal(virtRes.status, 200);
-      assert.equal(await virtRes.text(), "export const ui = '0.6.1';");
+      assert.equal(await virtRes.text(), "export const ui = '0.7.0';");
       assert.match(virtRes.headers.get("content-type") ?? "", /javascript/);
       assert.equal(virtRes.headers.get("access-control-allow-origin"), "*");
 
@@ -1290,7 +1470,7 @@ describe("safe-asset-and-local-protocol/virtual-and-lru", () => {
       });
       const localVirt = await localHandler(new Request("local://internal/settings-ui.js"));
       assert.equal(localVirt.status, 200);
-      assert.equal(await localVirt.text(), "export const ui = '0.6.1';");
+      assert.equal(await localVirt.text(), "export const ui = '0.7.0';");
       assert.equal(localVirt.headers.get("access-control-allow-origin"), "*");
       const localTrav = await localHandler(new Request("local://internal/../../etc/passwd"));
       assert.equal(localTrav.status, 403);
@@ -1332,14 +1512,14 @@ describe("preload-bundle/v061-blank-pool-and-pending-registry", () => {
     const listeners = new Map();
     const bundle = buildLivePreloadBundleCode({
       liteLoaderData: {
-        versions: { y7nt: "0.6.1", qqnt: "9.9.33-51728" },
+        versions: { y7nt: "0.7.0", qqnt: "9.9.33-51728" },
         os: { platform: "win32" },
         package: { liteloader: { name: "LL", version: "4.0.0" }, qqnt: { version: "9.9.33-51728" } },
         path: { root: "C:\\mock", profile: "C:\\mock", data: "C:\\mock\\data", plugins: "C:\\mock\\plugins" },
         plugins: {},
       },
       mode: "gui",
-      y7ntVersion: "0.6.1",
+      y7ntVersion: "0.7.0",
       plugins: [
         { slug: "p1", name: "P1", rendererUrl: "local:///p1.js" },
         { slug: "p2", name: "P2", rendererUrl: "local:///p2.js" },
@@ -1439,7 +1619,7 @@ describe("preload-bundle/v061-blank-pool-and-pending-registry", () => {
     const env = createMockDomEnv({
       hash: "#/setting/settings/common",
       pathname: "/renderer/index.html",
-      bootMeta: { version: "0.6.1", installVueHelper: false },
+      bootMeta: { version: "0.7.0", installVueHelper: false },
     });
     const dom = env.buildSettingsDom();
 

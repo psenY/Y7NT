@@ -13,7 +13,7 @@
  *   - scoped, self-disconnecting `MutationObserver`
  */
 
-export const Y7NT_UI_VERSION = "0.6.1";
+export const Y7NT_UI_VERSION = "0.7.0";
 
 export const SETTING_ELEMENT_TAGS = [
   "setting-section",
@@ -495,19 +495,26 @@ export function serializeSettingsUiSource(): string {
           var value = this.getValue();
           if (!value) return;
           var ll = __root.LiteLoader;
-          try {
-            new URL(value);
-            if (ll && ll.api && typeof ll.api.openExternal === "function") {
-              ll.api.openExternal(value);
-              return;
+          if (!/^[a-zA-Z]:[\\\\/]/.test(value)) {
+            try {
+              var parsedUrl = new URL(value);
+              if (parsedUrl && parsedUrl.protocol && ll && ll.api && typeof ll.api.openExternal === "function") {
+                ll.api.openExternal(value);
+                return;
+              }
+            } catch (_e) {
+              // Treat as local path
             }
-          } catch (_e) {
-            // Treat as local path
           }
-          if (__root.y7nt && __root.y7nt.settings && typeof __root.y7nt.settings.openPath === "function") {
+          var y7ntKinds = { profile: 1, plugins: 1, data: 1, bootLog: 1, logs: 1, cache: 1 };
+          var hasY7ntOpen = Boolean(__root.y7nt && __root.y7nt.settings && typeof __root.y7nt.settings.openPath === "function");
+          var hasLlOpen = Boolean(ll && ll.api && typeof ll.api.openPath === "function");
+          if (y7ntKinds[value] && hasY7ntOpen) {
             __root.y7nt.settings.openPath(value);
-          } else if (ll && ll.api && typeof ll.api.openPath === "function") {
+          } else if (hasLlOpen) {
             ll.api.openPath(value);
+          } else if (hasY7ntOpen) {
+            __root.y7nt.settings.openPath(value);
           }
         };
       }
@@ -617,8 +624,12 @@ export function serializeSettingsUiSource(): string {
     '</svg>';
 
   var registryEntries = new Map();
-  var vueMountListeners = new Set();
-  var vueUnmountListeners = new Set();
+  var vueMountListeners = __root.__y7ntVueMountListeners instanceof Set
+    ? __root.__y7ntVueMountListeners
+    : (__root.__y7ntVueMountListeners = new Set());
+  var vueUnmountListeners = __root.__y7ntVueUnmountListeners instanceof Set
+    ? __root.__y7ntVueUnmountListeners
+    : (__root.__y7ntVueUnmountListeners = new Set());
   var mountedTabs = {
     settingTab: null,
     navBar: null,
@@ -694,12 +705,25 @@ export function serializeSettingsUiSource(): string {
     if (!el || !Array.isArray(el.__VUE__)) return;
     var idx = el.__VUE__.indexOf(component);
     if (idx >= 0) el.__VUE__.splice(idx, 1);
+    if (el.__VUE__.length === 0 && el.classList && typeof el.classList.remove === "function") {
+      el.classList.remove("vue-component");
+    }
   }
 
   function dispatchVueMount(component) {
+    vueMountListeners.forEach(function (fn) {
+      if (typeof fn !== "function") return;
+      try {
+        fn(component);
+      } catch (err) {
+        if (typeof console !== "undefined" && console.error) {
+          console.error("[Y7NT renderer] vueMount listener failed:", err);
+        }
+      }
+    });
     registryEntries.forEach(function (entry) {
-      var fn = entry.module && entry.module.onVueComponentMount;
-      if (typeof fn === "function") {
+      var fn = entry && entry.module && entry.module.onVueComponentMount;
+      if (typeof fn === "function" && !vueMountListeners.has(fn)) {
         try {
           fn(component);
         } catch (err) {
@@ -709,36 +733,28 @@ export function serializeSettingsUiSource(): string {
         }
       }
     });
-    vueMountListeners.forEach(function (fn) {
+  }
+
+  function dispatchVueUnmount(component) {
+    vueUnmountListeners.forEach(function (fn) {
+      if (typeof fn !== "function") return;
       try {
         fn(component);
       } catch (err) {
         if (typeof console !== "undefined" && console.error) {
-          console.error("[Y7NT renderer] vueMount listener failed:", err);
+          console.error("[Y7NT renderer] vueUnmount listener failed:", err);
         }
       }
     });
-  }
-
-  function dispatchVueUnmount(component) {
     registryEntries.forEach(function (entry) {
-      var fn = entry.module && entry.module.onVueComponentUnmount;
-      if (typeof fn === "function") {
+      var fn = entry && entry.module && entry.module.onVueComponentUnmount;
+      if (typeof fn === "function" && !vueUnmountListeners.has(fn)) {
         try {
           fn(component);
         } catch (err) {
           if (typeof console !== "undefined" && console.error) {
             console.error("[Y7NT renderer] onVueComponentUnmount failed:", entry.slug, err);
           }
-        }
-      }
-    });
-    vueUnmountListeners.forEach(function (fn) {
-      try {
-        fn(component);
-      } catch (err) {
-        if (typeof console !== "undefined" && console.error) {
-          console.error("[Y7NT renderer] vueUnmount listener failed:", err);
         }
       }
     });
@@ -813,7 +829,8 @@ export function serializeSettingsUiSource(): string {
 
   function installVueProxyHook() {
     var hookGuard = Symbol.for("y7nt.vue.proxy.hooked");
-    if (__root[hookGuard]) return false;
+    var standaloneGuard = Symbol.for("y7nt.vue.hook.installed");
+    if (__root[hookGuard] || __root[standaloneGuard]) return false;
     if (isSettingsRoute() || isLightweightWindow()) return false;
     if (!hasVueListeners()) return false;
     if (typeof __root.Proxy !== "function") return false;
@@ -1885,6 +1902,14 @@ export function serializeSettingsUiSource(): string {
     register: function (entry) {
       if (!entry || !entry.slug) return;
       registryEntries.set(entry.slug, entry);
+      if (entry.module) {
+        if (typeof entry.module.onVueComponentMount === "function") {
+          vueMountListeners.add(entry.module.onVueComponentMount);
+        }
+        if (typeof entry.module.onVueComponentUnmount === "function") {
+          vueUnmountListeners.add(entry.module.onVueComponentUnmount);
+        }
+      }
       maybeInstallVueProxyHook();
       // Immediate late-invocation when plugin module finishes importing after DOM mount
       if (mountedTabs.settingTab && mountedTabs.settingTab.getAttribute("data-y7nt-settings-mounted") === "1") {

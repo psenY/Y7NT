@@ -19,7 +19,7 @@ export const LOCAL_PROTOCOL_REALPATH_CACHE_TTL_MS = 30_000;
 const STREAM_THRESHOLD_BYTES = 256 * 1024;
 
 export interface LocalVirtualAssetEntry {
-  body: string;
+  body: string | Uint8Array;
   contentType: string;
 }
 
@@ -107,6 +107,17 @@ export function getLocalProtocolCacheStats(): LocalProtocolCacheStats {
 export interface LocalProtocolOptions {
   /** One or more allowed root directories that resolved paths must stay inside. */
   allowedRoots: readonly string[];
+  /** Root directory mapped to `local://root/...` (defaults to `allowedRoots[0]`). */
+  rootDir?: string;
+  /** Profile directory mapped to `local://profile/...` (defaults to `allowedRoots[0]`). */
+  profileDir?: string;
+  /**
+   * When `true`, allows canonicalized `local:///<absPath>` reads outside
+   * `allowedRoots` ONLY when there is zero `..`/null-byte traversal AND the
+   * resolved extension is in the strict passive media allowlist.
+   * Defaults to `false`.
+   */
+  allowMediaOutsideRoots?: boolean;
   /** Override platform path rules (default: `process.platform`). */
   platform?: NodeJS.Platform;
   /**
@@ -137,6 +148,25 @@ export class LocalProtocolError extends Error {
   }
 }
 
+const PASSIVE_MEDIA_EXTENSIONS = new Set<string>([
+  ".png",
+  ".jpg",
+  ".jpeg",
+  ".gif",
+  ".webp",
+  ".svg",
+  ".bmp",
+  ".ico",
+  ".avif",
+  ".mp3",
+  ".wav",
+  ".ogg",
+  ".m4a",
+  ".flac",
+  ".mp4",
+  ".webm",
+]);
+
 const MIME_TYPES: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
   ".htm": "text/html; charset=utf-8",
@@ -151,7 +181,9 @@ const MIME_TYPES: Record<string, string> = {
   ".jpeg": "image/jpeg",
   ".gif": "image/gif",
   ".webp": "image/webp",
+  ".bmp": "image/bmp",
   ".ico": "image/x-icon",
+  ".avif": "image/avif",
   ".woff": "font/woff",
   ".woff2": "font/woff2",
   ".ttf": "font/ttf",
@@ -159,9 +191,21 @@ const MIME_TYPES: Record<string, string> = {
   ".txt": "text/plain; charset=utf-8",
   ".xml": "application/xml; charset=utf-8",
   ".mp3": "audio/mpeg",
+  ".wav": "audio/wav",
+  ".ogg": "audio/ogg",
+  ".m4a": "audio/mp4",
+  ".flac": "audio/flac",
   ".mp4": "video/mp4",
   ".webm": "video/webm",
 };
+
+function hasAnyDotDotSegment(decodedPath: string): boolean {
+  return decodedPath.split(/[\\/]+/).some((seg) => seg === "..");
+}
+
+function isPassiveMediaPath(filePath: string): boolean {
+  return PASSIVE_MEDIA_EXTENSIONS.has(extname(filePath).toLowerCase());
+}
 
 function getMimeType(filePath: string): string {
   return MIME_TYPES[extname(filePath).toLowerCase()] ?? "application/octet-stream";
@@ -226,8 +270,11 @@ export function resolveLocalProtocolUrl(
     throw new LocalProtocolError("INVALID_SCHEME", `Unexpected protocol: ${parsed.protocol}`, 400);
   }
 
-  // Reject any host other than empty or localhost (prevents UNC/remote confusion)
-  if (parsed.hostname && parsed.hostname.toLowerCase() !== "localhost") {
+  const hostname = parsed.hostname.toLowerCase();
+  const isAliasHost = hostname === "root" || hostname === "profile";
+
+  // Reject any host other than empty, localhost, root, or profile (prevents UNC/remote confusion)
+  if (hostname && hostname !== "localhost" && !isAliasHost) {
     throw new LocalProtocolError(
       "FORBIDDEN",
       `Host "${parsed.hostname}" is not permitted for local:// URLs`,
@@ -235,14 +282,76 @@ export function resolveLocalProtocolUrl(
     );
   }
 
-  // Decode pathname once to catch double-encoded traversal markers early
-  const decodedPath = decodePercentOnceSafe(parsed.pathname);
-  if (decodedPath.includes("\0") || rawUrl.includes("%00")) {
+  // Inspect raw path before WHATWG URL normalization can collapse leading `..` segments
+  const rawAfterScheme = rawUrl.replace(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//, "");
+  const rawNoQueryHash = rawAfterScheme.split(/[?#]/)[0] ?? "";
+  const rawSlashIdx = rawNoQueryHash.indexOf("/");
+  const rawPathPart = rawSlashIdx >= 0 ? rawNoQueryHash.slice(rawSlashIdx) : "";
+  const decodedRawPath = decodePercentOnceSafe(rawPathPart);
+  if (decodedRawPath.includes("\0") || rawUrl.toLowerCase().includes("%00")) {
     throw new LocalProtocolError("FORBIDDEN", "Null byte in local:// path", 403);
   }
 
-  // Also reject raw/encoded ".." segments even before normalization when targeting outside root
+  // Decode pathname once to catch double-encoded traversal markers early
+  const decodedPath = decodePercentOnceSafe(parsed.pathname);
+  if (decodedPath.includes("\0")) {
+    throw new LocalProtocolError("FORBIDDEN", "Null byte in local:// path", 403);
+  }
+
   const normalizedSegments = decodedPath.replace(/\\/g, "/");
+  const pathImpl = platform === "win32" ? win32 : posix;
+
+  // Handle `local://root/...` and `local://profile/...` jailed strictly to their mapped root
+  if (isAliasHost) {
+    if (hasRawTraversal(decodedRawPath) || hasRawTraversal(decodedPath)) {
+      throw new LocalProtocolError(
+        "FORBIDDEN",
+        `Path traversal outside local://${hostname}/ root`,
+        403,
+      );
+    }
+    const mappedRoot =
+      hostname === "root"
+        ? (options.rootDir ?? options.allowedRoots[0])
+        : (options.profileDir ?? options.allowedRoots[0]);
+    if (!mappedRoot) {
+      throw new LocalProtocolError(
+        "FORBIDDEN",
+        `No root directory configured for local://${hostname}/`,
+        403,
+      );
+    }
+    const relPart = normalizedSegments.replace(/^\/+/, "");
+    const candidate = pathImpl.resolve(
+      mappedRoot,
+      platform === "win32" ? relPart.replace(/\//g, "\\") : relPart,
+    );
+    if (!isWithinRoot(candidate, mappedRoot, platform)) {
+      throw new LocalProtocolError(
+        "FORBIDDEN",
+        `Path escapes local://${hostname}/ root: ${candidate}`,
+        403,
+      );
+    }
+    if (platform === process.platform) {
+      const now = Date.now();
+      const ttlMs = options.cacheTtlMs ?? LOCAL_PROTOCOL_REALPATH_CACHE_TTL_MS;
+      const maxEntries = options.cacheMaxEntries ?? LOCAL_PROTOCOL_REALPATH_CACHE_MAX_ENTRIES;
+      const realCandidate = getCachedRealpath(candidate, now, ttlMs, maxEntries);
+      if (realCandidate) {
+        const realRoot = getCachedRealpath(resolve(mappedRoot), now, ttlMs, maxEntries);
+        if (!realRoot || !isWithinRoot(realCandidate, realRoot, platform)) {
+          throw new LocalProtocolError(
+            "FORBIDDEN",
+            `Symlink escapes local://${hostname}/ root: ${realCandidate}`,
+            403,
+          );
+        }
+        return realCandidate;
+      }
+    }
+    return candidate;
+  }
 
   let candidate: string;
   if (platform === "win32") {
@@ -273,12 +382,30 @@ export function resolveLocalProtocolUrl(
 
   // Check absolute path and root containment against every configured root
   const allowed = options.allowedRoots;
-  if (allowed.length === 0) {
+  if (allowed.length === 0 && !options.allowMediaOutsideRoots) {
     throw new LocalProtocolError("FORBIDDEN", "No allowed roots configured for local://", 403);
   }
 
+  const hasDotDot = hasAnyDotDotSegment(decodedRawPath) || hasAnyDotDotSegment(decodedPath);
   const permitted = allowed.some((root) => isWithinRoot(candidate, root, platform));
+
+  // Canonicalize via bounded LRU realpath cache when targeting the real host filesystem
+  // to block symlink escapes without repeating sync realpath syscalls on every asset load.
+  const now = Date.now();
+  const ttlMs = options.cacheTtlMs ?? LOCAL_PROTOCOL_REALPATH_CACHE_TTL_MS;
+  const maxEntries = options.cacheMaxEntries ?? LOCAL_PROTOCOL_REALPATH_CACHE_MAX_ENTRIES;
+  const realCandidate =
+    platform === process.platform
+      ? getCachedRealpath(candidate, now, ttlMs, maxEntries)
+      : undefined;
+
   if (!permitted) {
+    if (options.allowMediaOutsideRoots === true && !hasDotDot) {
+      const extTarget = realCandidate ?? candidate;
+      if (isPassiveMediaPath(extTarget)) {
+        return extTarget;
+      }
+    }
     throw new LocalProtocolError(
       "FORBIDDEN",
       `Path escapes allowed roots: ${candidate}`,
@@ -286,29 +413,21 @@ export function resolveLocalProtocolUrl(
     );
   }
 
-  // Canonicalize via bounded LRU realpath cache when targeting the real host filesystem
-  // to block symlink escapes without repeating sync realpath syscalls on every asset load.
-  if (platform === process.platform) {
-    const now = Date.now();
-    const ttlMs = options.cacheTtlMs ?? LOCAL_PROTOCOL_REALPATH_CACHE_TTL_MS;
-    const maxEntries = options.cacheMaxEntries ?? LOCAL_PROTOCOL_REALPATH_CACHE_MAX_ENTRIES;
-    const realCandidate = getCachedRealpath(candidate, now, ttlMs, maxEntries);
-    if (realCandidate) {
-      const realPermitted = allowed.some((root) => {
-        const realRoot = getCachedRealpath(resolve(root), now, ttlMs, maxEntries);
-        return realRoot ? isWithinRoot(realCandidate, realRoot, platform) : false;
-      });
-      if (!realPermitted) {
-        throw new LocalProtocolError(
-          "FORBIDDEN",
-          `Symlink escapes allowed roots: ${realCandidate}`,
-          403,
-        );
-      }
-      void isAbsolute;
-      void relative;
-      return realCandidate;
+  if (realCandidate) {
+    const realPermitted = allowed.some((root) => {
+      const realRoot = getCachedRealpath(resolve(root), now, ttlMs, maxEntries);
+      return realRoot ? isWithinRoot(realCandidate, realRoot, platform) : false;
+    });
+    if (!realPermitted) {
+      throw new LocalProtocolError(
+        "FORBIDDEN",
+        `Symlink escapes allowed roots: ${realCandidate}`,
+        403,
+      );
     }
+    void isAbsolute;
+    void relative;
+    return realCandidate;
   }
 
   // Keep lint-unused imports satisfied cleanly for cross-platform builds
@@ -424,11 +543,14 @@ export function createLocalProtocolHandler(options: LocalProtocolOptions) {
         decodedPathname,
       );
       if (virtualAsset) {
-        return new Response(virtualAsset.body, {
+        const body = virtualAsset.body;
+        const byteLength =
+          typeof body === "string" ? Buffer.byteLength(body, "utf8") : body.byteLength;
+        return new Response(body as BodyInit, {
           status: 200,
           headers: {
             "content-type": virtualAsset.contentType,
-            "content-length": String(Buffer.byteLength(virtualAsset.body, "utf8")),
+            "content-length": String(byteLength),
             "access-control-allow-origin": "*",
           },
         });

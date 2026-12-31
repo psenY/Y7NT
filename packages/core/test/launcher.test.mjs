@@ -960,7 +960,7 @@ describe("launcher/settings-ipc-and-bundle", () => {
       const state = await getState({});
       const stateJson = JSON.stringify(state);
       assert.equal(stateJson.includes(readyState.router.token), false, "getState must NEVER leak raw Bearer token");
-      assert.equal(state.y7ntVersion, "0.6.1");
+      assert.equal(state.y7ntVersion, "0.7.0");
       assert.equal(state.wrapperLoaded, false);
       assert.equal(state.engineAttached, false);
       assert.equal(state.sessionAttached, false);
@@ -1124,8 +1124,12 @@ describe("launcher/v02-truthful-flags-and-vue-gating", () => {
       const bundleCode = readFileSync(handle.bundlePath, "utf8");
       assert.ok(bundleCode.includes("__y7ntBootMeta"));
       assert.ok(bundleCode.includes('"installVueHelper":false'));
-      assert.ok(bundleCode.includes('"version":"0.6.1"'));
+      assert.ok(bundleCode.includes('"version":"0.7.0"'));
       assert.equal(bundleCode.includes("__y7ntVueMountRegistry"), false);
+      assert.equal(bundleCode.includes("y7nt.vue.hook.installed"), false, "vueHookSource must be omitted when installVueHelper is false");
+      const bundleWithoutVueBytes = Buffer.byteLength(bundleCode, "utf8");
+      // Empty lazy bundle (no plugins, no vueHookSource) stays < 15 KB
+      assert.ok(bundleWithoutVueBytes < 16 * 1024, `expected compact lazy bundle with 2 plugins, got ${bundleWithoutVueBytes} B`);
     } finally {
       await handle.dispose();
     }
@@ -1166,6 +1170,8 @@ describe("launcher/v02-truthful-flags-and-vue-gating", () => {
       const bundleCode2 = readFileSync(handle2.bundlePath, "utf8");
       assert.ok(bundleCode2.includes('"installVueHelper":true'));
       assert.ok(bundleCode2.includes("__y7ntVueMountRegistry"));
+      assert.ok(bundleCode2.includes("y7nt.vue.hook.installed"), "vueHookSource must be wired when installVueHelper is true");
+      assert.ok(bundleCode2.includes("__y7ntVueHookDispatch"), "vueHookSource dispatcher must be wired when installVueHelper is true");
     } finally {
       await handle2.dispose();
       rmSync(profileDir, { recursive: true, force: true });
@@ -1451,7 +1457,7 @@ describe("launcher/v06-safe-mode-and-perf", () => {
       // y7nt:settings:getState includes securityProfile, config, perf, and zero raw token
       const getState = mock.ipcHandlers.get("y7nt:settings:getState");
       const state = await getState({});
-      assert.equal(state.y7ntVersion, "0.6.1");
+      assert.equal(state.y7ntVersion, "0.7.0");
       assert.equal(state.securityProfile, "safe");
       assert.equal(state.hasRouterToken, false);
       assert.deepEqual(state.config, {

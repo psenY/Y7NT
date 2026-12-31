@@ -53,6 +53,7 @@ export interface LiteLoaderManifestV4 {
   thumb?: string | null;
   authors?: LiteLoaderAuthor[];
   dependencies?: string[];
+  permissions?: string[];
   platform: LiteLoaderPlatform[];
   injects?: LiteLoaderInjects;
   repository?: LiteLoaderRepository;
@@ -228,6 +229,16 @@ export function parseManifestV4(
     }
   }
 
+  let permissions: string[] | undefined;
+  if (Array.isArray(raw.permissions)) {
+    permissions = [];
+    for (const perm of raw.permissions) {
+      if (isNonEmptyString(perm)) {
+        permissions.push(perm.trim());
+      }
+    }
+  }
+
   let injects: LiteLoaderInjects | undefined;
   if (raw.injects !== undefined) {
     if (!isPlainObject(raw.injects)) {
@@ -280,6 +291,7 @@ export function parseManifestV4(
     ...(raw.thumb === null || typeof raw.thumb === "string" ? { thumb: raw.thumb } : {}),
     ...(authors && authors.length > 0 ? { authors } : {}),
     ...(dependencies ? { dependencies } : {}),
+    ...(permissions && permissions.length > 0 ? { permissions } : {}),
     ...(injects ? { injects } : {}),
     ...(repository ? { repository } : {}),
   };

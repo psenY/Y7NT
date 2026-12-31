@@ -1,0 +1,696 @@
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
+import { createRequire } from "node:module";
+import {
+  existsSync,
+  mkdtempSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import vm from "node:vm";
+
+import { createLocalProtocolHandler } from "../../compat-liteloader-v4/dist/index.mjs";
+
+const require = createRequire(import.meta.url);
+globalThis[Symbol.for("y7nt.launcher.testing")] = true;
+const { startLiveLauncher, buildLivePreloadBundleCode } = require("../dist/launcher.cjs");
+const { serializeVueHookSource } = require("../dist/electron/index.cjs");
+
+function makeTempDir(prefix = "y7nt-parity-") {
+  return mkdtempSync(join(tmpdir(), prefix));
+}
+
+function createMockSession() {
+  const registeredSchemes = new Map();
+  const preloads = [];
+  const emitter = new EventEmitter();
+  return Object.assign(emitter, {
+    registerPreloadScript(s) {
+      const id = s.id ?? `id-${preloads.length + 1}`;
+      preloads.push({ ...s, id });
+      return id;
+    },
+    getPreloadScripts() {
+      return [...preloads];
+    },
+    unregisterPreloadScript(id) {
+      const idx = preloads.findIndex((p) => p.id === id);
+      if (idx >= 0) preloads.splice(idx, 1);
+    },
+    setPreloads() {},
+    getPreloads() {
+      return [];
+    },
+    protocol: {
+      isProtocolRegistered: (scheme) => registeredSchemes.has(scheme),
+      handle: (scheme, fn) => {
+        registeredSchemes.set(scheme, fn);
+      },
+      registeredSchemes,
+    },
+  });
+}
+
+function createMockElectron(sharedSession = createMockSession()) {
+  let nextWinId = 1;
+  let nextWcId = 100;
+  const appEmitter = new EventEmitter();
+  let appReady = false;
+  const ipcHandlers = new Map();
+  const schemeFlushCalls = [];
+  const switches = new Map();
+  const allWindows = [];
+  const constructorCalls = [];
+  const openExternalCalls = [];
+  const openPathCalls = [];
+
+  class MockBrowserWindow extends EventEmitter {
+    constructor(opts = {}) {
+      super();
+      constructorCalls.push({ opts, at: performance.now() });
+      this.id = nextWinId++;
+      this._url = opts.url ?? "app://./renderer/index.html#/main";
+      this._destroyed = false;
+      this.sent = [];
+      const wc = new EventEmitter();
+      wc.id = nextWcId++;
+      wc.session = opts.session ?? sharedSession;
+      wc.getURL = () => this._url;
+      wc.getTitle = () => "QQ";
+      wc.isDestroyed = () => this._destroyed;
+      wc.send = (channel, ...args) => {
+        this.sent.push({ channel, args });
+      };
+      this.webContents = wc;
+      allWindows.push(this);
+    }
+    isDestroyed() {
+      return this._destroyed;
+    }
+    isVisible() {
+      return !this._destroyed;
+    }
+    close() {
+      if (this._destroyed) return;
+      this._destroyed = true;
+      this.webContents.emit("destroyed");
+      this.emit("closed");
+    }
+    static fromWebContents(wc) {
+      return allWindows.find((w) => w.webContents === wc) ?? null;
+    }
+    static getAllWindows() {
+      return allWindows.filter((w) => !w._destroyed);
+    }
+  }
+
+  const app = Object.assign(appEmitter, {
+    isReady: () => appReady,
+    whenReady: async () => {
+      appReady = true;
+      appEmitter.emit("ready");
+    },
+    commandLine: {
+      hasSwitch: (name) => switches.has(name),
+      getSwitchValue: (name) => switches.get(name) ?? "",
+      appendSwitch: (name, value) => {
+        switches.set(name, String(value ?? ""));
+      },
+    },
+  });
+
+  const electronModule = {
+    BrowserWindow: MockBrowserWindow,
+    app,
+    protocol: {
+      registerSchemesAsPrivileged: (schemes) => schemeFlushCalls.push(schemes),
+    },
+    ipcMain: {
+      handle: (ch, fn) => ipcHandlers.set(ch, fn),
+      removeHandler: (ch) => ipcHandlers.delete(ch),
+      on() {},
+      removeListener() {},
+    },
+    shell: {
+      openExternal: async (url) => {
+        openExternalCalls.push(url);
+      },
+      openPath: async (p) => {
+        openPathCalls.push(p);
+        return "";
+      },
+    },
+  };
+
+  return {
+    electronModule,
+    sharedSession,
+    ipcHandlers,
+    schemeFlushCalls,
+    switches,
+    constructorCalls,
+    openExternalCalls,
+    openPathCalls,
+  };
+}
+
+function writePlugin(pluginsDir, folder, manifest, files = {}) {
+  const dir = join(pluginsDir, folder);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "manifest.json"), JSON.stringify(manifest, null, 2), "utf8");
+  for (const [rel, content] of Object.entries(files)) {
+    const full = join(dir, rel);
+    mkdirSync(join(full, ".."), { recursive: true });
+    writeFileSync(full, content, "utf8");
+  }
+  return dir;
+}
+
+describe("llqqnt-v4-parity/protocol", () => {
+  it("serves local://root/src/common/static/default.png (PNG 200), jails root/profile, and enforces allowMediaOutsideRoots", async () => {
+    const rootDir = makeTempDir("y7nt-par-root-");
+    const profileDir = makeTempDir("y7nt-par-prof-");
+    const outsideDir = makeTempDir("y7nt-par-out-");
+    try {
+      const rootAsset = join(rootDir, "assets", "ok.txt");
+      const profAsset = join(profileDir, "data", "cfg.json");
+      mkdirSync(join(rootDir, "assets"), { recursive: true });
+      mkdirSync(join(profileDir, "data"), { recursive: true });
+      writeFileSync(rootAsset, "root-ok", "utf8");
+      writeFileSync(profAsset, '{"ok":true}', "utf8");
+
+      const pngPath = join(outsideDir, "wall.png");
+      const jpgPath = join(outsideDir, "photo.jpg");
+      const webpPath = join(outsideDir, "sticker.webp");
+      const mp3Path = join(outsideDir, "bgm.mp3");
+      const jsPath = join(outsideDir, "evil.js");
+      const jsonPath = join(outsideDir, "secret.json");
+      const txtPath = join(outsideDir, "secret.txt");
+      const envPath = join(outsideDir, ".env");
+
+      const tinyPng = Buffer.from(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=",
+        "base64",
+      );
+      writeFileSync(pngPath, tinyPng);
+      writeFileSync(jpgPath, Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
+      writeFileSync(webpPath, Buffer.from("RIFFxxxxWEBP"));
+      writeFileSync(mp3Path, Buffer.from("ID3"));
+      writeFileSync(jsPath, "alert(1)", "utf8");
+      writeFileSync(jsonPath, '{"token":"secret"}', "utf8");
+      writeFileSync(txtPath, "secret", "utf8");
+      writeFileSync(envPath, "TOKEN=secret", "utf8");
+
+      const handler = createLocalProtocolHandler({
+        allowedRoots: [profileDir],
+        rootDir,
+        profileDir,
+        allowMediaOutsideRoots: true,
+        virtualAssets: new Map([
+          ["root/src/common/static/default.png", { body: tinyPng, contentType: "image/png" }],
+        ]),
+      });
+
+      // Virtual fallback default.png
+      const defRes = await handler(new Request("local://root/src/common/static/default.png"));
+      assert.equal(defRes.status, 200);
+      assert.equal(defRes.headers.get("content-type"), "image/png");
+      const defBuf = Buffer.from(await defRes.arrayBuffer());
+      assert.equal(defBuf[0], 0x89);
+      assert.equal(defBuf[1], 0x50);
+
+      // Jailed root & profile assets
+      assert.equal((await handler(new Request("local://root/assets/ok.txt"))).status, 200);
+      assert.equal((await handler(new Request("local://profile/data/cfg.json"))).status, 200);
+
+      // Traversal blocked on root/profile (both raw .. and percent-encoded %2e%2e)
+      assert.equal((await handler({ url: "local://root/../../etc/passwd" })).status, 403);
+      assert.equal((await handler({ url: "local://root/%2e%2e/%2e%2e/etc/passwd" })).status, 403);
+      assert.equal((await handler({ url: "local://profile/../secret.txt" })).status, 403);
+      assert.equal((await handler({ url: "local://profile/%2e%2e/secret.txt" })).status, 403);
+
+      // Symlink escape from root/profile blocked (when OS permits symlinks)
+      let symlinkCreated = false;
+      const escapeLink = join(rootDir, "escape.png");
+      try {
+        symlinkSync(jsPath, escapeLink);
+        symlinkCreated = true;
+      } catch {
+        // Windows without Developer Mode may block symlinks
+      }
+      if (symlinkCreated) {
+        assert.equal((await handler(new Request("local://root/escape.png"))).status, 403);
+      }
+
+      // allowMediaOutsideRoots: passive media allowed (200)
+      const toLocal = (p) => `local:///${p.replace(/\\/g, "/")}`;
+      for (const media of [pngPath, jpgPath, webpPath, mp3Path]) {
+        const res = await handler(new Request(toLocal(media)));
+        assert.equal(res.status, 200, `expected 200 for media ${media}`);
+      }
+
+      // allowMediaOutsideRoots: non-media blocked (403)
+      for (const blocked of [jsPath, jsonPath, txtPath, envPath]) {
+        const res = await handler(new Request(toLocal(blocked)));
+        assert.equal(res.status, 403, `expected 403 for non-media ${blocked}`);
+      }
+
+      // Traversal outside roots blocked (403)
+      const travUrl = toLocal(outsideDir) + "/../" + "wall.png";
+      assert.equal((await handler({ url: travUrl })).status, 403);
+    } finally {
+      rmSync(rootDir, { recursive: true, force: true });
+      rmSync(profileDir, { recursive: true, force: true });
+      rmSync(outsideDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("llqqnt-v4-parity/store-metadata-shell-and-hooks", () => {
+  it("matches LLQQNT 1.4.1 disable polarity, delete 3-arg contract, boot deleting_plugins cleanup, package metadata, shell booleans, fetch-schemes, safe onLogin, and onBrowserWindowCreating", async () => {
+    const profileDir = makeTempDir("y7nt-par-boot-");
+    const pluginsDir = join(profileDir, "plugins");
+    const dataDir = join(profileDir, "data");
+    const llConfigDir = join(dataDir, "LiteLoader");
+    const appDir = join(profileDir, "app");
+    mkdirSync(llConfigDir, { recursive: true });
+    mkdirSync(appDir, { recursive: true });
+
+    // Sanitized QQ package.json with buildVersion
+    writeFileSync(
+      join(appDir, "package.json"),
+      JSON.stringify({
+        name: "qqnt",
+        version: "9.9.33-51728",
+        buildVersion: "51728",
+      }),
+      "utf8",
+    );
+
+    // Queued plugin slated for deletion on boot
+    const stalePluginDir = writePlugin(pluginsDir, "stale-plugin", {
+      manifest_version: 4,
+      type: "extension",
+      name: "Stale",
+      slug: "stale-plugin",
+      version: "1.0.0",
+      platform: ["win32", "linux", "darwin"],
+    });
+    const staleDataDir = join(dataDir, "stale-plugin");
+    mkdirSync(staleDataDir, { recursive: true });
+    writeFileSync(join(staleDataDir, "config.json"), "{}", "utf8");
+
+    // Target plugins for disable/delete tests
+    const togglePluginDir = writePlugin(pluginsDir, "toggle-me", {
+      manifest_version: 4,
+      type: "extension",
+      name: "Toggle Me",
+      slug: "toggle-me",
+      version: "1.0.0",
+      platform: ["win32", "linux", "darwin"],
+    });
+    const toggleDataDir = join(dataDir, "toggle-me");
+    mkdirSync(toggleDataDir, { recursive: true });
+    writeFileSync(join(toggleDataDir, "keep.json"), '{"keep":true}', "utf8");
+
+    const delSelfDir = writePlugin(pluginsDir, "del-self", {
+      manifest_version: 4,
+      type: "extension",
+      name: "Del Self",
+      slug: "del-self",
+      version: "1.0.0",
+      platform: ["win32", "linux", "darwin"],
+    });
+    const delSelfDataDir = join(dataDir, "del-self");
+    mkdirSync(delSelfDataDir, { recursive: true });
+    writeFileSync(join(delSelfDataDir, "persist.json"), '{"p":1}', "utf8");
+
+    const delBothDir = writePlugin(pluginsDir, "del-both", {
+      manifest_version: 4,
+      type: "extension",
+      name: "Del Both",
+      slug: "del-both",
+      version: "1.0.0",
+      platform: ["win32", "linux", "darwin"],
+    });
+    const delBothDataDir = join(dataDir, "del-both");
+    mkdirSync(delBothDataDir, { recursive: true });
+    writeFileSync(join(delBothDataDir, "wipe.json"), '{"w":1}', "utf8");
+
+    const hookEvents = [];
+    globalThis.__y7ntParityEvents = hookEvents;
+
+    writePlugin(
+      pluginsDir,
+      "hook-plugin",
+      {
+        manifest_version: 4,
+        type: "extension",
+        name: "Hook Plugin",
+        slug: "hook-plugin",
+        version: "1.0.0",
+        platform: ["win32", "linux", "darwin"],
+        injects: { main: "./main.js" },
+      },
+      {
+        "main.js": `
+          module.exports = {
+            onBrowserWindowCreating(opts) {
+              globalThis.__y7ntParityEvents.push({ type: "creating", title: opts && opts.title });
+            },
+            onBrowserWindowCreated(win) {
+              globalThis.__y7ntParityEvents.push({ type: "created", id: win.id });
+            },
+            onLogin(uid) {
+              globalThis.__y7ntParityEvents.push({ type: "onLogin", uid });
+            },
+          };
+        `,
+      },
+    );
+
+    const llConfigPath = join(llConfigDir, "config.json");
+    writeFileSync(
+      llConfigPath,
+      JSON.stringify({
+        enable_plugins: true,
+        disabled_plugins: [],
+        deleting_plugins: {
+          "stale-plugin": {
+            plugin_path: stalePluginDir,
+            data_path: staleDataDir,
+            delete_self: true,
+            delete_data: true,
+          },
+        },
+      }),
+      "utf8",
+    );
+
+    const mock = createMockElectron();
+    // Seed existing switch to test deduplication
+    mock.electronModule.app.commandLine.appendSwitch("fetch-schemes", "app,local");
+    const fakeCache = { electron: { exports: mock.electronModule } };
+    const fakeRequire = (id) => (id === "electron" ? fakeCache.electron.exports : require(id));
+    fakeRequire.resolve = (id) => (id === "electron" ? "electron" : require.resolve(id));
+    fakeRequire.cache = fakeCache;
+
+    const handle = startLiveLauncher({
+      process: {
+        execPath: "C:\\Program Files\\Tencent\\QQNT\\QQ.exe",
+        argv: ["QQ.exe"],
+        processType: "browser",
+      },
+      profileOverride: profileDir,
+      resourcesPath: profileDir,
+      securityProfile: "safe",
+      chainToQQ: false,
+      enableMilky: false,
+      requireFn: fakeRequire,
+    });
+
+    try {
+      await handle.ready;
+
+      // 1. deleting_plugins executes automatically on boot
+      assert.equal(existsSync(stalePluginDir), false, "queued stale plugin dir must be removed on boot");
+      assert.equal(existsSync(staleDataDir), false, "queued stale data dir must be removed on boot");
+      const afterBootCfg = JSON.parse(readFileSync(llConfigPath, "utf8"));
+      assert.equal(afterBootCfg.deleting_plugins["stale-plugin"], undefined);
+
+      // 2. LiteLoader.package metadata populated
+      assert.equal(handle.liteLoader.package.qqnt.buildVersion, "51728");
+      assert.equal(typeof handle.liteLoader.package.liteloader.repository.url, "string");
+      assert.ok(handle.liteLoader.package.liteloader.repository.url.length > 0);
+
+      // 3. app.commandLine fetch-schemes includes local & y7nt deduplicated
+      const schemesRaw = mock.switches.get("fetch-schemes") ?? "";
+      const schemeList = schemesRaw.split(",").filter(Boolean);
+      assert.ok(schemeList.includes("app"));
+      assert.ok(schemeList.includes("local"));
+      assert.ok(schemeList.includes("y7nt"));
+      assert.equal(new Set(schemeList).size, schemeList.length, "fetch-schemes must be deduplicated");
+
+      // 4. disable(slug, false) disables; disable(slug, true) enables (LLQQNT 1.4.1 polarity)
+      assert.equal(handle.liteLoader.api.plugin.disable("toggle-me", false), true);
+      let cfg = JSON.parse(readFileSync(llConfigPath, "utf8"));
+      assert.equal(cfg.disabled_plugins.includes("toggle-me"), true);
+      assert.equal(handle.liteLoader.api.plugin.disable("toggle-me", true), true);
+      cfg = JSON.parse(readFileSync(llConfigPath, "utf8"));
+      assert.equal(cfg.disabled_plugins.includes("toggle-me"), false);
+
+      // 5. delete(slug, [false, false], false) is a strict NO-OP
+      assert.equal(handle.liteLoader.api.plugin.delete("toggle-me", [false, false], false), true);
+      cfg = JSON.parse(readFileSync(llConfigPath, "utf8"));
+      assert.equal(existsSync(togglePluginDir), true);
+      assert.equal(existsSync(toggleDataDir), true);
+      assert.equal(cfg.disabled_plugins.includes("toggle-me"), false);
+      assert.equal(cfg.deleting_plugins["toggle-me"], undefined);
+
+      // 6. delete(slug, [true, false], true) removes plugin dir only
+      assert.equal(handle.liteLoader.api.plugin.delete("del-self", [true, false], true), true);
+      assert.equal(existsSync(delSelfDir), false);
+      assert.equal(existsSync(delSelfDataDir), true);
+
+      // 7. delete(slug, [true, true], true) removes plugin + data dirs
+      assert.equal(handle.liteLoader.api.plugin.delete("del-both", [true, true], true), true);
+      assert.equal(existsSync(delBothDir), false);
+      assert.equal(existsSync(delBothDataDir), false);
+
+      // 8. openExternal / openPath return Promise<boolean>
+      assert.equal(await handle.liteLoader.api.openExternal("https://example.com"), true);
+      assert.equal(await handle.liteLoader.api.openPath(profileDir), true);
+      assert.equal(await handle.liteLoader.api.openPath(join(profileDir, "..", "outside")), false);
+
+      // 9. default.png served via real launcher local:// handler
+      const el = fakeRequire("electron");
+      const win = new el.BrowserWindow({ title: "ParityWin", url: "app://./renderer/index.html#/main" });
+      const localHandler = mock.sharedSession.protocol.registeredSchemes.get("local");
+      const defRes = await localHandler({ url: "local://root/src/common/static/default.png" });
+      assert.equal(defRes.status, 200);
+      assert.equal(defRes.headers.get("content-type"), "image/png");
+
+      // 10. onBrowserWindowCreating invoked BEFORE BrowserWindow creation (and before onBrowserWindowCreated)
+      const creatingIdx = hookEvents.findIndex((e) => e.type === "creating" && e.title === "ParityWin");
+      const createdIdx = hookEvents.findIndex((e) => e.type === "created" && e.id === win.id);
+      assert.ok(creatingIdx >= 0, "onBrowserWindowCreating must fire");
+      assert.ok(createdIdx > creatingIdx, "onBrowserWindowCreating must precede onBrowserWindowCreated");
+
+      // 11. safe mode fires onLogin(uid) via targeted O(1) onIpcSendEvents with zero wrapper.node hook
+      assert.equal(handle.wrapperHooked(), false);
+      assert.equal(handle.securityProfile, "safe");
+      win.webContents.send(
+        "RM_IPCFROM_MAIN2",
+        { peerId: 2 },
+        { cmdName: "nodeIKernelSessionListener/onSessionInitComplete", payload: { uid: "u_safe_42" } },
+      );
+      await new Promise((r) => setTimeout(r, 20));
+      assert.deepEqual(
+        hookEvents.filter((e) => e.type === "onLogin"),
+        [{ type: "onLogin", uid: "u_safe_42" }],
+      );
+
+      // 12. compat-ipc string[] array overload & onIpcSend / onIpcReceive observers + shared disposer
+      const seenSend = [];
+      const seenRecv = [];
+      const seenMulti = [];
+      const offSend = handle.ipcInterceptor.onIpcSend("CHAN_A", (ch, ...args) => {
+        seenSend.push({ ch, args });
+      });
+      const offRecv = handle.ipcInterceptor.onIpcReceive("CHAN_B", (ch, ...args) => {
+        seenRecv.push({ ch, args });
+      });
+      const offMulti = handle.ipcInterceptor.onIpcSendEvents(["evt/one", "evt/two"], (ch, ...args) => {
+        seenMulti.push({ ch, cmd: args[1]?.cmdName });
+      });
+
+      win.webContents.send("CHAN_A", 123);
+      win.webContents.send("RM_IPCFROM_MAIN2", {}, { cmdName: "evt/one" });
+      win.webContents.send("RM_IPCFROM_MAIN2", {}, { cmdName: "evt/two" });
+      await handle.host.electron.ipc.emit({
+        channel: "CHAN_B",
+        direction: "up",
+        args: [{ ok: true }],
+        timestamp: Date.now(),
+      });
+
+      assert.equal(seenSend.length, 1);
+      assert.equal(seenRecv.length, 1);
+      assert.deepEqual(
+        seenMulti.map((x) => x.cmd),
+        ["evt/one", "evt/two"],
+      );
+
+      // Single shared disposer removes all array targets at once
+      offSend();
+      offRecv();
+      offMulti();
+      win.webContents.send("CHAN_A", 456);
+      win.webContents.send("RM_IPCFROM_MAIN2", {}, { cmdName: "evt/one" });
+      win.webContents.send("RM_IPCFROM_MAIN2", {}, { cmdName: "evt/two" });
+      await handle.host.electron.ipc.emit({
+        channel: "CHAN_B",
+        direction: "up",
+        args: [{ ok: false }],
+        timestamp: Date.now(),
+      });
+      assert.equal(seenSend.length, 1);
+      assert.equal(seenRecv.length, 1);
+      assert.equal(seenMulti.length, 2);
+
+      win.close();
+    } finally {
+      await handle.dispose();
+      delete globalThis.__y7ntParityEvents;
+      rmSync(profileDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("llqqnt-v4-parity/preload-and-renderer-order", () => {
+  const baseData = {
+    versions: { y7nt: "0.7.0", qqnt: "9.9.33" },
+    os: { platform: "win32" },
+    package: {
+      liteloader: { name: "LiteLoaderQQNT", version: "4.0.0", repository: { url: "https://github.com/LiteLoaderQQNT/LiteLoaderQQNT" } },
+      qqnt: { version: "9.9.33", buildVersion: "51728" },
+    },
+    path: { root: "C:\\y7nt", profile: "C:\\profile", data: "C:\\profile\\data", plugins: "C:\\profile\\plugins" },
+    plugins: {},
+  };
+
+  it("provides per-plugin __filename, __dirname, and relative require('./helper') for both Windows and POSIX paths", () => {
+    const bundle = buildLivePreloadBundleCode({
+      liteLoaderData: baseData,
+      mode: "gui",
+      y7ntVersion: "0.7.0",
+      installVueHelper: false,
+      settingsUiUrl: "y7nt://internal/settings-ui.js",
+      plugins: [
+        {
+          slug: "win-plug",
+          filename: "C:\\plugins\\win-plug\\src\\preload.js",
+          dirname: "C:\\plugins\\win-plug\\src",
+          preloadSource: `
+            const helper = require("./helper");
+            const shared = require("../shared");
+            globalThis.__winResult = { __filename, __dirname, helper, shared };
+          `,
+        },
+        {
+          slug: "posix-plug",
+          filename: "/opt/plugins/posix-plug/src/preload.js",
+          dirname: "/opt/plugins/posix-plug/src",
+          preloadSource: `
+            const helper = require("./helper");
+            const shared = require("../shared");
+            globalThis.__posixResult = { __filename, __dirname, helper, shared };
+          `,
+        },
+      ],
+    });
+
+    const requiredIds = [];
+    const sandbox = {
+      Symbol, Object, Array, Set, Map, Promise, Error, JSON, console,
+      location: { hash: "#/main", pathname: "/index.html" },
+      require(id) {
+        requiredIds.push(id);
+        if (id === "electron") {
+          return {
+            contextBridge: { exposeInMainWorld() {} },
+            ipcRenderer: { invoke: async () => true },
+          };
+        }
+        return { resolved: id };
+      },
+      document: {
+        readyState: "complete",
+        head: { appendChild() {} },
+        createElement: (tag) => ({ tag }),
+        addEventListener() {},
+      },
+    };
+    sandbox.globalThis = sandbox;
+    sandbox.window = sandbox;
+    vm.runInNewContext(bundle, sandbox);
+
+    assert.equal(sandbox.__winResult.__filename, "C:\\plugins\\win-plug\\src\\preload.js");
+    assert.equal(sandbox.__winResult.__dirname, "C:\\plugins\\win-plug\\src");
+    assert.deepEqual({ ...sandbox.__winResult.helper }, { resolved: "C:\\plugins\\win-plug\\src\\helper" });
+    assert.deepEqual({ ...sandbox.__winResult.shared }, { resolved: "C:\\plugins\\win-plug\\shared" });
+
+    assert.equal(sandbox.__posixResult.__filename, "/opt/plugins/posix-plug/src/preload.js");
+    assert.equal(sandbox.__posixResult.__dirname, "/opt/plugins/posix-plug/src");
+    assert.deepEqual({ ...sandbox.__posixResult.helper }, { resolved: "/opt/plugins/posix-plug/src/helper" });
+    assert.deepEqual({ ...sandbox.__posixResult.shared }, { resolved: "/opt/plugins/posix-plug/shared" });
+  });
+
+  it("chains renderer ESM imports sequentially in topological order via __y7ntRChain and wires vueHookSource when enabled", async () => {
+    const vueHookSource = serializeVueHookSource();
+    const bundle = buildLivePreloadBundleCode({
+      liteLoaderData: baseData,
+      mode: "gui",
+      y7ntVersion: "0.7.0",
+      installVueHelper: true,
+      vueHookSource,
+      settingsUiUrl: "y7nt://internal/settings-ui.js",
+      perfBoost: true,
+      plugins: [
+        { slug: "dep-first", rendererUrl: "local:///p1.js" },
+        { slug: "dep-second", rendererUrl: "local:///p2.js" },
+        { slug: "dep-third", rendererUrl: "local:///p3.js" },
+      ],
+    });
+
+    const executedScripts = [];
+    const sandbox = {
+      Symbol, Object, Array, Set, Map, Promise, Error, JSON, console,
+      location: { hash: "#/main", pathname: "/index.html" },
+      require(id) {
+        if (id === "electron") {
+          return {
+            contextBridge: { exposeInMainWorld() {} },
+            ipcRenderer: { invoke: async () => true },
+            webFrame: {
+              executeJavaScript: (code) => {
+                executedScripts.push(code);
+                return Promise.resolve();
+              },
+            },
+          };
+        }
+        throw new Error(`unexpected require: ${id}`);
+      },
+      document: {
+        readyState: "complete",
+        head: { appendChild() {} },
+        createElement: (tag) => ({ tag }),
+        addEventListener() {},
+      },
+    };
+    sandbox.globalThis = sandbox;
+    sandbox.window = sandbox;
+    vm.runInNewContext(bundle, sandbox);
+
+    const vueIdx = executedScripts.findIndex((s) => s.includes("y7nt.vue.hook.installed"));
+    const helperIdx = executedScripts.findIndex((s) => s.includes("__y7ntVueMountRegistry"));
+    const chainIdx = executedScripts.findIndex((s) => s.includes("__y7ntRChain"));
+    assert.ok(vueIdx >= 0, "vueHookSource must be executed on #/main");
+    assert.ok(helperIdx > vueIdx, "vueHelper must run after vueHookSource");
+    assert.ok(chainIdx > helperIdx, "renderer ESM chain must run after vueHookSource & helper");
+
+    const chainCode = executedScripts[chainIdx];
+    const p1Pos = chainCode.indexOf("local:///p1.js");
+    const p2Pos = chainCode.indexOf("local:///p2.js");
+    const p3Pos = chainCode.indexOf("local:///p3.js");
+    assert.ok(p1Pos > 0 && p2Pos > p1Pos && p3Pos > p2Pos, "imports must be chained in exact topological order");
+    assert.ok(chainCode.includes("p=p.then("), "must sequence imports via promise chaining");
+  });
+});

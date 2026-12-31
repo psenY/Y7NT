@@ -16,6 +16,8 @@ export interface BundlePluginEntry {
   name?: string;
   thumb?: string;
   pluginPath?: string;
+  filename?: string;
+  dirname?: string;
   preloadSource?: string;
   rendererUrl?: string;
 }
@@ -25,8 +27,8 @@ export interface BuildLivePreloadBundleOptions {
     versions: Record<string, string>;
     os: { platform: string };
     package: {
-      liteloader: { name: string; version: string };
-      qqnt: { version: string };
+      liteloader: { name: string; version: string; repository?: { url: string } };
+      qqnt: Record<string, unknown> & { version: string; buildVersion?: string };
     };
     path: { root: string; profile: string; data: string; plugins: string };
     plugins: Record<string, unknown>;
@@ -35,6 +37,8 @@ export interface BuildLivePreloadBundleOptions {
   y7ntVersion?: string;
   plugins: BundlePluginEntry[];
   installVueHelper: boolean;
+  /** Optional opt-in Vue hook script injected synchronously before plugin renderers. */
+  vueHookSource?: string;
   /** Optional inline Settings UI source (omitted when `settingsUiUrl` is set). */
   settingsUiSource?: string;
   /**
@@ -85,7 +89,9 @@ export function buildLivePreloadBundleCode(
     .map(
       (p) => `    {
       slug: ${escapeScriptJson(p.slug)},
-      run: function (require, module, exports, LiteLoader) {
+      filename: ${escapeScriptJson(p.filename ?? "")},
+      dirname: ${escapeScriptJson(p.dirname ?? p.pluginPath ?? "")},
+      run: function (require, module, exports, __filename, __dirname, LiteLoader) {
 ${p.preloadSource}
       },
     }`,
@@ -141,376 +147,200 @@ ${p.preloadSource}
   })();`
     : "";
 
-  return `/* Y7NT auto-generated live preload bundle (0 sync XHR, 0 core sendSync) */
+  const rawBundle = `/* Y7NT preload (0 XHR, 0 sendSync) */
 (function () {
   "use strict";
-
   var __guardKey = Symbol.for(${escapeScriptJson(PRELOAD_GUARD_SYMBOL_KEY)});
   var __global = typeof globalThis === "object" && globalThis !== null ? globalThis : window;
   if (__global[__guardKey]) return;
-  Object.defineProperty(__global, __guardKey, {
-    value: true,
-    enumerable: false,
-    configurable: true,
-    writable: false,
-  });
-
+  Object.defineProperty(__global, __guardKey, { value: true, enumerable: false, configurable: true, writable: false });
   var __bootMeta = Object.freeze(${escapeScriptJson(bootMeta)});
   try { __global.__y7ntBootMeta = __bootMeta; } catch (_bm) {}
-
-  function __deepFreeze(value) {
-    if (typeof value !== "object" || value === null) return value;
-    if (Object.isFrozen(value)) return value;
-    Object.freeze(value);
-    var keys = Object.keys(value);
-    for (var i = 0; i < keys.length; i++) {
-      __deepFreeze(value[keys[i]]);
-    }
-    return value;
+  function __deepFreeze(v) {
+    if (typeof v !== "object" || v === null || Object.isFrozen(v)) return v;
+    Object.freeze(v);
+    var ks = Object.keys(v);
+    for (var i = 0; i < ks.length; i++) __deepFreeze(v[ks[i]]);
+    return v;
   }
-
   var __rawRequire = typeof require === "function" ? require : undefined;
   var __electron = null;
-  if (__rawRequire) {
-    try { __electron = __rawRequire("electron"); } catch (_e) { __electron = null; }
-  }
-  if (!__electron && typeof electron === "object" && electron !== null) {
-    __electron = electron;
-  }
-
+  if (__rawRequire) { try { __electron = __rawRequire("electron"); } catch (_e) { __electron = null; } }
+  if (!__electron && typeof electron === "object" && electron !== null) __electron = electron;
   var __ipcRenderer = __electron && __electron.ipcRenderer;
   var __contextBridge = __electron && __electron.contextBridge;
   var __webUtils = __electron && __electron.webUtils;
   var __webFrame = __electron && __electron.webFrame;
-
   var __exposedKeys = new Set();
-  function __safeExpose(key, value) {
-    if (__exposedKeys.has(key)) return;
-    __exposedKeys.add(key);
+  function __safeExpose(k, v) {
+    if (__exposedKeys.has(k)) return;
+    __exposedKeys.add(k);
     if (__contextBridge && typeof __contextBridge.exposeInMainWorld === "function") {
-      try {
-        __contextBridge.exposeInMainWorld(key, value);
-        return;
-      } catch (_err) {
-        // Fallback when contextIsolation is disabled
-      }
+      try { __contextBridge.exposeInMainWorld(k, v); return; } catch (_err) {}
     }
-    try {
-      Object.defineProperty(__global, key, {
-        value: value,
-        writable: false,
-        configurable: true,
-        enumerable: true,
-      });
-    } catch (_err2) {
-      // Ignore readonly global conflict
-    }
+    try { Object.defineProperty(__global, k, { value: v, writable: false, configurable: true, enumerable: true }); } catch (_e2) {}
   }
-
   var __prefix = ${escapeScriptJson(prefix)};
-  function __invoke(channel) {
-    var args = Array.prototype.slice.call(arguments, 1);
-    if (!__ipcRenderer || typeof __ipcRenderer.invoke !== "function") {
-      return Promise.reject(new Error("Y7NT async IPC bridge unavailable"));
-    }
-    return __ipcRenderer.invoke.apply(__ipcRenderer, [channel].concat(args));
+  function __invoke(ch) {
+    var a = Array.prototype.slice.call(arguments, 1);
+    if (!__ipcRenderer || typeof __ipcRenderer.invoke !== "function") return Promise.reject(new Error("Y7NT IPC unavailable"));
+    return __ipcRenderer.invoke.apply(__ipcRenderer, [ch].concat(a));
   }
-
-  function __getPathForFile(file) {
-    if (__webUtils && typeof __webUtils.getPathForFile === "function") {
-      return __webUtils.getPathForFile(file);
-    }
-    return "";
-  }
-
+  function __getPathForFile(f) { return __webUtils && typeof __webUtils.getPathForFile === "function" ? __webUtils.getPathForFile(f) : ""; }
   var __data = ${escapeScriptJson(options.liteLoaderData)};
   var __liteLoader = __deepFreeze({
-    versions: __data.versions,
-    os: __data.os,
-    package: __data.package,
-    path: __data.path,
-    plugins: __data.plugins,
+    versions: __data.versions, os: __data.os, package: __data.package, path: __data.path, plugins: __data.plugins,
     api: {
       config: {
-        get: function (slug, defaultConfig) {
-          return __invoke(__prefix + "config:get", slug, defaultConfig || {});
-        },
-        set: function (slug, newConfig) {
-          return __invoke(__prefix + "config:set", slug, newConfig);
-        },
+        get: function (s, d) { return __invoke(__prefix + "config:get", s, d || {}); },
+        set: function (s, c) { return __invoke(__prefix + "config:set", s, c); },
       },
       plugin: {
-        install: function (pluginPath) {
-          return __invoke(__prefix + "plugin:install", pluginPath);
-        },
-        delete: function (slug, flags, now) {
-          return __invoke(__prefix + "plugin:delete", slug, flags, Boolean(now));
-        },
-        uninstall: function (slug, removeData) {
-          return __invoke(__prefix + "plugin:uninstall", slug, Boolean(removeData));
-        },
-        disable: function (slug, disabled) {
-          return __invoke(__prefix + "plugin:disable", slug, disabled);
-        },
+        install: function (p) { return __invoke(__prefix + "plugin:install", p); },
+        delete: function (s, f, n) { return __invoke(__prefix + "plugin:delete", s, f, Boolean(n)); },
+        uninstall: function (s, r) { return __invoke(__prefix + "plugin:uninstall", s, Boolean(r)); },
+        disable: function (s, d) { return __invoke(__prefix + "plugin:disable", s, d); },
       },
-      openExternal: function (url) {
-        return __invoke(__prefix + "shell:openExternal", url);
-      },
-      openPath: function (targetPath) {
-        return __invoke(__prefix + "shell:openPath", targetPath);
-      },
+      openExternal: function (u) { return __invoke(__prefix + "shell:openExternal", u); },
+      openPath: function (t) { return __invoke(__prefix + "shell:openPath", t); },
       getPathForFile: __getPathForFile,
     },
   });
-
   var __y7ntBridge = __deepFreeze({
-    version: __bootMeta.version,
-    mode: __bootMeta.mode,
-    versions: __data.versions,
-    invoke: function (channel) {
-      return __invoke.apply(null, arguments);
-    },
+    version: __bootMeta.version, mode: __bootMeta.mode, versions: __data.versions,
+    invoke: function () { return __invoke.apply(null, arguments); },
     getPathForFile: __getPathForFile,
-    webUtils: {
-      getPathForFile: __getPathForFile,
-    },
+    webUtils: { getPathForFile: __getPathForFile },
     settings: {
-      getState: function () {
-        return __invoke("y7nt:settings:getState");
-      },
-      getRouterToken: function () {
-        return __invoke("y7nt:settings:getRouterToken");
-      },
-      togglePlugin: function (slug, enabled) {
-        return __invoke("y7nt:settings:togglePlugin", slug, Boolean(enabled));
-      },
-      openPath: function (kindOrPath) {
-        return __invoke("y7nt:settings:openPath", kindOrPath);
-      },
-      installPlugin: function (filePath) {
-        return __invoke("y7nt:settings:installPlugin", filePath);
-      },
-      deletePlugin: function (slug, deleteData) {
-        return __invoke("y7nt:settings:deletePlugin", slug, Boolean(deleteData));
-      },
-      updateConfig: function (patch) {
-        return __invoke("y7nt:settings:updateConfig", patch);
-      },
+      getState: function () { return __invoke("y7nt:settings:getState"); },
+      getRouterToken: function () { return __invoke("y7nt:settings:getRouterToken"); },
+      togglePlugin: function (s, e) { return __invoke("y7nt:settings:togglePlugin", s, Boolean(e)); },
+      openPath: function (k) { return __invoke("y7nt:settings:openPath", k); },
+      installPlugin: function (p) { return __invoke("y7nt:settings:installPlugin", p); },
+      deletePlugin: function (s, d) { return __invoke("y7nt:settings:deletePlugin", s, Boolean(d)); },
+      updateConfig: function (p) { return __invoke("y7nt:settings:updateConfig", p); },
     },
-    perf: {
-      getMetrics: function () {
-        return __invoke("y7nt:settings:getPerfMetrics");
-      },
-    },
+    perf: { getMetrics: function () { return __invoke("y7nt:settings:getPerfMetrics"); } },
   });
-
   __safeExpose("LiteLoader", __liteLoader);
   __safeExpose("y7nt", __y7ntBridge);
-
-  var __sandboxElectron = __electron
-    ? {
-        contextBridge: {
-          exposeInMainWorld: __safeExpose,
-        },
-        ipcRenderer: __ipcRenderer,
-        webUtils: __webUtils,
-        webFrame: __webFrame,
-      }
-    : undefined;
-
+  var __sandboxElectron = __electron ? { contextBridge: { exposeInMainWorld: __safeExpose }, ipcRenderer: __ipcRenderer, webUtils: __webUtils, webFrame: __webFrame } : undefined;
   function __sandboxRequire(id) {
     if (id === "electron") return __sandboxElectron;
     if (__rawRequire) return __rawRequire(id);
-    throw new Error("Module not available in sandboxed Y7NT preload: " + id);
+    throw new Error("Module unavailable: " + id);
   }
-
-  var __pluginPreloads = [
-${preloadEntries}
-  ];
-
-  var __preloadErrors = [];
-  var __executedPreloads = [];
+  function __resolveRel(b, r) {
+    if (!b) return r;
+    var sp = b.indexOf("\\\\") >= 0 ? "\\\\" : "/", ps = b.replace(/\\\\/g, "/").split("/"), ad = r.replace(/\\\\/g, "/").split("/");
+    for (var k = 0; k < ad.length; k++) {
+      var sg = ad[k];
+      if (!sg || sg === ".") continue;
+      if (sg === "..") { if (ps.length > 1) ps.pop(); } else ps.push(sg);
+    }
+    return ps.join(sp);
+  }
+  function __makePluginRequire(d) {
+    return function (id) { return typeof id === "string" && (id.indexOf("./") === 0 || id.indexOf("../") === 0) && d ? __sandboxRequire(__resolveRel(d, id)) : __sandboxRequire(id); };
+  }
+  var __pluginPreloads = [\n${preloadEntries}\n];
+  var __preloadErrors = [], __executedPreloads = [];
   for (var i = 0; i < __pluginPreloads.length; i++) {
-    var __p = __pluginPreloads[i];
-    var __mod = { exports: {} };
-    try {
-      __p.run(__sandboxRequire, __mod, __mod.exports, __liteLoader);
-      __executedPreloads.push(__p.slug);
-    } catch (err) {
-      __preloadErrors.push({
-        slug: __p.slug,
-        message: err && err.message ? String(err.message) : String(err),
-      });
-      if (typeof console === "object" && console && typeof console.error === "function") {
-        console.error("[Y7NT preload] plugin preload failed:", __p.slug, err);
-      }
+    var __p = __pluginPreloads[i], __mod = { exports: {} };
+    try { __p.run(__makePluginRequire(__p.dirname), __mod, __mod.exports, __p.filename, __p.dirname, __liteLoader); __executedPreloads.push(__p.slug); }
+    catch (err) {
+      __preloadErrors.push({ slug: __p.slug, message: err && err.message ? String(err.message) : String(err) });
+      if (typeof console === "object" && console && typeof console.error === "function") console.error("[Y7NT preload]", __p.slug, err);
     }
   }
-
   var __rendererUrls = ${escapeScriptJson(rendererUrls)};
   var __rendererEntries = ${escapeScriptJson(rendererEntries)};
   var __bootMetaCode = ${escapeScriptJson(bootMetaCode)};
+  var __vueHookCode = ${escapeScriptJson(options.vueHookSource ?? "")};
   var __vueHelperCode = ${escapeScriptJson(vueHelperSnippet)};
   var __settingsUiUrl = ${escapeScriptJson(settingsUiUrl ?? "")};
   var __settingsUiCode = ${escapeScriptJson(settingsUiSnippet)};
   var __perfBoost = ${escapeScriptJson(perfBoost)};
   var __settingsUiLoaded = false;
-
   function __runInMainWorld(code) {
     if (__webFrame && typeof __webFrame.executeJavaScript === "function") {
-      try {
-        return Promise.resolve(__webFrame.executeJavaScript(code, false));
-      } catch (_e) {}
+      try { return Promise.resolve(__webFrame.executeJavaScript(code, false)); } catch (_e) {}
     }
     if (typeof document === "object" && document && document.head && typeof document.createElement === "function") {
-      try {
-        var __inline = document.createElement("script");
-        __inline.textContent = code;
-        document.head.appendChild(__inline);
-      } catch (_e2) {}
+      try { var s = document.createElement("script"); s.textContent = code; document.head.appendChild(s); } catch (_e2) {}
     }
     return Promise.resolve(undefined);
   }
-
-  function __loadModuleUrl(url, meta) {
-    if (__webFrame && typeof __webFrame.executeJavaScript === "function") {
-      var __snippet = meta
-        ? "import(" + JSON.stringify(url) + ").then(function(mod){" +
-          "var reg=globalThis.__y7ntRendererRegistry;" +
-          "if(reg&&typeof reg.register==='function'){" +
-          "var m=" + JSON.stringify(meta) + ";m.module=mod;reg.register(m);" +
-          "}" +
-          "}).catch(function(e){console.error('[Y7NT renderer]'," + JSON.stringify(url) + ",e);});"
-        : "import(" + JSON.stringify(url) + ").catch(function(e){console.error('[Y7NT settings-ui]'," + JSON.stringify(url) + ",e);});";
-      void __runInMainWorld(__snippet);
-    } else if (typeof document === "object" && document && document.head && typeof document.createElement === "function") {
-      var __script = document.createElement("script");
-      __script.type = "module";
-      __script.src = url;
-      document.head.appendChild(__script);
-    }
+  function __loadModuleUrl(url) {
+    if (__webFrame && typeof __webFrame.executeJavaScript === "function") void __runInMainWorld("import(" + JSON.stringify(url) + ").catch(function(e){console.error('[Y7NT]'," + JSON.stringify(url) + ",e);});");
+    else if (typeof document === "object" && document && document.head && typeof document.createElement === "function") { var s = document.createElement("script"); s.type = "module"; s.src = url; document.head.appendChild(s); }
   }
-
-  function __isSettingsRoute() {
-    var loc = __global.location;
-    if (!loc) return false;
-    var hash = typeof loc.hash === "string" ? loc.hash : "";
-    var pathname = typeof loc.pathname === "string" ? loc.pathname : "";
-    return hash.indexOf("#/setting") >= 0 || pathname.indexOf("/setting") >= 0;
-  }
-
-  function __isBlankPoolRoute() {
-    var loc = __global.location;
-    if (!loc) return false;
-    var href = typeof loc.href === "string" ? loc.href : "";
-    var hash = typeof loc.hash === "string" ? loc.hash : "";
-    var pathname = typeof loc.pathname === "string" ? loc.pathname : "";
-    if (href === "about:blank") return true;
-    if (hash === "#/blank" || hash.indexOf("#/blank?") === 0 || hash.indexOf("#/blank/") === 0) return true;
-    return pathname === "/blank";
-  }
-
+  function __isSettingsRoute() { var l = __global.location; if (!l) return false; return (typeof l.hash === "string" ? l.hash : "").indexOf("#/setting") >= 0 || (typeof l.pathname === "string" ? l.pathname : "").indexOf("/setting") >= 0; }
+  function __isBlankPoolRoute() { var l = __global.location; if (!l) return false; var h = typeof l.href === "string" ? l.href : "", hs = typeof l.hash === "string" ? l.hash : "", pn = typeof l.pathname === "string" ? l.pathname : ""; return h === "about:blank" || hs === "#/blank" || hs.indexOf("#/blank?") === 0 || hs.indexOf("#/blank/") === 0 || pn === "/blank"; }
   function __isLightweightWindow() {
     if (!__perfBoost) return false;
-    var loc = __global.location;
-    if (!loc) return false;
-    var hash = typeof loc.hash === "string" ? loc.hash : "";
-    var pathname = typeof loc.pathname === "string" ? loc.pathname : "";
-    var combined = (hash + " " + pathname).trim();
-    if (!combined) return false;
-    if (
-      combined.indexOf("/main") >= 0 ||
-      combined.indexOf("/chat") >= 0 ||
-      combined.indexOf("/setting") >= 0 ||
-      combined.indexOf("/login") >= 0
-    ) {
-      return false;
-    }
+    var l = __global.location; if (!l) return false;
+    var hs = typeof l.hash === "string" ? l.hash : "", pn = typeof l.pathname === "string" ? l.pathname : "", cb = (hs + " " + pn).trim();
+    if (!cb || cb.indexOf("/main") >= 0 || cb.indexOf("/chat") >= 0 || cb.indexOf("/setting") >= 0 || cb.indexOf("/login") >= 0) return false;
     var re = /(?:^|[#\\/?&=_-])(tray|popup|tooltip|notification|splash)(?:$|[#\\/?&=_-])/i;
-    return re.test(hash) || re.test(pathname);
+    return re.test(hs) || re.test(pn);
   }
-
   var __registryStubCode = "(function(){try{var g=globalThis,c=g.__y7ntRendererRegistry;if(c&&!c.__y7ntStub)return;g.__y7ntPendingPlugins=g.__y7ntPendingPlugins||[];if(!c)Object.defineProperty(g,'__y7ntRendererRegistry',{value:{__y7ntStub:true,register:function(m){m&&m.slug&&g.__y7ntPendingPlugins.push(m)}},configurable:true,writable:true})}catch(e){}})()";
-
-  var __renderersLoaded=false,__vueHelperLoaded=false,__routeListenerAttached=false;
-
-  function __maybeLoadLazySettingsUi(){
-    if(!__settingsUiUrl||__settingsUiLoaded||!__isSettingsRoute())return false;
-    __settingsUiLoaded=true;__loadModuleUrl(__settingsUiUrl,null);return true;
-  }
-
-  function __scheduleIdle(fn){
-    if(typeof __global.requestIdleCallback==="function")__global.requestIdleCallback(fn,{timeout:120});
-    else if(typeof setTimeout==="function")setTimeout(fn,0);
-    else fn();
-  }
-
-  function __injectRendererBatch(startIndex){
-    var batchSize=__perfBoost?4:__rendererEntries.length;
-    var endIndex=Math.min(startIndex+batchSize,__rendererEntries.length);
-    for(var j=startIndex;j<endIndex;j++){
-      var __e=__rendererEntries[j];
-      __loadModuleUrl(__e.rendererUrl,{slug:__e.slug,name:__e.name,thumb:__e.thumb,pluginPath:__e.pluginPath});
+  var __renderersLoaded = false, __vueHelperLoaded = false, __routeListenerAttached = false;
+  function __maybeLoadLazySettingsUi() { if (!__settingsUiUrl || __settingsUiLoaded || !__isSettingsRoute()) return false; __settingsUiLoaded = true; __loadModuleUrl(__settingsUiUrl); return true; }
+  function __scheduleIdle(fn) { if (typeof __global.requestIdleCallback === "function") __global.requestIdleCallback(fn, { timeout: 120 }); else if (typeof setTimeout === "function") setTimeout(fn, 0); else fn(); }
+  function __injectRendererBatch(si) {
+    var bs = __perfBoost ? 4 : __rendererEntries.length, ei = Math.min(si + bs, __rendererEntries.length);
+    if (__webFrame && typeof __webFrame.executeJavaScript === "function") {
+      var c = "(function(){var p=globalThis.__y7ntRChain||Promise.resolve();";
+      for (var j = si; j < ei; j++) {
+        var e = __rendererEntries[j], m = { slug: e.slug, name: e.name, thumb: e.thumb, pluginPath: e.pluginPath };
+        c += "p=p.then(function(){return import(" + JSON.stringify(e.rendererUrl) + ").then(function(mod){var r=globalThis.__y7ntRendererRegistry;if(r&&typeof r.register==='function'){var m=" + JSON.stringify(m) + ";m.module=mod;r.register(m);}}).catch(function(err){console.error('[Y7NT renderer]'," + JSON.stringify(e.rendererUrl) + ",err);});});";
+      }
+      void __runInMainWorld(c + "globalThis.__y7ntRChain=p;})();");
+    } else if (typeof document === "object" && document && document.head && typeof document.createElement === "function") {
+      for (var k = si; k < ei; k++) { var s = document.createElement("script"); s.type = "module"; s.async = false; s.src = __rendererEntries[k].rendererUrl; document.head.appendChild(s); }
     }
-    if(endIndex<__rendererEntries.length)__scheduleIdle(function(){__injectRendererBatch(endIndex)});
+    if (ei < __rendererEntries.length) __scheduleIdle(function () { __injectRendererBatch(ei); });
   }
-
-  var __skippedLightweight=__isLightweightWindow()||(__perfBoost&&__isBlankPoolRoute());
-
-  function __activateForCurrentRoute(){
-    if((__perfBoost&&__isBlankPoolRoute())||__isLightweightWindow())return false;
-    if(__vueHelperCode&&!__vueHelperLoaded){__vueHelperLoaded=true;void __runInMainWorld(__vueHelperCode);}
-    if(__settingsUiUrl)void __maybeLoadLazySettingsUi();
-    else if(__settingsUiCode&&!__settingsUiLoaded){__settingsUiLoaded=true;void __runInMainWorld(__settingsUiCode);}
-    if(!__renderersLoaded&&__rendererEntries.length>0){__renderersLoaded=true;void __runInMainWorld(__registryStubCode);__injectRendererBatch(0);}
+  var __skippedLightweight = __isLightweightWindow() || (__perfBoost && __isBlankPoolRoute());
+  function __activateForCurrentRoute() {
+    if ((__perfBoost && __isBlankPoolRoute()) || __isLightweightWindow()) return false;
+    if (__vueHookCode && !__vueHelperLoaded) void __runInMainWorld(__vueHookCode);
+    if (__vueHelperCode && !__vueHelperLoaded) { __vueHelperLoaded = true; void __runInMainWorld(__vueHelperCode); }
+    else if (__vueHookCode && !__vueHelperLoaded) __vueHelperLoaded = true;
+    if (__settingsUiUrl) void __maybeLoadLazySettingsUi();
+    else if (__settingsUiCode && !__settingsUiLoaded) { __settingsUiLoaded = true; void __runInMainWorld(__settingsUiCode); }
+    if (!__renderersLoaded && __rendererEntries.length > 0) { __renderersLoaded = true; void __runInMainWorld(__registryStubCode); __injectRendererBatch(0); }
     return true;
   }
-
-  function __attachRouteActivationListener(){
-    if(__routeListenerAttached||typeof __global.addEventListener!=="function")return;
-    __routeListenerAttached=true;
-    var __onRoute=function(){
+  function __attachRouteActivationListener() {
+    if (__routeListenerAttached || typeof __global.addEventListener !== "function") return;
+    __routeListenerAttached = true;
+    var onR = function () {
       void __activateForCurrentRoute();
-      if((__renderersLoaded||!__rendererEntries.length)&&(!__settingsUiUrl||__settingsUiLoaded)&&typeof __global.removeEventListener==="function"){
-        __global.removeEventListener("hashchange",__onRoute);
-        __global.removeEventListener("popstate",__onRoute);
-        __routeListenerAttached=false;
+      if ((__renderersLoaded || !__rendererEntries.length) && (!__settingsUiUrl || __settingsUiLoaded) && typeof __global.removeEventListener === "function") {
+        __global.removeEventListener("hashchange", onR); __global.removeEventListener("popstate", onR); __routeListenerAttached = false;
       }
     };
-    __global.addEventListener("hashchange",__onRoute);
-    __global.addEventListener("popstate",__onRoute);
-    if(__global.navigation&&typeof __global.navigation.addEventListener==="function"){try{__global.navigation.addEventListener("navigatesuccess",__onRoute)}catch(_ne){}}
+    __global.addEventListener("hashchange", onR);
+    __global.addEventListener("popstate", onR);
+    if (__global.navigation && typeof __global.navigation.addEventListener === "function") { try { __global.navigation.addEventListener("navigatesuccess", onR); } catch (_ne) {} }
   }
-
-  function __injectRenderers(){
+  function __injectRenderers() {
     void __runInMainWorld(__bootMetaCode);
     void __activateForCurrentRoute();
-    if((!__renderersLoaded&&__rendererEntries.length>0)||(__settingsUiUrl&&!__settingsUiLoaded))__attachRouteActivationListener();
+    if ((!__renderersLoaded && __rendererEntries.length > 0) || (__settingsUiUrl && !__settingsUiLoaded)) __attachRouteActivationListener();
   }
-
   if (typeof document === "object" && document !== null) {
-    if (document.readyState === "loading" && typeof document.addEventListener === "function") {
-      document.addEventListener("DOMContentLoaded", __injectRenderers, { once: true });
-    } else {
-      __injectRenderers();
-    }
+    if (document.readyState === "loading" && typeof document.addEventListener === "function") document.addEventListener("DOMContentLoaded", __injectRenderers, { once: true });
+    else __injectRenderers();
   }
-
   Object.defineProperty(__global, Symbol.for("y7nt.preload.report"), {
-    value: Object.freeze({
-      executedPreloads: Object.freeze(__executedPreloads),
-      rendererUrls: Object.freeze(__rendererUrls.slice()),
-      errors: Object.freeze(__preloadErrors),
-      vueHelperInstalled: Boolean(__vueHelperCode),
-      settingsUiLazy: Boolean(__settingsUiUrl),
-      perfBoost: __perfBoost,
-      skippedLightweight: __skippedLightweight,
-      bootMeta: __bootMeta,
-    }),
-    enumerable: false,
-    configurable: true,
-    writable: false,
+    value: Object.freeze({ executedPreloads: Object.freeze(__executedPreloads), rendererUrls: Object.freeze(__rendererUrls.slice()), errors: Object.freeze(__preloadErrors), vueHelperInstalled: Boolean(__vueHelperCode), settingsUiLazy: Boolean(__settingsUiUrl), perfBoost: __perfBoost, skippedLightweight: __skippedLightweight, bootMeta: __bootMeta }),
+    enumerable: false, configurable: true, writable: false,
   });
 })();
 `;
+  return rawBundle;
 }

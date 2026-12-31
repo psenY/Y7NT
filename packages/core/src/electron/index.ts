@@ -139,6 +139,10 @@ export {
   type SettingElementTag,
 } from "./settings-ui";
 
+export {
+  serializeVueHookSource,
+} from "./vue-hook";
+
 export interface ElectronHostOptions {
   logger?: PreloadRegistryLogger & SchemeRegistryLogger & IpcBusLogger;
   ipc?: Omit<IpcBusOptions, "logger">;

@@ -87,6 +87,7 @@ export interface CompatPluginRecord {
 
 export interface CompatPluginHooks {
   onLoad?: (plugin: CompatPluginRecord) => unknown;
+  onBrowserWindowCreating?: (options: unknown) => unknown;
   onBrowserWindowCreated?: (window: LauncherBrowserWindowLike) => unknown;
   onSettingWindowCreated?: (window: LauncherBrowserWindowLike) => unknown;
   onLogin?: (uid: string) => unknown;
@@ -107,8 +108,11 @@ export interface CompatModuleExports {
   };
   createLocalProtocolHandler(options: {
     allowedRoots: readonly string[];
+    rootDir?: string;
+    profileDir?: string;
+    allowMediaOutsideRoots?: boolean;
     platform?: NodeJS.Platform;
-    virtualAssets?: ReadonlyMap<string, { body: string; contentType: string }>;
+    virtualAssets?: ReadonlyMap<string, { body: string | Uint8Array; contentType: string }>;
   }): (req: Request) => Promise<Response>;
 }
 
@@ -125,11 +129,188 @@ export interface LiteLoaderDataSnapshot {
   versions: Record<string, string>;
   os: { platform: string };
   package: {
-    liteloader: { name: string; version: string };
-    qqnt: { version: string };
+    liteloader: { name: string; version: string; repository?: { url: string } };
+    qqnt: Record<string, unknown> & { version: string; buildVersion?: string };
   };
   path: { root: string; profile: string; data: string; plugins: string };
   plugins: Record<string, Record<string, unknown>>;
+}
+
+export function readSanitizedQqPackage(
+  pkgJsonPath: string,
+  fallbackVersion = "0.0.0",
+): Record<string, unknown> & { version: string; buildVersion?: string } {
+  const raw = readJsonFile<unknown>(pkgJsonPath, {});
+  const out: Record<string, unknown> = {};
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+      if (
+        typeof v === "string" ||
+        typeof v === "number" ||
+        typeof v === "boolean" ||
+        v === null
+      ) {
+        out[k] = v;
+      }
+    }
+  }
+  const version =
+    typeof out.version === "string" && out.version.length > 0
+      ? out.version
+      : fallbackVersion;
+  out.version = version;
+  return out as Record<string, unknown> & { version: string; buildVersion?: string };
+}
+
+export interface ParsedDeleteFlags {
+  deleteSelf: boolean;
+  deleteData: boolean;
+}
+
+export function parseDeleteFlags(flags: unknown): ParsedDeleteFlags {
+  if (flags === undefined || flags === null) {
+    // Official LLQQNT 1.4.1 default: [true, false]
+    return { deleteSelf: true, deleteData: false };
+  }
+  if (Array.isArray(flags)) {
+    // [self, data] — note: [false, false] explicitly means NO deletion!
+    return {
+      deleteSelf: Boolean(flags[0]),
+      deleteData: Boolean(flags[1]),
+    };
+  }
+  if (typeof flags === "boolean") {
+    // Backward-compatible with Y7NT 2-arg callers (slug, removeData)
+    return {
+      deleteSelf: true,
+      deleteData: flags,
+    };
+  }
+  if (typeof flags === "object") {
+    const rec = flags as Record<string, unknown>;
+    return {
+      deleteSelf: Boolean(rec.delete_self ?? rec.self),
+      deleteData: Boolean(rec.delete_data ?? rec.data),
+    };
+  }
+  return { deleteSelf: false, deleteData: false };
+}
+
+function safeRemoveJailedDir(targetPath: string, jailRoot: string): boolean {
+  if (!targetPath || !jailRoot) return false;
+  const resolvedTarget = resolve(targetPath);
+  const resolvedRoot = resolve(jailRoot);
+  if (resolvedTarget.toLowerCase() === resolvedRoot.toLowerCase()) return false;
+  if (!isPathWithinRoots(resolvedTarget, [resolvedRoot])) return false;
+  if (!existsSync(resolvedTarget)) return true;
+  rmSync(resolvedTarget, { recursive: true, force: true });
+  return true;
+}
+
+function executePendingPluginDeletions(options: {
+  llConfigPath: string;
+  llConfig: LiteLoaderConfigFile;
+  pluginsDir: string;
+  dataDir: string;
+  logBoot: BootLogger;
+}): LiteLoaderConfigFile {
+  const { llConfigPath, llConfig, pluginsDir, dataDir, logBoot } = options;
+  const rawDeleting = llConfig.deleting_plugins;
+  if (!rawDeleting || typeof rawDeleting !== "object" || Array.isArray(rawDeleting)) {
+    return llConfig;
+  }
+  const entries = Object.entries(rawDeleting);
+  if (entries.length === 0) return llConfig;
+
+  const remaining: Record<string, unknown> = { ...rawDeleting };
+  const disabledSet = new Set<string>(
+    Array.isArray(llConfig.disabled_plugins) ? llConfig.disabled_plugins : [],
+  );
+  let mutated = false;
+
+  for (const [slug, rawEntry] of entries) {
+    if (!isSafePluginSlug(slug)) {
+      logBoot("WARN", `Skipped unsafe deleting_plugins entry "${slug}"`);
+      delete remaining[slug];
+      mutated = true;
+      continue;
+    }
+    if (!rawEntry || typeof rawEntry !== "object" || Array.isArray(rawEntry)) {
+      delete remaining[slug];
+      mutated = true;
+      continue;
+    }
+    const rec = rawEntry as Record<string, unknown>;
+    const pluginPath =
+      typeof rec.plugin_path === "string" && rec.plugin_path.length > 0
+        ? rec.plugin_path
+        : join(pluginsDir, slug);
+    const dataPath =
+      typeof rec.data_path === "string" && rec.data_path.length > 0
+        ? rec.data_path
+        : join(dataDir, slug);
+    const deleteSelf =
+      rec.delete_self !== undefined
+        ? Boolean(rec.delete_self)
+        : rec.self !== undefined
+          ? Boolean(rec.self)
+          : Boolean(rec.plugin_path);
+    const deleteData =
+      rec.delete_data !== undefined
+        ? Boolean(rec.delete_data)
+        : rec.data !== undefined
+          ? Boolean(rec.data)
+          : Boolean(rec.data_path);
+
+    let failed = false;
+    if (deleteSelf) {
+      try {
+        const ok = safeRemoveJailedDir(pluginPath, pluginsDir);
+        if (!ok) {
+          logBoot("WARN", `Blocked unsafe plugin deletion path for "${slug}": ${pluginPath}`);
+          failed = true;
+        } else {
+          logBoot("INFO", `Deleted queued plugin directory for "${slug}"`);
+        }
+      } catch (err) {
+        logBoot("ERROR", `Failed to delete plugin directory for "${slug}": ${formatErrorDetail(err)}`);
+        failed = true;
+      }
+    }
+    if (deleteData) {
+      try {
+        const ok = safeRemoveJailedDir(dataPath, dataDir);
+        if (!ok) {
+          logBoot("WARN", `Blocked unsafe plugin data deletion path for "${slug}": ${dataPath}`);
+          failed = true;
+        } else {
+          logBoot("INFO", `Deleted queued plugin data for "${slug}"`);
+        }
+      } catch (err) {
+        logBoot("ERROR", `Failed to delete plugin data for "${slug}": ${formatErrorDetail(err)}`);
+        failed = true;
+      }
+    }
+
+    if (!failed) {
+      delete remaining[slug];
+      if (deleteSelf) disabledSet.delete(slug);
+      mutated = true;
+    }
+  }
+
+  if (!mutated) return llConfig;
+  const updated: LiteLoaderConfigFile = {
+    ...llConfig,
+    disabled_plugins: [...disabledSet],
+    deleting_plugins: remaining,
+  };
+  try {
+    atomicWriteFile(llConfigPath, JSON.stringify(updated, null, 2));
+  } catch (err) {
+    logBoot("WARN", `Failed to persist config.json after deleting_plugins cleanup: ${formatErrorDetail(err)}`);
+  }
+  return updated;
 }
 
 export function pathToLocalUrl(filePath: string): string {
@@ -320,6 +501,7 @@ export function discoverCompatPlugins(options: {
   dataDir: string;
   liteLoaderRoot: string;
   qqVersion: string;
+  qqPackage?: Record<string, unknown>;
   logBoot: BootLogger;
 }): {
   llConfigPath: string;
@@ -340,14 +522,22 @@ export function discoverCompatPlugins(options: {
     dataDir,
     liteLoaderRoot,
     qqVersion,
+    qqPackage,
     logBoot,
   } = options;
 
   const llConfigPath = join(dataDir, "LiteLoader", "config.json");
-  const llConfig = readJsonFile<LiteLoaderConfigFile>(llConfigPath, {
+  const initialLlConfig = readJsonFile<LiteLoaderConfigFile>(llConfigPath, {
     enable_plugins: true,
     disabled_plugins: [],
     deleting_plugins: {},
+  });
+  const llConfig = executePendingPluginDeletions({
+    llConfigPath,
+    llConfig: initialLlConfig,
+    pluginsDir,
+    dataDir,
+    logBoot,
   });
   const enablePlugins = llConfig.enable_plugins !== false;
   const disabledSet = new Set<string>(
@@ -432,8 +622,12 @@ export function discoverCompatPlugins(options: {
       liteloader: {
         name: "LiteLoaderQQNT (Y7NT Compat v4)",
         version: "4.0.0-y7nt-compat",
+        repository: { url: "https://github.com/psenY/Y7NT" },
       },
-      qqnt: { version: qqVersion },
+      qqnt: {
+        ...(qqPackage ?? {}),
+        version: qqVersion,
+      },
     },
     path: {
       root: liteLoaderRoot,
@@ -444,8 +638,9 @@ export function discoverCompatPlugins(options: {
     plugins: liteLoaderPluginsMap,
   };
 
-  // Gate `installVueHelper` strictly on enabled plugins with explicit
-  // `permissions: ["vue-hook"]` OR renderer source referencing `__VUE__`.
+  // Gate `installVueHelper` on enabled plugins with explicit
+  // `permissions: ["vue-hook"]` OR renderer source referencing `__VUE__`,
+  // `onVueComponentMount`, or `onVueComponentUnmount`.
   const bundlePluginEntries: BundlePluginEntry[] = [];
   let installVueHelper = false;
 
@@ -471,7 +666,11 @@ export function discoverCompatPlugins(options: {
       if (!installVueHelper) {
         try {
           const rendererText = readFileSync(rec.path.injects.renderer, "utf8");
-          if (rendererText.includes("__VUE__")) {
+          if (
+            rendererText.includes("__VUE__") ||
+            rendererText.includes("onVueComponentMount") ||
+            rendererText.includes("onVueComponentUnmount")
+          ) {
             installVueHelper = true;
           }
         } catch {
@@ -492,6 +691,8 @@ export function discoverCompatPlugins(options: {
         name: rec.manifest.name,
         thumb: thumbUrl,
         pluginPath: rec.path.plugin,
+        filename: rec.path.injects.preload ?? undefined,
+        dirname: rec.path.injects.preload ? dirname(rec.path.injects.preload) : undefined,
         preloadSource,
         rendererUrl,
       });
@@ -711,17 +912,21 @@ export function installCompatLoaderBridge(
 
   const queueDeletePlugin = (
     slug: string,
-    deleteData: boolean,
+    flags: unknown,
+    now = false,
   ): {
     ok: boolean;
     slug?: string;
+    deleteSelf?: boolean;
     deleteData?: boolean;
+    deletedNow?: boolean;
     restartRequired?: boolean;
     error?: string;
   } => {
     if (!isSafePluginSlug(slug)) {
       return { ok: false, error: "Invalid plugin slug" };
     }
+    const { deleteSelf, deleteData } = parseDeleteFlags(flags);
     const cfg = readJsonFile<LiteLoaderConfigFile>(llConfigPath, {
       enable_plugins: true,
       disabled_plugins: [],
@@ -731,22 +936,80 @@ export function installCompatLoaderBridge(
       cfg.deleting_plugins && typeof cfg.deleting_plugins === "object"
         ? { ...cfg.deleting_plugins }
         : {};
-    const found = discoveryPlugins.find((p) => p.manifest.slug === slug);
-    const pluginPath = found?.path.plugin ?? join(profile.plugins, slug);
-    const dataPath = deleteData ? (found?.path.data ?? join(profile.data, slug)) : null;
-    existingDeleting[slug] = {
-      plugin_path: pluginPath,
-      data_path: dataPath,
-    };
-    cfg.deleting_plugins = existingDeleting;
     const disabledList = new Set<string>(
       Array.isArray(cfg.disabled_plugins) ? cfg.disabled_plugins : [],
     );
+
+    // `[false, false]` means NO deletion — clear any queued entry instead.
+    if (!deleteSelf && !deleteData) {
+      if (Object.prototype.hasOwnProperty.call(existingDeleting, slug)) {
+        delete existingDeleting[slug];
+        cfg.deleting_plugins = existingDeleting;
+        try {
+          atomicWriteFile(llConfigPath, JSON.stringify(cfg, null, 2));
+        } catch (err) {
+          return { ok: false, error: err instanceof Error ? err.message : String(err) };
+        }
+      }
+      return {
+        ok: true,
+        slug,
+        deleteSelf: false,
+        deleteData: false,
+        deletedNow: false,
+        restartRequired: false,
+      };
+    }
+
+    const found = discoveryPlugins.find((p) => p.manifest.slug === slug);
+    const pluginPath = found?.path.plugin ?? join(profile.plugins, slug);
+    const dataPath = found?.path.data ?? join(profile.data, slug);
+
+    if (now) {
+      try {
+        if (deleteSelf && !safeRemoveJailedDir(pluginPath, profile.plugins)) {
+          return { ok: false, error: "Target plugin directory escapes plugins root" };
+        }
+        if (deleteData && !safeRemoveJailedDir(dataPath, profile.data)) {
+          return { ok: false, error: "Target plugin data directory escapes data root" };
+        }
+        delete existingDeleting[slug];
+        if (deleteSelf) disabledList.delete(slug);
+        cfg.deleting_plugins = existingDeleting;
+        cfg.disabled_plugins = [...disabledList];
+        atomicWriteFile(llConfigPath, JSON.stringify(cfg, null, 2));
+        return {
+          ok: true,
+          slug,
+          deleteSelf,
+          deleteData,
+          deletedNow: true,
+          restartRequired: false,
+        };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    }
+
+    existingDeleting[slug] = {
+      plugin_path: pluginPath,
+      data_path: deleteData ? dataPath : null,
+      delete_self: deleteSelf,
+      delete_data: deleteData,
+    };
+    cfg.deleting_plugins = existingDeleting;
     disabledList.add(slug);
     cfg.disabled_plugins = [...disabledList];
     try {
       atomicWriteFile(llConfigPath, JSON.stringify(cfg, null, 2));
-      return { ok: true, slug, deleteData: Boolean(deleteData), restartRequired: true };
+      return {
+        ok: true,
+        slug,
+        deleteSelf,
+        deleteData,
+        deletedNow: false,
+        restartRequired: true,
+      };
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : String(err) };
     }
@@ -914,6 +1177,30 @@ export function installCompatLoaderBridge(
     }
   };
 
+  const safeOpenExternal = async (url: string): Promise<boolean> => {
+    const fn = rawElectron?.shell?.openExternal;
+    if (typeof fn !== "function") return false;
+    try {
+      await fn(String(url ?? ""));
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const safeOpenPath = async (targetPath: string): Promise<boolean> => {
+    const resolved = resolveSettingsOpenPath(String(targetPath ?? ""));
+    if (!resolved) return false;
+    const fn = rawElectron?.shell?.openPath;
+    if (typeof fn !== "function") return false;
+    try {
+      const openErr = await fn(resolved);
+      return !(typeof openErr === "string" && openErr.length > 0);
+    } catch {
+      return false;
+    }
+  };
+
   // Expose `globalThis.LiteLoader` for main-process v4 plugins.
   const liteLoaderGlobal: Record<string, unknown> = {
     ...liteLoaderData,
@@ -925,22 +1212,18 @@ export function installCompatLoaderBridge(
       plugin: {
         install: (pluginPath: string) =>
           installPluginFromFile(String(pluginPath ?? "")).ok,
-        delete: (slug: string, flags?: unknown) =>
-          queueDeletePlugin(String(slug ?? ""), Boolean(flags)).ok,
+        delete: (slug: string, flags?: unknown, now?: boolean) =>
+          queueDeletePlugin(String(slug ?? ""), flags, Boolean(now)).ok,
         uninstall: (slug: string, removeData?: unknown) =>
-          queueDeletePlugin(String(slug ?? ""), Boolean(removeData)).ok,
-        disable: setPluginDisabled,
+          queueDeletePlugin(String(slug ?? ""), Boolean(removeData), false).ok,
+        // Official LLQQNT 1.4.1 polarity (src/main/store.js:70-76):
+        // `disabled=true` removes from `disabled_plugins` (enables);
+        // `disabled=false` adds to `disabled_plugins` (disables).
+        disable: (slug: string, disabled?: boolean) =>
+          setPluginDisabled(String(slug ?? ""), !Boolean(disabled)),
       },
-      openExternal: (url: string) => {
-        void rawElectron?.shell?.openExternal?.(url);
-        return true;
-      },
-      openPath: (targetPath: string) => {
-        const resolved = resolveSettingsOpenPath(String(targetPath ?? ""));
-        if (!resolved) return false;
-        void rawElectron?.shell?.openPath?.(resolved);
-        return true;
-      },
+      openExternal: safeOpenExternal,
+      openPath: safeOpenPath,
     },
   };
   const prevLiteLoader = (globalThis as Record<string, unknown>).LiteLoader;
@@ -976,23 +1259,24 @@ export function installCompatLoaderBridge(
     addHandle("y7nt:ll:plugin:install", (_ev, pluginPath) =>
       installPluginFromFile(String(pluginPath ?? "")).ok,
     );
-    addHandle("y7nt:ll:plugin:delete", (_ev, slug, flags) =>
-      queueDeletePlugin(String(slug ?? ""), Boolean(flags)).ok,
+    addHandle("y7nt:ll:plugin:delete", (_ev, slug, flags, now) =>
+      queueDeletePlugin(String(slug ?? ""), flags, Boolean(now)).ok,
     );
     addHandle("y7nt:ll:plugin:uninstall", (_ev, slug, removeData) =>
-      queueDeletePlugin(String(slug ?? ""), Boolean(removeData)).ok,
+      queueDeletePlugin(String(slug ?? ""), Boolean(removeData), false).ok,
     );
+    // Official LLQQNT 1.4.1 polarity (src/main/store.js:70-76):
+    // `disabled=true` removes from `disabled_plugins` (enables);
+    // `disabled=false` adds to `disabled_plugins` (disables).
     addHandle("y7nt:ll:plugin:disable", (_ev, slug, disabled) =>
-      setPluginDisabled(String(slug ?? ""), Boolean(disabled)),
+      setPluginDisabled(String(slug ?? ""), !Boolean(disabled)),
     );
     addHandle("y7nt:ll:shell:openExternal", (_ev, url) =>
-      rawElectron?.shell?.openExternal?.(String(url ?? "")),
+      safeOpenExternal(String(url ?? "")),
     );
-    addHandle("y7nt:ll:shell:openPath", (_ev, target) => {
-      const resolved = resolveSettingsOpenPath(String(target ?? ""));
-      if (!resolved) return "";
-      return rawElectron?.shell?.openPath?.(resolved);
-    });
+    addHandle("y7nt:ll:shell:openPath", (_ev, target) =>
+      safeOpenPath(String(target ?? "")),
+    );
 
     // NOTE: `y7nt:settings:getState` MUST NEVER include the raw Bearer token.
     addHandle("y7nt:settings:getState", () => {
@@ -1084,7 +1368,7 @@ export function installCompatLoaderBridge(
       installPluginFromFile(String(filePath ?? "")),
     );
     addHandle("y7nt:settings:deletePlugin", (_ev, slug, deleteData) =>
-      queueDeletePlugin(String(slug ?? ""), Boolean(deleteData)),
+      queueDeletePlugin(String(slug ?? ""), Boolean(deleteData), false),
     );
   }
 
@@ -1118,6 +1402,10 @@ export function loadCompatMainPlugins(options: {
       const mod = reqFn(mainEntry) as CompatPluginHooks | undefined;
       const hooks: CompatPluginHooks = {
         onLoad: typeof mod?.onLoad === "function" ? mod.onLoad : undefined,
+        onBrowserWindowCreating:
+          typeof mod?.onBrowserWindowCreating === "function"
+            ? mod.onBrowserWindowCreating
+            : undefined,
         onBrowserWindowCreated:
           typeof mod?.onBrowserWindowCreated === "function"
             ? mod.onBrowserWindowCreated
