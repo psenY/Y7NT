@@ -125,7 +125,9 @@ export interface Y7NTDaemon {
   ): Promise<{ result: T; body: Buffer; fileRef?: DaemonFileRef }>;
   withTargetInstance<T>(target: TargetRoutingContext, fn: () => T): T;
   onEvent(
-    listener: (event: DaemonEvent & { body?: Buffer; fileRef?: DaemonFileRef }) => void,
+    listener: (
+      event: Omit<DaemonEvent, "body"> & { body?: Buffer; fileRef?: DaemonFileRef },
+    ) => void,
   ): () => void;
   onBinaryEvent(
     listener: (meta: Record<string, unknown>, body: Buffer) => void,
@@ -224,7 +226,7 @@ export function createY7NTDaemon(config: DaemonConfig = {}): Y7NTDaemon {
   let nextRpcSeq = 1;
 
   const eventListeners = new Set<
-    (event: DaemonEvent & { body?: Buffer; fileRef?: DaemonFileRef }) => void
+    (event: Omit<DaemonEvent, "body"> & { body?: Buffer; fileRef?: DaemonFileRef }) => void
   >();
   const binaryListeners = new Set<
     (meta: Record<string, unknown>, body: Buffer) => void
@@ -513,7 +515,7 @@ export function createY7NTDaemon(config: DaemonConfig = {}): Y7NTDaemon {
       meta?: Record<string, unknown>;
     },
   ): void {
-    const evt: DaemonEvent = {
+    const evt: Omit<DaemonEvent, "body"> = {
       event,
       ...(options?.instanceId ? { instanceId: options.instanceId } : {}),
       ...(options?.uin ? { uin: options.uin } : {}),
@@ -1060,7 +1062,7 @@ export function createY7NTDaemon(config: DaemonConfig = {}): Y7NTDaemon {
         });
       }
 
-      const evt: DaemonEvent = {
+      const evt: Omit<DaemonEvent, "body"> = {
         event: eventName,
         instanceId: peer.info?.instanceId,
         uin: peer.info?.uin,

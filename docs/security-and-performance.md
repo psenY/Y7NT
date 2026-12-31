@@ -1,6 +1,6 @@
-# Security Profiles & Performance Architecture (Y7NT v0.6.0)
+# Security Profiles & Performance Architecture (Y7NT v0.8.0+)
 
-Y7NT v0.6.0 introduces a strict default **`safe` security profile**, a zero-allocation IPC fast path, lazy virtualized Settings UI loading, and live per-plugin performance monitoring.
+Y7NT enforces a strict default **`safe` security profile**, a zero-wildcard O(1) IPC fast path with `IpcPacketPredicate`, lazy virtualized Settings UI loading (`settings-ui-compact.ts`), dynamic window throttling, bounded memory structures, and live per-plugin performance monitoring.
 
 ---
 
@@ -37,10 +37,10 @@ A read-only static string scan of the local `QQNT 9.9.33-51728` installation sho
 | Local HTTP/WS Bearer Router (`127.0.0.1`) | **Disabled (0 TCP ports)** | Enabled (random or configured port) |
 | `@y7nt/bot-milky` protocol plugin | **Not mounted** | Mounted when `enableMilky !== false` |
 | `@y7nt/daemon` split-process bridge | **Skipped** | Enabled when `Y7NT_DAEMON=1` |
-| Permanent wildcard `"*"` `onSessionInitComplete` IPC observer | **Skipped** | Active (captures UID/UIN for Bot login) |
-| Electron 40 preload & scheme arbitration | Active (`local://`, `y7nt://`) | Active (`local://`, `y7nt://`) |
+| Permanent wildcard `"*"` `onSessionInitComplete` IPC observer | **Skipped** | Active (captures UID/UIN for Bot login; detached on first `emitLogin`) |
+| Electron 40 preload & scheme arbitration | Active (`local://`, `y7nt://`, `corsEnabled: true`) | Active (`local://`, `y7nt://`, `corsEnabled: true`) |
 | LLQQNT v4 UI/theme plugins & Settings panel | Active (lazy on demand) | Active (lazy on demand) |
-| Zero-allocation unmatched IPC fast path | Active (`auditPassThrough: false`) | Active (`auditPassThrough: false`) |
+| Zero-wildcard IPC fast path + `IpcPacketPredicate` | Active (`auditPassThrough: false`) | Active (`auditPassThrough: false`) |
 | Event-loop & per-plugin perf profiler | Active (auto-throttle enabled) | Active (auto-throttle enabled) |
 
 ### Resolution Order for `securityProfile`
@@ -68,24 +68,40 @@ All four options can be toggled live from the **性能与安全策略** card in 
 
 ## 3. Performance Engineering & Measured Benchmarks
 
-All benchmarks below were measured on the clean-room v0.6.0 test suite (`packages/core/test/perf-benchmark.test.mjs` and `packages/core/test/settings-ui.test.mjs`):
+All benchmarks below were measured on the `v0.8.0` / Wave 2 test suite (`packages/core/test/perf-benchmark.test.mjs`, `packages/core/test/settings-ui.test.mjs`):
 
-### IPC Hot Path & Ring Buffer
+### IPC Hot Path & Zero-Wildcard Predicate
 
-- **Unmatched fast path (`10,000` `wc.send`, `auditPassThrough: false`):** **`0.74 ms`** (**`0.07 µs/packet`**), 0 audit allocations (budget `< 50 ms`).
-- **50-plugin / 100-`cmdName` stress (`10,000` mixed packets, 1,000 hits, 1 shared transform hook):** **`11.70 ms`** (**`1.17 µs/packet`**), 0 dropped/corrupted, 0 active hooks after unregister (budget `< 150 ms`).
-- **Circular audit ring buffer:** replaced `Array.prototype.splice` with O(1) ring indexing.
-- **Lazy shared IPC hooks:** `compat-ipc` attaches at most 1 shared transform + 1 shared shallow observe hook per direction (`down`/`up`), auto-detached when listener count hits 0.
+| Benchmark | Measured Result | Budget / Notes |
+| --- | ---: | --- |
+| Unmatched fast path (`10,000` `wc.send`, `auditPassThrough: false`) | **`1.40 ms`** (`0.14 µs/packet`) | Budget `< 50 ms`, 0 audit allocations |
+| 50-plugin / 100-`cmdName` stress (`10,000` mixed packets, 1,000 hits) | **`6.00 ms`** (`0.60 µs/packet`) | Budget `< 150 ms`, down from `11.70 ms` in v0.6.0, 0 dropped/corrupted |
+| Empty lazy preload bundle (`y7nt://internal/settings-ui.js`) | **`10,384 B`** (`10.1 KB`) | Budget `< 15 KB` (down from `12,794 B` in v0.6.0 and `101,007 B` legacy inline) |
+| Compacted 2-page Settings UI (`settings-ui-compact.ts`) | **`101,844 B` raw / `25,694 B` gz** | Down `-11,971 B` (`-10.5%`) from `113,815 B` uncompacted baseline while adding 5 new UI features |
 
-### Preload Bundle & Lazy Settings UI
+Key IPC optimizations:
+- **Zero-wildcard `compat-ipc`:** attaches targeted per-channel listeners when `anyList` and `cmdMap` are empty (zero `"*"` observer on `ipcBus`; auto-promotes/downgrades as listeners change).
+- **Zero-allocation `IpcPacketPredicate`:** evaluated *before* `AsyncLocalStorage.run`, `new Set()`, `Date.now()`, `slice()`, and `Object.freeze()` across `wc.send`, `wc.emit`, and `session.emit`.
+- **Single-listener fast path:** `session.emit` skips `getEmitterListeners()` array allocation for single-function listeners; `compat-ipc` drops `[...entries]` map clones in `cleanupWindow`/`dispose`; `extractCmdName()` starts fallback scan at `startIndex + 2`.
+- **Circular audit ring buffer:** O(1) ring indexing; `ipc-bus.dispose()` releases `auditRing = []`.
 
-- **Lazy preload bundle (`settingsUiUrl: "y7nt://internal/settings-ui.js"`):** **`12,794 B` (~12.5 KB)** — **87.3% smaller** than the legacy inline bundle (**`101,007 B` / ~98.6 KB**).
-- **On-demand virtual Settings UI (`y7nt://internal/settings-ui.js`):** **`84,239 B` (~82.3 KB)** served from memory (zero extra disk reads) only when a settings route (`#/setting` or `/setting/settings/*`) is opened.
-- **Zero sync I/O on hot paths:**
-  - `y7nt-boot.log` uses buffered async `fs.promises.appendFile` (~50 ms batched `.unref()` timer) with sync flush on `beforeExit`/`exit`/`dispose()`.
-  - `LiteLoader.api.config.get/set` uses an in-memory cache with debounced async atomic writes + sync flush on exit/cleanup.
-- **Protocol asset serving (`scheme-registry.ts` & `local-protocol.ts`):** bounded LRU realpath cache (`maxEntries = 512`, `ttlMs = 30_000 ms`), async `fs/promises` reads, and `Readable.toWeb` streaming for files `> 256 KB`.
-- **Per-plugin profiler & circuit breaker (`perf-profiler.ts`):** zero-dependency `perf_hooks.monitorEventLoopDelay({ resolution: 20 })` tracks Event-Loop Lag (`p50`/`p95`/`max`) and per-plugin timing. When `autoThrottleSlowPlugins` is enabled, **5 consecutive slow calls (`> 25 ms`)** temporarily throttle that plugin with automatic recovery after **30 s**.
+### Preload Bundle, Lazy Settings UI & Window Throttling
+
+- **Lazy `y7nt://internal/settings-ui.js`:** Served via `lazyVirtualAssets` async `readFile` only when a settings route opens, dropping the permanent ~114 KB `virtualAssets` heap pin.
+- **Zero-dependency ES2020 compaction (`settings-ui-compact.ts`):** Memoized O(n) chunked emitter strips comments, blank lines, and redundant whitespace while preserving ASI safety (`101,844 B` raw / `25,694 B` gz; `firstMs = 10.62`, `cachedMs = 0.0031`).
+- **Skip-write disk guards:** Byte-equals skip-write for `y7nt-preload-bundle.js` and SHA-256 skip-write (`skippedWrite`) in `preload-bundler.ts`.
+- **Expanded lightweight window guards:** `location.search`, `document.title`, `devtools://`, `image-viewer`, and `media-viewer` skip heavy injection; initial batch is deferred while `document.visibilityState === "hidden"` (`visibilitychange` fallback + `pagehide` cleanup); settled renderer promise chains are cleared.
+- **Real `setBackgroundThrottling` role evaluation:** Evaluates `setBackgroundThrottling(role !== "main" && role !== "chat")` dynamically on `dom-ready`/`did-navigate` (and on creation only when URL/title is non-empty), self-detaching navigation listeners once notified.
+- **Non-clipping `rendererCssBoost`:** Optional minimal CSS boost uses non-clipping `contain: style;` (replacing earlier `contain: layout style;` that could clip popovers/dropdowns).
+
+### Bounded Memory, Async I/O & Live Profiler
+
+- **`BootLogger` rotation (`runtime-state.ts`):** Buffered async `fs.promises.appendFile` capped at **`2,000` lines** (`MAX_BOOT_LOG_BUFFER = 2000`) with **`2 MB` log rotation** (`.1`, `MAX_BOOT_LOG_BYTES = 2 * 1024 * 1024`) and sync flush on `beforeExit`/`exit`/`dispose()`.
+- **Async atomic config & isolate persistence:** `plugin-manager.ts` and `isolate.ts` use `randomUUID()` temp nonces with async atomic writes; `isolate.ts` adds a `writeGeneration` guard so flushes never clobber concurrent dirty flags.
+- **Windowed `HDRHistogram` (`perf-profiler.ts`):** Zero-dependency `perf_hooks.monitorEventLoopDelay({ resolution: 20 })` rotates histograms on a rolling `windowMs` (default `60,000 ms`) while preserving `bootMax` and exposing `resetWindow()`. Skips `now()` on unthrottled fast paths.
+- **Auto-throttling circuit breaker:** When `autoThrottleSlowPlugins` is enabled, **5 consecutive slow calls (`> 25 ms`)** temporarily throttle the offending plugin with automatic recovery after **30 s**. Plugin cards surface pre-throttle warnings (`慢调用 N/5`).
+- **Bounded `LogStore` & `PluginWatchdog`:** O(1) ring-buffered logs and latency samples; `PluginWatchdog` caps tracked `states` at `maxPlugins = 256`.
+- **Protocol asset serving:** Bounded LRU realpath cache (`maxEntries = 512`, `ttlMs = 30_000 ms`), async `fs/promises` reads, `Range` (`206`/`416`) & `HEAD` support, and `Readable.toWeb` streaming for files `> 256 KB`.
 
 ---
 
@@ -94,7 +110,7 @@ All benchmarks below were measured on the clean-room v0.6.0 test suite (`package
 These tips touch **zero QQ protocols** and keep risk minimal:
 
 1. **Keep `securityProfile: "safe"` for desktop GUI use.** Run Bot workloads in a separate headless profile or explicit `bot` profile.
-2. **Keep `perfBoost: true`.** Transient windows (`tray`, `popup`, `tooltip`, `notification`, `splash`, `blank`) skip heavy script injection, renderer plugins load in micro-batches of 4 per idle slice, and secondary windows enable Chromium `setBackgroundThrottling(true)`.
+2. **Keep `perfBoost: true`.** Lightweight/hidden windows defer or skip heavy injection, renderer plugins load in micro-batches, and secondary windows enable Chromium `setBackgroundThrottling(true)`.
 3. **Keep `autoThrottleSlowPlugins: true`.** Prevents misbehaving third-party UI plugins from stalling QQ's main thread.
-4. **Optional `rendererCssBoost` (default `false`).** When enabled, injects a minimal `contain: layout style` rule on `.vue-component` nodes in `main`/`chat` windows only. Disable immediately if any theme layout shifts.
-5. **Run `y7nt doctor` regularly.** Verifies your active `securityProfile`, lazy preload bundle size, launcher backup state, and warns when `securityProfile: "bot"` is active on a GUI profile.
+4. **Optional `rendererCssBoost` (default `false`).** Applies non-clipping `contain: style;` on `main`/`chat` windows only. Disable immediately if any theme layout shifts.
+5. **Run `y7nt doctor --profile <dir>` and `y7nt status --profile <dir>`.** Inspects active `securityProfile`, runtime snapshot freshness/stale PID, daemon status, plugin health, and redacted router reachability.

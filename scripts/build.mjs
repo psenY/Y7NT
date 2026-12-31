@@ -52,14 +52,6 @@ function getBuildOptions(pkgJson, entryName) {
   return ["esm", "cjs"];
 }
 
-function resolveTscBin() {
-  const binDir = join(ROOT, "node_modules", ".bin");
-  const candidate = process.platform === "win32" ? "tsc.cmd" : "tsc";
-  const full = join(binDir, candidate);
-  if (existsSync(full)) return full;
-  return join(ROOT, "node_modules", "typescript", "bin", "tsc");
-}
-
 function runTscDeclarations(pkgDir, pkgName) {
   const tsconfigPath = join(pkgDir, "tsconfig.build.json");
   const fallback = join(pkgDir, "tsconfig.json");
@@ -149,6 +141,14 @@ async function buildPackage(pkgDirName) {
       }
 
       await esbuild.build(buildConfig);
+
+      // Type-only entrypoints emit 0-byte ESM bundles under esbuild; write a valid empty module instead.
+      if (fmt === "esm") {
+        const emitted = readFileSync(outfile, "utf8");
+        if (emitted.trim().length === 0) {
+          writeFileSync(outfile, "export {};\n", "utf8");
+        }
+      }
     }
   }
 
@@ -177,7 +177,3 @@ main().catch((err) => {
   console.error("[build] failed:", err);
   process.exit(1);
 });
-
-// Keep helper referenced only if needed by future extensions
-void resolveTscBin;
-void writeFileSync;

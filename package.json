@@ -15,7 +15,9 @@
     "build": "node scripts/build.mjs",
     "typecheck": "node scripts/typecheck.mjs",
     "test": "node scripts/test.mjs",
-    "audit:compliance": "node scripts/audit-compliance.mjs"
+    "audit:compliance": "node scripts/audit-compliance.mjs",
+    "audit:compat": "node scripts/compat-ecosystem-audit.mjs",
+    "check:pack": "npm pack --dry-run --workspaces"
   },
   "repository": {
     "type": "git",

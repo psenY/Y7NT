@@ -65,6 +65,8 @@ export interface BridgeInstanceInfo {
   uin?: string;
   /** Logged-in NTQQ UID, if known. */
   uid?: string;
+  /** Logged-in account display nickname, if known. */
+  nick?: string;
   /** Bridge runtime mode ("gui" or "headless"). */
   mode: RuntimeMode;
   /** ISO-8601 timestamp when the bridge completed handshake. */
@@ -124,6 +126,12 @@ export interface DaemonEvent {
   timestamp: number;
   /** Optional event payload. */
   payload?: unknown;
+  /** Optional raw zero-Base64 binary body carried alongside `FRAME_BINARY`. */
+  body?: Uint8Array;
+  /** Optional large-file reference carried alongside `FRAME_FILE_REF`. */
+  fileRef?: DaemonFileRef;
+  /** Optional correlation identifier for tracing across bridge/daemon boundaries. */
+  correlationId?: string;
 }
 
 /** Public daemon status payload (strictly omits handshake/Bearer tokens). */
@@ -178,6 +186,14 @@ export interface DaemonConfig {
   autoLoadPlugins?: boolean;
   /** Maximum frame size in bytes (default: 32 MiB). */
   maxFrameBytes?: number;
+  /** Maximum JSON metadata header size in bytes per frame. */
+  maxMetaBytes?: number;
+  /** Maximum concurrent socket connections accepted by the daemon. */
+  maxConnections?: number;
+  /** Grace period (ms) before forceful daemon shutdown teardown. */
+  shutdownTimeoutMs?: number;
+  /** Optional allowlist of root directories permitted for `FRAME_FILE_REF` forwarding. */
+  allowedFileRefRoots?: string[];
   /** Periodic heartbeat ping interval in milliseconds (default: 10000). */
   heartbeatIntervalMs?: number;
   /** Evict peer if silent longer than this duration in milliseconds (default: 30000). */

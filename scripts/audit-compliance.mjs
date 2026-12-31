@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, extname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -50,22 +50,82 @@ function checkLicenseString(value, label) {
   }
 }
 
+function normalizeText(text) {
+  return text.replace(/\r\n/g, "\n").trim();
+}
+
+function scanDistArtifacts(distDir, relBase) {
+  for (const entry of readdirSync(distDir, { withFileTypes: true })) {
+    const full = join(distDir, entry.name);
+    if (entry.isDirectory()) {
+      scanDistArtifacts(full, relBase);
+    } else if (entry.isFile()) {
+      const rel = relative(ROOT, full);
+      if (entry.name.endsWith(".d.ts.map")) {
+        errors.push(`Forbidden declaration map in dist (${relBase}): ${rel}`);
+      }
+      if (/\.(mjs|cjs|js)$/i.test(entry.name) && statSync(full).size === 0) {
+        errors.push(`Empty 0-byte JS artifact in dist (${relBase}): ${rel}`);
+      }
+    }
+  }
+}
+
 function checkPackageManifests() {
   const rootPkgPath = join(ROOT, "package.json");
+  let rootVersion = undefined;
   if (existsSync(rootPkgPath)) {
     const rootPkg = JSON.parse(readFileSync(rootPkgPath, "utf8"));
+    rootVersion = rootPkg.version;
     checkLicenseString(rootPkg.license, "package.json#license");
+  }
+
+  const rootLicensePath = join(ROOT, "LICENSE");
+  let normalizedRootLicense = undefined;
+  if (!existsSync(rootLicensePath)) {
+    errors.push("Missing root LICENSE file");
+  } else {
+    normalizedRootLicense = normalizeText(readFileSync(rootLicensePath, "utf8"));
+    if (!/\bMIT License\b/i.test(normalizedRootLicense)) {
+      errors.push("Root LICENSE does not appear to be MIT License");
+    }
   }
 
   const packagesDir = join(ROOT, "packages");
   if (existsSync(packagesDir)) {
     for (const entry of readdirSync(packagesDir, { withFileTypes: true })) {
       if (!entry.isDirectory()) continue;
-      const pkgPath = join(packagesDir, entry.name, "package.json");
+      const pkgDir = join(packagesDir, entry.name);
+      const pkgPath = join(pkgDir, "package.json");
       if (!existsSync(pkgPath)) continue;
       const rel = relative(ROOT, pkgPath);
       const pkg = JSON.parse(readFileSync(pkgPath, "utf8"));
       checkLicenseString(pkg.license, `${rel}#license`);
+
+      // Enforce monorepo version sync across root and all workspace packages
+      if (typeof rootVersion === "string" && pkg.version !== rootVersion) {
+        errors.push(
+          `Version mismatch in ${rel}: "${pkg.version}" !== root "${rootVersion}"`,
+        );
+      }
+
+      // Enforce LICENSE file presence and content match with root MIT LICENSE
+      const pkgLicensePath = join(pkgDir, "LICENSE");
+      const relLicense = relative(ROOT, pkgLicensePath);
+      if (!existsSync(pkgLicensePath)) {
+        errors.push(`Missing LICENSE file in package: ${relLicense}`);
+      } else if (normalizedRootLicense !== undefined) {
+        const normalizedPkgLicense = normalizeText(readFileSync(pkgLicensePath, "utf8"));
+        if (normalizedPkgLicense !== normalizedRootLicense) {
+          errors.push(`Package LICENSE does not match root MIT LICENSE: ${relLicense}`);
+        }
+      }
+
+      // Enforce clean dist artifacts (no .d.ts.map, no 0-byte JS bundles)
+      const distDir = join(pkgDir, "dist");
+      if (existsSync(distDir)) {
+        scanDistArtifacts(distDir, `packages/${entry.name}/dist`);
+      }
 
       // Enforce zero external runtime dependencies in all @y7nt/* packages
       const deps = pkg.dependencies ?? {};
@@ -111,4 +171,4 @@ if (errors.length > 0) {
   process.exit(1);
 }
 
-console.log("[audit:compliance] PASSED: no forbidden binaries, no copyleft licenses, zero external runtime dependencies in @y7nt/* packages.");
+console.log("[audit:compliance] PASSED: no forbidden binaries, no copyleft licenses, versions synced, package LICENSE files present, clean dist artifacts, zero external runtime dependencies in @y7nt/* packages.");

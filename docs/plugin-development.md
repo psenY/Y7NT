@@ -2,6 +2,12 @@
 
 This guide covers building native Y7NT plugins against **Manifest vNext** and **`@y7nt/sdk`**.
 
+To scaffold a starter plugin targeting `>=0.8.0` and `typescript: "^7.1.2"`, run:
+
+```bash
+y7nt init my-hello-plugin --ui   # or --bot
+```
+
 ## 1. Plugin Manifest (`manifest.json`)
 
 Every Y7NT plugin declares a Manifest vNext descriptor (`manifestVersion: 2`):
@@ -14,7 +20,7 @@ Every Y7NT plugin declares a Manifest vNext descriptor (`manifestVersion: 2`):
   "version": "1.0.0",
   "description": "Minimal Y7NT plugin example",
   "engines": {
-    "y7nt": ">=0.1.0",
+    "y7nt": ">=0.8.0",
     "node": ">=22.0.0"
   },
   "mode": ["gui", "headless"],
@@ -40,7 +46,29 @@ Every Y7NT plugin declares a Manifest vNext descriptor (`manifestVersion: 2`):
 
 The full Draft 2020-12 JSON Schema is exported from `@y7nt/sdk/schema` as `MANIFEST_VNEXT_JSON_SCHEMA`.
 
-## 2. Main Entrypoint & Lifecycle
+### Safe Slug & ID Rules
+
+For both Manifest vNext `id` values and LiteLoaderQQNT v4 `slug` values, Y7NT enforces strict safe-identifier rules (`isSafePluginSlug()`):
+
+- Must match `/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/`.
+- Must **not** contain `..`, `/`, `\`, NUL bytes, or equal `.` / `..`.
+- Invalid slugs are rejected during discovery, config access, archive installation, deletion, and CLI `y7nt plugin` commands.
+
+## 2. Security Profiles: `safe` vs `bot`
+
+Understand which host capabilities are active under each profile so your plugin degrades gracefully:
+
+| Capability | `safe` (GUI Default) | `bot` (Opt-In / Headless) |
+| --- | --- | --- |
+| GUI / Electron preload / `local://` / `y7nt://` | Available | Available |
+| `ctx.electron.ipc` (targeted per-channel) | Available | Available |
+| `process.dlopen` / `wrapper.node` (`ctx.native`) | **Disabled** | Available |
+| Local HTTP/WS router (`ctx.router`) | **Disabled (0 TCP ports)** | Available (`127.0.0.1`, Bearer auth) |
+| `@y7nt/bot-milky` / `@y7nt/daemon` bridge | **Not mounted / skipped** | Available when enabled |
+
+GUI extensions should work without touching `ctx.native` or `ctx.router`. Bot plugins should declare `mode: ["headless"]` (or instruct users to enable `securityProfile: "bot"`).
+
+## 3. Main Entrypoint & Lifecycle
 
 A plugin exports `activate(ctx)` (and optional `deactivate(ctx)`). Always attach cleanup callbacks via `ctx.effect(...)` so hot-reloading and unloading never leak listeners, routes, or timers.
 
@@ -54,7 +82,7 @@ interface HelloConfig extends Record<string, unknown> {
 export function activate(ctx: PluginContext<HelloConfig>): void {
   ctx.logger.info("Activating my-hello-plugin", { mode: ctx.mode });
 
-  // 1. Subscribe to NTQQ kernel events via the ref-counted multicast hub
+  // 1. Subscribe to NTQQ kernel events via the ref-counted multicast hub (bot profile)
   const offMsg = ctx.native.hub.subscribe(
     "Msg",
     "onRecvMsg",
@@ -68,7 +96,7 @@ export function activate(ctx: PluginContext<HelloConfig>): void {
   );
   ctx.effect(offMsg);
 
-  // 2. Mount an authenticated HTTP route on the host's single local server
+  // 2. Mount an authenticated HTTP route on the host's single local server (bot profile)
   // Full path: /api/plugins/my-hello-plugin/ping
   const offRoute = ctx.router.get(
     "/ping",
@@ -95,9 +123,9 @@ export function deactivate(): void {
 }
 ```
 
-## 3. Observing & Transforming IPC
+## 4. Observing & Transforming IPC
 
-Use `ctx.electron.ipc` instead of monkey-patching `ipcMain` or `webContents.send`:
+Use `ctx.electron.ipc` instead of monkey-patching `ipcMain` or `webContents.send`. Prefer **targeted channels** over `"*"` wildcards so the host keeps its zero-allocation `IpcPacketPredicate` fast path active:
 
 ```ts
 // Read-only tap (receives frozen packet snapshot)
@@ -118,9 +146,31 @@ ctx.effect(
 );
 ```
 
-## 4. Declarative Settings Pages (GUI Mode)
+## 5. `local://` Protocol Assets (Range, Media & WASM)
 
-Instead of injecting fragile DOM mutations into QQNT's settings window, register a declarative schema page:
+Plugins serving static assets, audio/video, fonts, or WebAssembly over `local://` (including `local://root` and `local://profile` authorities) benefit from:
+
+- **`Range: bytes=...` & `HEAD` support:** Returns `206 Partial Content`, `416 Range Not Satisfiable`, `Accept-Ranges: bytes`, and `Content-Range` for both disk-backed and virtual assets.
+- **Strict file checks:** `403` for directories, `404` for other non-file entries, symlink-safe root containment via `resolveRealPathWithAncestors()`.
+- **Extended MIME & passive-media allowlist:** `.otf`, `.eot`, `.opus`, `.aac`, `.mkv`, `.mov`, plus `.wasm` with `corsEnabled: true` on `LOCAL_SCHEME_PRIVILEGES`.
+
+## 6. Dependencies, Topology & Duplicate Handling
+
+Declare dependencies in `manifest.services.required` / `manifest.services.optional` (or `dependencies` in legacy manifest v4) so the host activates providers first:
+
+```ts
+// Provider
+ctx.effect(ctx.services.register("my.formatter", { format: (s: string) => s.trim() }));
+
+// Consumer
+const fmt = ctx.services.get<{ format(s: string): string }>("my.formatter");
+```
+
+The manifest v4 discovery pipeline sorts entries deterministically, resolves duplicate slugs by highest semver (`compareSemver`), and surfaces structured warnings for `duplicates`, `cycles`, `missingDependencies`, and `disabledDependencies`.
+
+## 7. Declarative Settings Pages & Diagnostics
+
+In GUI mode, register a declarative schema page rather than injecting fragile DOM mutations:
 
 ```ts
 if (ctx.mode === "gui") {
@@ -136,21 +186,13 @@ if (ctx.mode === "gui") {
 }
 ```
 
-## 5. Sharing Services Between Plugins
+Diagnostics built into the 2-page Settings UI help you troubleshoot performance and bug reports without leaking user secrets:
+- **Slow-call warnings:** Plugin cards display `慢调用 N/5` before hitting the automatic 5-consecutive-slow-call (`> 25 ms`) circuit breaker (30 s cooldown).
+- **`复制诊断信息`:** Located in **Y7NT 信息**, exports a sanitized JSON report containing versions, `securityProfile`, bundle metrics, event-loop lag, and plugin summaries while recursively stripping tokens, secrets, cookies, authorization headers, and `uin`/`uid`/account IDs.
 
-```ts
-// Provider
-ctx.effect(ctx.services.register("my.formatter", { format: (s: string) => s.trim() }));
+## 8. Testing with `@y7nt/sdk/testing`
 
-// Consumer
-const fmt = ctx.services.get<{ format(s: string): string }>("my.formatter");
-```
-
-Declare dependencies in `manifest.services.required` or `manifest.services.optional` so the host activates providers first.
-
-## 6. Testing with `@y7nt/sdk/testing`
-
-Y7NT ships zero-dependency mocks (`MockElectron40Session`, `MockBrowserWindow`, `MockWrapperNode`, `createMockPluginContext`) so you can run fast contract tests under `node --test` without launching QQNT:
+Y7NT ships zero-dependency mocks (`MockElectron40Session`, `MockBrowserWindow`, `MockWrapperNode`, `createMockPluginContext`) for fast contract tests under `node --test`:
 
 ```mjs
 import test from "node:test";

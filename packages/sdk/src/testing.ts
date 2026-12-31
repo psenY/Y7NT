@@ -344,6 +344,8 @@ export interface MockWrapperNodeOptions {
   services?: string[];
   sessionId?: string;
   accountPath?: string;
+  /** When true, also attaches `getNTWrapperSession` onto `exports.NodeIQQNTWrapperSession`. */
+  exposeGetNTWrapperSession?: boolean;
 }
 
 export class MockWrapperNode {
@@ -409,8 +411,15 @@ export class MockWrapperNode {
       },
       NodeIQQNTWrapperSession: {
         create: () => sessionObj,
+        ...(options?.exposeGetNTWrapperSession
+          ? { getNTWrapperSession: () => sessionObj }
+          : {}),
       },
     };
+  }
+
+  getNTWrapperSession(): NodeIQQNTWrapperSessionLike {
+    return this.session;
   }
 
   getService(name: string): MockKernelService {
@@ -700,13 +709,31 @@ export function createMockPluginContext<
     },
     subscribeService(serviceName, listener, opts) {
       const offs: EffectDisposer[] = [];
-      for (const [eventName, fn] of Object.entries(listener)) {
-        if (typeof fn !== "function") continue;
-        offs.push(
-          hub.subscribe(serviceName, eventName, (args) => {
-            fn(...args);
-          }, opts),
-        );
+      const seen = new Set<string>();
+      let cursor: object | null = listener;
+      while (cursor && cursor !== Object.prototype) {
+        for (const eventName of Object.getOwnPropertyNames(cursor)) {
+          if (eventName === "constructor" || seen.has(eventName)) continue;
+          seen.add(eventName);
+          const fn = listener[eventName];
+          if (typeof fn !== "function") continue;
+          const bound = fn.bind(listener);
+          offs.push(
+            hub.subscribe(serviceName, eventName, (args, meta) => {
+              try {
+                const res = bound(...args, meta);
+                if (res && typeof (res as PromiseLike<unknown>).then === "function") {
+                  Promise.resolve(res).catch(() => {
+                    // Isolate async listener rejections inside mock multicast hub
+                  });
+                }
+              } catch {
+                // Isolate sync listener errors inside mock multicast hub
+              }
+            }, opts),
+          );
+        }
+        cursor = Object.getPrototypeOf(cursor);
       }
       return () => {
         for (const off of offs) {
@@ -727,7 +754,16 @@ export function createMockPluginContext<
       if (!set) return;
       for (const rec of [...set]) {
         if (rec.ignoreOrigins?.includes(origin)) continue;
-        void rec.handler(args, meta);
+        try {
+          const res = rec.handler(args, meta);
+          if (res && typeof (res as PromiseLike<unknown>).then === "function") {
+            Promise.resolve(res).catch(() => {
+              // Isolate async handler rejections inside mock multicast hub
+            });
+          }
+        } catch {
+          // Isolate sync handler errors inside mock multicast hub
+        }
       }
     },
     getSubscriberCount(serviceName) {

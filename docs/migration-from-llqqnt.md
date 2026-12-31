@@ -11,14 +11,50 @@ Y7NT provides two paths for existing LiteLoaderQQNT plugins:
 | --- | --- | --- |
 | `session.setPreloads()` monkey-patch | Electron 40 `setPreloads()` wipes `type: "frame"` preload scripts, causing re-registration storms across popups | `UnifiedPreloadRegistry` built on `registerPreloadScript` / `getPreloadScripts` |
 | Synchronous `XMLHttpRequest` / `ipcRenderer.sendSync` in preload | Stalls main/renderer threads and fails inside sandboxed preloads | Deeply frozen `globalThis.LiteLoader` snapshot with purely async `ipcRenderer.invoke` |
-| External `qwqnt-ipc-interceptor` plugin (copyleft `GPL-3.0` / `AGPL-3.0-only`) | Global `isProxySession` flag bleeds state across windows; dangling listeners leak memory | Clean-room MIT `ipc_interceptor` service wired to `IpcBus` with per-window state and optional `timeoutMs` TTL |
-| Ad-hoc `local:///` URL decoding | Breaks on Windows spaces, `#`, `%`, Unicode; vulnerable to `..` traversal | `url.pathToFileURL` / `fileURLToPath` + strict root-containment guard |
-| `dirent.path` in directory scans | Triggers Node 24 `DEP0178` deprecation warnings | Uses explicit directory path joins |
-| Raw `fs.*Sync` / uncleaned window refs | Causes multi-second tray popup stalls over long uptime | Lifecycle-bound `ctx.effect` teardown & non-retaining window tracker |
+| External `qwqnt-ipc-interceptor` plugin (copyleft `GPL-3.0` / `AGPL-3.0-only`) | Global `isProxySession` flag bleeds state across windows; dangling listeners leak memory | Clean-room MIT `ipc_interceptor` service wired to zero-wildcard `compat-ipc` with per-window state and optional `timeoutMs` TTL |
+| Ad-hoc `local:///` URL decoding | Breaks on Windows spaces, `#`, `%`, Unicode; vulnerable to `..` traversal or symlinked parents | `resolveRealPathWithAncestors()` containment + `Range` (`206`/`416`), `HEAD`, `.otf`/`.eot`/`.opus`/`.aac`/`.mkv`/`.mov`/`.wasm` MIME, `corsEnabled: true` |
+| Duplicate plugin slugs / unsorted directory scans | Non-deterministic load order when two folders share a `slug` (e.g. `euphony`) | Sorted `readdirSync` + `compareSemver()` (prefers higher semver) + `duplicates` / `cycles` / `missingDependencies` / `disabledDependencies` warnings |
+| Unvalidated plugin slugs / naive zip extraction | Path traversal (`..`, `/`, `\`), Zip-Slip, symlink escapes | `isSafePluginSlug()` + sibling-dir atomic staged install + `5,000` entries / `256 MB` caps + fail-closed `python3 zipfile` / 9-col `unzip -Z -l` fallbacks |
+| `dirent.path` in directory scans | Triggers Node 24 `DEP0178` deprecation warnings | Explicit directory path joins |
+| Raw `fs.*Sync` / uncleaned window refs | Causes multi-second tray popup stalls over long uptime | Lifecycle-bound `ctx.effect` teardown, async cached configs, & non-retaining window tracker |
 
-## Running Existing `manifest_version: 4` Plugins
+## Managing Migrated Plugins via CLI
 
-`@y7nt/compat-liteloader-v4` discovers plugins automatically, validates `manifest_version: 4`, sorts topological `dependencies`, and registers the virtual `ipc_interceptor` service on `ctx.services`:
+Y7NT ships built-in CLI commands for migrating, inspecting, and managing LiteLoaderQQNT profiles safely (all read-only commands redact tokens):
+
+```bash
+# 1. Non-destructive migration (never modifies or deletes --from)
+y7nt migrate --from <old-llqqnt-dir> --to <y7nt-profile-dir> [--skip-redirect-pic] [--dry-run]
+
+# 2. Live diagnostics against a specific profile (runtime snapshot, daemon, plugins, redacted router probe)
+y7nt doctor --profile <y7nt-profile-dir> [--qq-dir <dir>] [--json]
+
+# 3. Unified status snapshot (QQNT, launcher link, securityProfile, daemon/instances, router, plugin counts)
+y7nt status [--qq-dir <dir>] [--profile <y7nt-profile-dir>] [--json]
+
+# 4. Plugin lifecycle management (strict slug validation & Zip-Slip rejection)
+y7nt plugin list [--profile <dir>] [--json]
+y7nt plugin enable <slug> [--profile <dir>] [--json]
+y7nt plugin disable <slug> [--profile <dir>] [--json]
+y7nt plugin install <path.zip|manifest.json|dir> [--profile <dir>] [--json]
+y7nt plugin remove <slug> [--profile <dir>] [--delete-data] [--immediate] [--json]
+```
+
+> `y7nt plugin remove` queues deletion in `data/LiteLoader/config.json` (`deleting_plugins`) by default; pass `--immediate` to remove right away and `--delete-data` to clear plugin data and cache.
+
+## Managing Plugins in the 2-Page Settings UI
+
+Open **Y7NT → 插件管理** in QQNT Settings:
+
+- **Drag-and-drop install:** Drop a `.zip` archive or `manifest.json` directly onto the plugin list dropzone (`.y7nt-dropzone`) to install via `installPluginFromFile()` with atomic staging and rollback.
+- **Keyboard navigation:** Press `/` (outside text inputs) to focus plugin search; press `Esc` to close an open confirmation modal or clear the search box.
+- **Accessible modals:** `SettingModal` sets `role="dialog"`, `aria-modal="true"`, closes on `Escape`, and restores previous focus.
+- **Rich plugin cards:** Displays `thumb` (with `thumbnail` alias fallback), `authors`, allowlisted `http(s):` `repository` links, `dependencies` chips, and pre-throttle slow-call warnings (`慢调用 N/5` before hitting the 5-call circuit breaker).
+- **Sanitized diagnostics:** In **Y7NT 信息**, click **`复制诊断信息`** to copy a sanitized JSON snapshot (versions, `securityProfile`, bundle metrics, event-loop lag, plugin list — tokens and account IDs stripped).
+
+## Running Existing `manifest_version: 4` Plugins Programmatically
+
+`@y7nt/compat-liteloader-v4` discovers plugins automatically, validates `manifest_version: 4`, resolves duplicate slugs by semver, sorts topological `dependencies`, and registers the virtual `ipc_interceptor` service on `ctx.services`:
 
 ```ts
 import { createLiteLoaderCompatAdapter } from "@y7nt/compat-liteloader-v4";
@@ -40,11 +76,11 @@ const adapter = createLiteLoaderCompatAdapter({
 
 ### Supported `manifest_version: 4` Fields
 
-- `slug`, `name`, `version`, `type` (`extension` | `theme` | `framework`)
+- `slug` (validated by `isSafePluginSlug`), `name`, `version`, `type` (`extension` | `theme` | `framework`)
 - `platform` (`win32` | `windows` | `linux` | `darwin` | `macos`)
-- `dependencies` (automatically resolved; `ipc_interceptor` is provided virtually by the host)
+- `dependencies` (topologically sorted; `ipc_interceptor` is provided virtually by the host; emits warnings for `cycles`, `missingDependencies`, and `disabledDependencies`)
 - `injects.{main, preload, renderer}`
-- `description`, `authors`, `repository`, `icon`, `thumb`
+- `description`, `authors`, `repository`, `icon`, `thumb` (and non-standard `thumbnail` alias)
 
 ### Lifecycle Hook Mapping
 
@@ -54,6 +90,7 @@ const adapter = createLiteLoaderCompatAdapter({
 | `onSettingWindowCreated(win)` | `adapter.onSettingWindowCreated(trackedWin)` |
 | `onLogin(uid)` | `adapter.onLogin(identityOrUid)` |
 | `LiteLoader.api.config.get/set` | Async `ipcRenderer.invoke("y7nt:ll:config:get/set", ...)` |
+| `LiteLoader.api.openExternal(url)` | `safeOpenExternal()` (`http:`, `https:`, `mailto:` allowlist) |
 | `local:///` custom protocol | `adapter.handleLocalRequest(req)` / `adapter.resolveLocalUrl(url)` |
 
 ### Important Note for Plugin Authors Using `ipc_interceptor`
@@ -72,4 +109,4 @@ If your legacy plugin waits for a reply via `interceptIpcSend` or `interceptIpcR
 | Manual settings HTML injection | `configSchema` + `ctx.electron.registerSettingsPage()` |
 | Global `data/<slug>` | `ctx.paths.dataDir` or per-account `ctx.isolate(uin, uid)` |
 
-Use `convertManifestV4ToVNext(manifest)` from `@y7nt/compat-liteloader-v4` to bootstrap your new `manifest.json`.
+Use `convertManifestV4ToVNext(manifest)` from `@y7nt/compat-liteloader-v4` to bootstrap your new `manifest.json`, or scaffold a fresh plugin with `y7nt init`.

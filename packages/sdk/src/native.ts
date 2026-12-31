@@ -61,6 +61,7 @@ export interface WrapperExports {
   };
   NodeIQQNTWrapperSession?: {
     create?(): NodeIQQNTWrapperSessionLike;
+    getNTWrapperSession?(...args: unknown[]): NodeIQQNTWrapperSessionLike | undefined;
     [key: string]: unknown;
   };
   NodeIQQNTStartupSessionWrapper?: {

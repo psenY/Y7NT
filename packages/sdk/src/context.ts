@@ -65,6 +65,10 @@ export interface AccountIsolateStore {
   flush(): Promise<void>;
   /** Registers a disposer automatically executed when this account logs out or unloads. */
   effect(dispose: EffectDisposer): EffectDisposer;
+  /** Creates (or returns) a strictly contained child namespace store. */
+  namespace?(name: string): AccountIsolateStore;
+  /** Runs all registered effect disposers for this account isolate. */
+  dispose?(): void | Promise<void>;
 }
 
 export interface WatchdogMetrics {

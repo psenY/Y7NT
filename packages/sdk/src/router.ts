@@ -49,11 +49,21 @@ export interface WsConnection {
   readonly query: Record<string, string | string[]>;
   readonly headers: Record<string, string | string[] | undefined>;
   readonly authenticated: boolean;
+  /** Bytes queued for transmission on the underlying socket, when available. */
+  readonly bufferedAmount?: number;
+  /** WebSocket readyState constant (0=CONNECTING, 1=OPEN, 2=CLOSING, 3=CLOSED), when available. */
+  readonly readyState?: number;
   send(data: string | Uint8Array): void;
   close(code?: number, reason?: string): void;
+  /** Sends a WebSocket ping control frame when supported by the host transport. */
+  ping?(data?: Uint8Array | string): void;
+  /** Sends a WebSocket pong control frame when supported by the host transport. */
+  pong?(data?: Uint8Array | string): void;
   onMessage(handler: (data: string | Uint8Array, isBinary: boolean) => void): EffectDisposer;
   onClose(handler: (code: number, reason: string) => void): EffectDisposer;
   onError(handler: (err: Error) => void): EffectDisposer;
+  /** Registers a handler for incoming pong control frames when supported. */
+  onPong?(handler: (data: Uint8Array) => void): EffectDisposer;
 }
 
 export type WsHandler = (conn: WsConnection) => void | Promise<void>;

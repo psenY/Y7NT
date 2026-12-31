@@ -11,7 +11,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-        node-version: [22]
+        node-version: [22, 24]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -35,3 +35,9 @@ jobs:
 
       - name: Compliance audit
         run: npm run audit:compliance
+
+      - name: Pack dry-run (all workspaces)
+        run: npm run check:pack
+
+      - name: Bundle size summary
+        run: node scripts/bundle-size-summary.mjs
