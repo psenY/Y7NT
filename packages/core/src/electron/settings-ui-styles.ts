@@ -12,14 +12,14 @@
 
 /** Compact geometric Y7 mark for left-nav and masthead. */
 export const Y7NT_LOGO_SVG =
-  '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">' +
-  '<rect x="2" y="2" width="20" height="20" rx="6" fill="var(--brand_standard, #0099ff)" fill-opacity="0.14" stroke="var(--brand_standard, #0099ff)" stroke-width="1.5"/>' +
-  '<path d="M6.6 7.6L10.2 12.6V16.6M13.8 7.6L10.2 12.6M13.3 7.6H17.6L14.2 16.6" stroke="var(--brand_standard, #0099ff)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>' +
+  '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" aria-hidden="true">' +
+  '<rect x="2" y="2" width="20" height="20" rx="6" fill="var(--brand_standard,#09f)" fill-opacity="0.14" stroke="var(--brand_standard,#09f)" stroke-width="1.5"/>' +
+  '<path d="M6.6 7.6L10.2 12.6V16.6M13.8 7.6L10.2 12.6M13.3 7.6H17.6L14.2 16.6" stroke="var(--brand_standard,#09f)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>' +
   "</svg>";
 
 /** Modular 4-block icon for the `插件管理` left-nav entry. */
 export const Y7NT_PLUGINS_ICON_SVG =
-  '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">' +
+  '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" aria-hidden="true">' +
   '<rect x="3.5" y="3.5" width="7" height="7" rx="2" stroke="currentColor" stroke-width="1.6"/>' +
   '<rect x="13.5" y="3.5" width="7" height="7" rx="2" stroke="currentColor" stroke-width="1.6"/>' +
   '<rect x="3.5" y="13.5" width="7" height="7" rx="2" stroke="currentColor" stroke-width="1.6"/>' +
@@ -28,93 +28,93 @@ export const Y7NT_PLUGINS_ICON_SVG =
 
 /** Default fallback icon for plugins without a custom thumbnail. */
 export const Y7NT_DEFAULT_PLUGIN_SVG =
-  '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">' +
+  '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" aria-hidden="true">' +
   '<rect x="3.5" y="3.5" width="17" height="17" rx="5" stroke="currentColor" stroke-opacity="0.7" stroke-width="1.5"/>' +
   '<path d="M9 12h6M12 9v6" stroke="currentColor" stroke-opacity="0.85" stroke-width="1.5" stroke-linecap="round"/>' +
   "</svg>";
 
 /** Shield-check icon for safe mode badge. */
 export const Y7NT_SHIELD_SVG =
-  '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">' +
+  '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true">' +
   '<path d="M8 1.5l5 2v4.1c0 3.1-2.1 5.7-5 6.9-2.9-1.2-5-3.8-5-6.9V3.5l5-2z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>' +
   '<path d="M5.7 8.1l1.6 1.6 3.2-3.4" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>' +
   "</svg>";
 
 /** Node/kernel icon for bot mode badge. */
 export const Y7NT_BOT_SVG =
-  '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">' +
+  '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true">' +
   '<rect x="2.5" y="4" width="11" height="8.5" rx="2.2" stroke="currentColor" stroke-width="1.35"/>' +
   '<path d="M8 1.8V4M5.8 8.2h.01M10.2 8.2h.01M6 10.4h4" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>' +
   "</svg>";
 
 /** Search magnifier icon for plugin filter bar. */
 export const Y7NT_SEARCH_SVG =
-  '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">' +
+  '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true">' +
   '<circle cx="7" cy="7" r="4.5" stroke="currentColor" stroke-width="1.4"/>' +
   '<path d="M10.4 10.4L13.5 13.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>' +
   "</svg>";
 
 /** Compact clear / dismiss icon. */
 export const Y7NT_CLEAR_SVG =
-  '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">' +
+  '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true">' +
   '<path d="M4.5 4.5l7 7M11.5 4.5l-7 7" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>' +
   "</svg>";
 
 /** Upload/package-install icon for the primary plugin install button. */
 export const Y7NT_UPLOAD_SVG =
-  '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">' +
+  '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true">' +
   '<path d="M8 10.2V2.8M5.2 5.4L8 2.6l2.8 2.8M2.8 10.5v1.3a1.6 1.6 0 001.6 1.6h7.2a1.6 1.6 0 001.6-1.6v-1.3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>' +
   "</svg>";
 
 /** Folder icon for quick-open directory actions. */
 export const Y7NT_FOLDER_SVG =
-  '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">' +
+  '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true">' +
   '<path d="M2 4.3A1.3 1.3 0 013.3 3h2.8l1.4 1.6h5.2A1.3 1.3 0 0114 5.9v5.8a1.3 1.3 0 01-1.3 1.3H3.3A1.3 1.3 0 012 11.7V4.3z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/>' +
   "</svg>";
 
 /** Document/log icon for the boot log action. */
 export const Y7NT_LOG_SVG =
-  '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">' +
+  '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true">' +
   '<rect x="3" y="2" width="10" height="12" rx="1.6" stroke="currentColor" stroke-width="1.35"/>' +
   '<path d="M5.5 5.5h5M5.5 8h5M5.5 10.5h3.2" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>' +
   "</svg>";
 
 /** Refresh icon for manual telemetry/state reload. */
 export const Y7NT_REFRESH_SVG =
-  '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">' +
+  '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true">' +
   '<path d="M13 8a5 5 0 11-1.5-3.6L13 6M13 2.8V6h-3.2" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>' +
   "</svg>";
 
 /** Copy icon for masked Router token copy action. */
 export const Y7NT_COPY_SVG =
-  '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">' +
+  '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">' +
   '<rect x="5.5" y="5.5" width="7.5" height="7.5" rx="1.5" stroke="currentColor" stroke-width="1.35"/>' +
   '<path d="M3 10.5V4.3A1.3 1.3 0 014.3 3h6.2" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>' +
   "</svg>";
 
 /** Trash icon for plugin delete ghost button. */
 export const Y7NT_TRASH_SVG =
-  '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">' +
+  '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">' +
   '<path d="M2.8 4.2h10.4M6 4.2V2.9a.9.9 0 01.9-.9h2.2a.9.9 0 01.9.9v1.3M4.4 4.2l.6 8.3a1.2 1.2 0 001.2 1.1h3.6a1.2 1.2 0 001.2-1.1l.6-8.3" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>' +
   "</svg>";
 
 /** Warning triangle icon for restart banners and delete warnings. */
 export const Y7NT_WARNING_SVG =
-  '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">' +
+  '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true">' +
   '<path d="M8 2.2l6 10.8H2L8 2.2z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/>' +
   '<path d="M8 6.4v3.1M8 11.4h.01" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>' +
   "</svg>";
 
 /** Info circle icon for non-blocking notices. */
 export const Y7NT_INFO_SVG =
-  '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">' +
+  '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true">' +
   '<circle cx="8" cy="8" r="5.8" stroke="currentColor" stroke-width="1.35"/>' +
   '<path d="M8 7.2v3.6M8 5h.01" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>' +
   "</svg>";
 
 /** Calm geometric empty-state illustration for empty / no-match views. */
 export const Y7NT_EMPTY_SVG =
-  '<svg viewBox="0 0 40 40" width="36" height="36" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">' +
+  '<svg viewBox="0 0 40 40" width="36" height="36" fill="none" aria-hidden="true">' +
   '<rect x="6" y="10" width="28" height="22" rx="5" stroke="currentColor" stroke-opacity="0.45" stroke-width="1.5"/>' +
   '<path d="M6 17h9l2.2 3h5.6l2.2-3h9" stroke="currentColor" stroke-opacity="0.55" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>' +
   '<path d="M16.5 25.5h7" stroke="currentColor" stroke-opacity="0.35" stroke-width="1.5" stroke-linecap="round"/>' +
@@ -122,19 +122,19 @@ export const Y7NT_EMPTY_SVG =
 
 /** Shared chevron-down icon for `setting-list` / `setting-select`. */
 export const Y7NT_CHEVRON_DOWN_SVG =
-  '<svg viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">' +
+  '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true">' +
   '<path d="M4 6l4 4 4-4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>' +
   "</svg>";
 
 /** Shared close icon for `setting-modal`. */
 export const Y7NT_CLOSE_SVG =
-  '<svg viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">' +
+  '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true">' +
   '<path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>' +
   "</svg>";
 
 /** Shared check icon for `setting-option`. */
 export const Y7NT_CHECK_SVG =
-  '<svg viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">' +
+  '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true">' +
   '<path d="M2.5 8l3.5 3.5L13.5 4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>' +
   "</svg>";
 

@@ -5,7 +5,7 @@
  * and emits structured version-change notices without modifying any host files.
  */
 
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 
 export interface VersionsConfigSnapshot {
   baseVersion?: string;
@@ -44,7 +44,15 @@ export interface VersionWatchReport {
 }
 
 export function parseVersionsConfig(rawJson: string): VersionsConfigSnapshot {
-  const parsed: unknown = JSON.parse(rawJson);
+  const sanitized = rawJson.charCodeAt(0) === 0xfeff ? rawJson.slice(1) : rawJson;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(sanitized);
+  } catch (err) {
+    throw new Error(
+      `Invalid versions/config.json: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     throw new Error("versions/config.json must be a JSON object");
   }
@@ -55,7 +63,9 @@ export function parseVersionsConfig(rawJson: string): VersionsConfigSnapshot {
   }
 
   const snapshot: VersionsConfigSnapshot = { curVersion };
-  if (typeof obj.baseVersion === "string") snapshot.baseVersion = obj.baseVersion.trim();
+  if (typeof obj.baseVersion === "string" && obj.baseVersion.trim()) {
+    snapshot.baseVersion = obj.baseVersion.trim();
+  }
   if (typeof obj.prevVersion === "string" && obj.prevVersion.trim()) {
     snapshot.prevVersion = obj.prevVersion.trim();
   }
@@ -69,9 +79,10 @@ export function parseVersionsConfig(rawJson: string): VersionsConfigSnapshot {
     snapshot.buildId = obj.buildId.trim();
   }
   if (Array.isArray(obj.onErrorVersions)) {
-    snapshot.onErrorVersions = obj.onErrorVersions.filter(
-      (v): v is string => typeof v === "string" && v.trim().length > 0,
-    );
+    snapshot.onErrorVersions = obj.onErrorVersions
+      .filter((v): v is string => typeof v === "string")
+      .map((v) => v.trim())
+      .filter((v) => v.length > 0);
   }
   if (typeof obj.unzipRetryCount === "number" && Number.isFinite(obj.unzipRetryCount)) {
     snapshot.unzipRetryCount = obj.unzipRetryCount;
@@ -80,8 +91,18 @@ export function parseVersionsConfig(rawJson: string): VersionsConfigSnapshot {
 }
 
 export function readVersionsConfig(filePath: string): VersionsConfigSnapshot | undefined {
-  if (!existsSync(filePath)) return undefined;
-  const content = readFileSync(filePath, "utf8");
+  const target = filePath?.trim();
+  if (!target) return undefined;
+  let content: string;
+  try {
+    content = readFileSync(target, "utf8");
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      return undefined;
+    }
+    throw err;
+  }
   return parseVersionsConfig(content);
 }
 
@@ -103,17 +124,15 @@ export function compareVersionsConfig(
         timestamp: now,
       });
 
-      if (current.prevVersion && current.prevVersion !== previous.curVersion) {
-        if (current.curVersion === previous.prevVersion) {
-          notices.push({
-            kind: "rollback-detected",
-            severity: "warn",
-            message: `QQNT appears to have rolled back from ${previous.curVersion} to ${current.curVersion}.`,
-            from: previous.curVersion,
-            to: current.curVersion,
-            timestamp: now,
-          });
-        }
+      if (previous.prevVersion && current.curVersion === previous.prevVersion) {
+        notices.push({
+          kind: "rollback-detected",
+          severity: "warn",
+          message: `QQNT appears to have rolled back from ${previous.curVersion} to ${current.curVersion}.`,
+          from: previous.curVersion,
+          to: current.curVersion,
+          timestamp: now,
+        });
       }
     }
 

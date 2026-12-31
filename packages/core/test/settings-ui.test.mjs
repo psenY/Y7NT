@@ -4,8 +4,9 @@ import { mkdtempSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createRequire } from "node:module";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import vm from "node:vm";
+import { build as esbuildBuild } from "esbuild";
 
 const require = createRequire(import.meta.url);
 const electronEntryPath = process.env.Y7NT_ELECTRON_MODULE || "../dist/electron/index.cjs";
@@ -1939,5 +1940,137 @@ describe("preload-bundle/v061-blank-pool-and-pending-registry", () => {
     emitKey("Escape", env.document.body);
     assert.equal(modal.getActive(), false);
     assert.equal(restored, true, "closing SettingModal must restore previous focus");
+  });
+});
+
+describe("settings-ui/compact-tokenizer", () => {
+  it("preserves regex literals, division, nested template literals, ASI, string escapes, closures, and object ternaries", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "y7nt-compact-test-"));
+    try {
+      const compactSrc = fileURLToPath(
+        new URL("../src/electron/settings-ui-compact.ts", import.meta.url),
+      );
+      const compactOut = join(tmp, "settings-ui-compact.mjs");
+      await esbuildBuild({
+        entryPoints: [compactSrc],
+        outfile: compactOut,
+        bundle: true,
+        platform: "node",
+        format: "esm",
+        target: "node22",
+        logLevel: "silent",
+      });
+      const { compactSettingsUiSource } = await import(pathToFileURL(compactOut).href);
+
+      // 1. Regex literals after return, (, ,, and if header paren
+      const regexCase = `return (function () {
+        function matchRet(s) { return /ab[\\]/]c/i.test(s); }
+        var arr = [/foo/g, /bar/i];
+        var inParen = (/baz/).test("baz");
+        var afterIf = false;
+        if (inParen) /ok/.test("ok") && (afterIf = true);
+        return [matchRet("ab/c"), arr.length, inParen, afterIf];
+      })();`;
+      const regexOut = compactSettingsUiSource(regexCase);
+      assert.doesNotThrow(() => new Function(regexOut));
+      assert.deepEqual(new Function(regexOut)(), [true, 2, true, true]);
+
+      // 2. Division after ), ], identifier, number, and postfix ++
+      const divCase = `return (function () {
+        var numerator = 20;
+        var items = [40, 10];
+        var count = 10;
+        var a = (numerator + 4) / 2;
+        var b = items[0] / items[1];
+        var c = count++ / 2;
+        return [a, b, c, count];
+      })();`;
+      const divOut = compactSettingsUiSource(divCase);
+      assert.doesNotThrow(() => new Function(divOut));
+      assert.deepEqual(new Function(divOut)(), [12, 4, 5, 11]);
+
+      // 3. Template literals with ${}, nested templates, and braces inside strings/comments
+      const tplCase = "return (function () {\n" +
+        "  var who = 'Y7NT';\n" +
+        "  var msg = `hi ${who} ${`[${\"}\"} ${ /* } */ 2 + 3}]`} \\`end\\``;\n" +
+        "  return msg;\n" +
+        "})();";
+      const tplOut = compactSettingsUiSource(tplCase);
+      assert.doesNotThrow(() => new Function(tplOut));
+      assert.equal(new Function(tplOut)(), "hi Y7NT [} 5] `end`");
+
+      // 4. ASI across newlines (restricted return, call/index guard, ++/-- guard, multiline block comment)
+      const asiCase = `return (function () {
+        function retUndef() {
+          return
+          { ok: true };
+        }
+        function retCommentUndef() {
+          return /*
+          */ 42;
+        }
+        var x = 1
+        var y = 2
+        var z = x
+        + y
+        var obj = { ok: 1 }
+        var fn = function (v) { return v + 1; }
+        var res = 0
+        var inc = 3
+        res = inc
+        ++inc
+        return [retUndef(), retCommentUndef(), z, obj.ok, fn(4), res, inc];
+      })();`;
+      const asiOut = compactSettingsUiSource(asiCase);
+      assert.doesNotThrow(() => new Function(asiOut));
+      assert.deepEqual(new Function(asiOut)(), [undefined, undefined, 3, 1, 5, 3, 4]);
+
+      // 5. String escapes, quote-flip safety, object shorthand, and ternary inside object literal
+      const strCase = `return (function () {
+        var flag = true;
+        var truthyVal = "a\\"b";
+        var falsyVal = 'c\\'d';
+        var mixed = "has \\"double\\" and 'single'";
+        var backslash = "end\\\\";
+        var shorthand = 7;
+        return {
+          truthyVal: flag ? truthyVal : falsyVal,
+          alt: !flag ? truthyVal : falsyVal,
+          mixed: mixed,
+          backslash: backslash,
+          shorthand,
+          plusMinus: 1 + +2 - -3,
+        };
+      })();`;
+      const strOut = compactSettingsUiSource(strCase);
+      assert.doesNotThrow(() => new Function(strOut));
+      assert.deepEqual(new Function(strOut)(), {
+        truthyVal: 'a"b',
+        alt: "c'd",
+        mixed: "has \"double\" and 'single'",
+        backslash: "end\\",
+        shorthand: 7,
+        plusMinus: 6,
+      });
+
+      // 6. Empty statement body semicolon before `}` must be preserved
+      const emptySemiCase = `return (function () {
+        var n = 0;
+        for (var i = 0; i < 3; i++) { if (i === 1) ; }
+        while (n++ < 2) { ; }
+        var out = 0;
+        for (var j = 0; j < 4; j++) if (j === 2) { ; } else out += j;
+        return out;
+      })();`;
+      const emptySemiOut = compactSettingsUiSource(emptySemiCase);
+      assert.doesNotThrow(() => new Function(emptySemiOut));
+      assert.equal(new Function(emptySemiOut)(), 4);
+
+      // 7. Memoization returns identical reference/value
+      const cached = compactSettingsUiSource(strCase);
+      assert.equal(cached, strOut);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
   });
 });

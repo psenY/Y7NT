@@ -42,6 +42,7 @@ export function resolveProfile(options: ResolveProfileOptions = {}): ResolvedPro
   const override = options.overrideRoot?.trim();
   const y7ntEnv = env.Y7NT_PROFILE?.trim();
   const llEnv = env.LITELOADERQQNT_PROFILE?.trim();
+  const defaultRoot = options.defaultRoot?.trim();
 
   if (override) {
     rawRoot = override;
@@ -53,7 +54,7 @@ export function resolveProfile(options: ResolveProfileOptions = {}): ResolvedPro
     rawRoot = llEnv;
     source = "LITELOADERQQNT_PROFILE";
   } else {
-    rawRoot = options.defaultRoot ?? join(homedir(), ".y7nt");
+    rawRoot = defaultRoot || join(homedir(), ".y7nt");
     source = "default";
   }
 

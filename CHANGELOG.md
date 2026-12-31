@@ -6,7 +6,30 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-Wave 2 hardening (`6198d62`) and Wave 3 documentation sync.
+Wave 2 hardening (`6198d62`), Wave 3 documentation sync, Wave 4 Milky/CLI/router/examples completion, and Wave 5 SDK SSE types & CI integration (`199+` tests: `189` workspace + `10` examples as of Wave 4).
+
+### Wave 4 & Wave 5 — Milky v1.3.0 Completion, Router SSE/WS, CLI Power Tools, Examples & SDK Contracts
+- **Milky v1.3.0 (`@y7nt/bot-milky`):**
+  - Expanded from 32 → **42 actions** (+10: `get_user_profile`, `get_friend_requests`, `set_group_member_special_title`, `get_group_announcements`, `send_group_announcement`, `rename_group_file_folder`, `delete_group_file_folder`, `move_group_file`, `get_forwarded_messages`, `get_resource_temp_url`; `accept_friend_request` supports `is_filtered`; `get_login_info` `nickname` falls back to `""`).
+  - Expanded from 7 → **12 event types** (+5: `bot_offline`, `group_admin_change`, `group_mute`, `group_whole_mute`, `group_name_change`) with dedup and safe field parsing.
+  - Added **SSE `/event`** endpoint (`/api/plugins/bot-milky/event`) with keepalive `: ping` timer, disconnect/`ctx.effect` cleanup, and `writableLength`/`bufferedAmount` backpressure guard (1 MiB).
+  - Hardened **WS transport** with feature-detected optional `ping()`/`onPong()` keepalive, `readyState` checks, and `bufferedAmount` backpressure guard (4 MiB, closes `1008`).
+- **Router SSE/WS & Security Hardening (`@y7nt/core`, `@y7nt/sdk`):**
+  - Exported `SseConnection`, `SseHandler`, `SseRouteOptions`, and optional `PluginRouter.sse?` in `@y7nt/sdk` matching `HostRouter` (`ExtendedPluginRouter`).
+  - Implemented RFC 6455 `WsConnection` `bufferedAmount`, `readyState`, `ping()`, `pong()`, and `onPong()` (with 125 B control frame guard) plus `HostRouter.sse()` (`text/event-stream`, CRLF-safe `event`/`id`, multiline `data:`, auto-close on `close()`).
+  - Replaced length-dependent Bearer check with fixed 32-byte **SHA-256 digest** `crypto.timingSafeEqual` in `timingSafeEqualToken()`.
+  - Hardened `readRequestBody` with early `Content-Length` check and **streaming `413` body limit** (`Connection: close`), plus `headersTimeout`/`requestTimeout`/`keepAliveTimeout` options.
+  - Added **prototype-pollution schema guards** (`__proto__`/`constructor`/`prototype` rejection) in `manifest-validator.ts` (depth cap `16`) and `settings-registry.ts`, plus `fiber-scope.ts` parent cleanup, `preload-registry.ts` empty-string partition fix, and `scheme-registry.ts` `maxEntries <= 0` guard.
+- **Preload Bundle Slimming (`@y7nt/core/launcher`):**
+  - Slimmed generated preload bundle with lossless runtime hydration (default omission, `_PP` omission, prefix codec for non-`__rendererEntries` fields, template compaction): empty lazy bundle `10,676 B` → **`9,870 B`** (**−7.6%**); 7-plugin synthetic bundle `23,607 B` → **`20,229 B`** (**−14.3%**).
+- **CLI Power Tools & Real-Profile Paths (`@y7nt/cli`):**
+  - Fixed `doctor` and `status` to resolve real `<profile>/configs/` and `<profile>/logs/` directories first (with `data/` fallback) and redact nested `router.token`.
+  - Added **`y7nt config <list|get|set|reset>`** (strict key allowlist, atomic writes, explicit warning when enabling `bot` profile).
+  - Added **`y7nt logs [--lines N] [--level INFO|WARN|ERROR] [--json]`** (bounded 2 MiB tail reader, redacts `Bearer`, `"token":"..."`, `token=`, and `authorization:` before output).
+  - Added **`y7nt plugin audit [--profile <dir>] [--json]`** (read-only compatibility and perf-risk scanner over `<profile>/plugins/`).
+- **Developer Examples & CI (`examples/`, `.github/workflows/ci.yml`):**
+  - Added 3 runnable zero-dependency MIT starter projects under `examples/` (`hello-gui-plugin`, `echo-bot-milky`, `native-event-plugin`) plus `examples/examples.test.mjs` (**10/10** passing).
+  - Added `"test:examples": "node --test examples/examples.test.mjs"` to root `package.json` and wired it into `.github/workflows/ci.yml` after `npm test`.
 
 ### Performance & IPC
 - Eliminated the permanent wildcard `"*"` IPC observer in `compat-ipc`: targeted per-channel listeners auto-promote/downgrade as listeners change.
@@ -46,7 +69,7 @@ Wave 2 hardening (`6198d62`) and Wave 3 documentation sync.
 - Added keyboard nav (`/` focus search, `Esc` close modal / clear search), ARIA modal semantics (`role="dialog"`, `aria-modal="true"`, focus restoration), drag-and-drop `.zip`/`manifest.json` install zone, richer plugin cards (`thumb`, `authors`, safe `http(s):` `repository`, `dependencies`, `慢调用 N/5`), sanitized `复制诊断信息` export, and signature-deduped plugin list rendering.
 
 ### Documentation
-- Synced `README.md`, `SECURITY.md`, and all 6 guides under `docs/` to `v0.8.0` / Wave 2 measured facts and added this `CHANGELOG.md`.
+- Synced `README.md`, `CHANGELOG.md`, `SECURITY.md`, and all 6 guides under `docs/` to `v0.8.0` / Wave 2–5 measured facts (`42` Milky actions, `12` events, SSE/WS, CLI `config`/`logs`/`plugin audit`, `examples/`, preload slimming, security hardening).
 
 ## [0.8.0] - 2026-12-31
 

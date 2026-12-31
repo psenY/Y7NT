@@ -483,28 +483,39 @@ export function installElectronBridge(options: InstallElectronBridgeOptions): vo
         }
       };
 
-      // Evaluate immediately only if URL or title is already populated;
-      // otherwise wait for dom-ready / did-navigate instead of always seeing role="other".
+      let alreadyDestroyed = false;
       try {
-        const initUrl = wc.getURL();
-        const initTitle = wc.getTitle();
-        if (initUrl || initTitle) {
-          applyBackgroundThrottling(classifyDetailedWindowRole(initUrl, initTitle));
-        }
+        alreadyDestroyed = Boolean(wc.isDestroyed());
       } catch {
-        // Ignore optional Electron API errors
+        alreadyDestroyed = true;
       }
 
-      const onDestroyed = () => {
-        detachNavListeners();
-        wc.removeListener?.("destroyed", onDestroyed);
+      if (alreadyDestroyed) {
         ipcInterceptor?.cleanupWindow(cachedWcId);
-      };
-      wc.on("dom-ready", maybeNotifySettings);
-      wc.on("did-navigate", maybeNotifySettings);
-      wc.on("destroyed", onDestroyed);
-      if (ipcInterceptor && ipcInterceptor.getListenerCount() > 0) {
-        ipcInterceptor.interceptWindowSession(cachedWcId);
+      } else {
+        // Evaluate immediately only if URL or title is already populated;
+        // otherwise wait for dom-ready / did-navigate instead of always seeing role="other".
+        try {
+          const initUrl = wc.getURL();
+          const initTitle = wc.getTitle();
+          if (initUrl || initTitle) {
+            applyBackgroundThrottling(classifyDetailedWindowRole(initUrl, initTitle));
+          }
+        } catch {
+          // Ignore optional Electron API errors
+        }
+
+        const onDestroyed = () => {
+          detachNavListeners();
+          wc.removeListener?.("destroyed", onDestroyed);
+          ipcInterceptor?.cleanupWindow(cachedWcId);
+        };
+        wc.on("dom-ready", maybeNotifySettings);
+        wc.on("did-navigate", maybeNotifySettings);
+        wc.on("destroyed", onDestroyed);
+        if (ipcInterceptor && ipcInterceptor.getListenerCount() > 0) {
+          ipcInterceptor.interceptWindowSession(cachedWcId);
+        }
       }
     }
 

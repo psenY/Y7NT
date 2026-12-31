@@ -34,7 +34,7 @@ A read-only static string scan of the local `QQNT 9.9.33-51728` installation sho
 | Capability | `safe` (GUI Default) | `bot` (Explicit Opt-In / Headless) |
 | --- | --- | --- |
 | `process.dlopen` / `wrapper.node` hook | **Disabled (0 touch)** | Enabled (Shadow-Target Proxy) |
-| Local HTTP/WS Bearer Router (`127.0.0.1`) | **Disabled (0 TCP ports)** | Enabled (random or configured port) |
+| Local HTTP/SSE/WS Bearer Router (`127.0.0.1`) | **Disabled (0 TCP ports)** | Enabled (random or configured port, SHA-256 `timingSafeEqual`, `413` streaming limit) |
 | `@y7nt/bot-milky` protocol plugin | **Not mounted** | Mounted when `enableMilky !== false` |
 | `@y7nt/daemon` split-process bridge | **Skipped** | Enabled when `Y7NT_DAEMON=1` |
 | Permanent wildcard `"*"` `onSessionInitComplete` IPC observer | **Skipped** | Active (captures UID/UIN for Bot login; detached on first `emitLogin`) |
@@ -62,13 +62,13 @@ Persistent user configuration lives at `<profile>/configs/y7nt-config.json`:
 }
 ```
 
-All four options can be toggled live from the **性能与安全策略** card in Y7NT Settings. Changes to `securityProfile` or `perfBoost` take effect after restarting QQ.
+All four options can be toggled live from the **性能与安全策略** card in Y7NT Settings or via **`y7nt config list|get|set|reset --profile <dir>`** (which validates keys/types, writes atomically, and prints an explicit warning when enabling `securityProfile: "bot"`). Changes to `securityProfile` or `perfBoost` take effect after restarting QQ.
 
 ---
 
 ## 3. Performance Engineering & Measured Benchmarks
 
-All benchmarks below were measured on the `v0.8.0` / Wave 2 test suite (`packages/core/test/perf-benchmark.test.mjs`, `packages/core/test/settings-ui.test.mjs`):
+All benchmarks below were measured on the `v0.8.0` / Wave 2–4 test suite (`packages/core/test/perf-benchmark.test.mjs`, `packages/core/test/settings-ui.test.mjs`, `packages/core/test/launcher.test.mjs`):
 
 ### IPC Hot Path & Zero-Wildcard Predicate
 
@@ -76,7 +76,8 @@ All benchmarks below were measured on the `v0.8.0` / Wave 2 test suite (`package
 | --- | ---: | --- |
 | Unmatched fast path (`10,000` `wc.send`, `auditPassThrough: false`) | **`1.40 ms`** (`0.14 µs/packet`) | Budget `< 50 ms`, 0 audit allocations |
 | 50-plugin / 100-`cmdName` stress (`10,000` mixed packets, 1,000 hits) | **`6.00 ms`** (`0.60 µs/packet`) | Budget `< 150 ms`, down from `11.70 ms` in v0.6.0, 0 dropped/corrupted |
-| Empty lazy preload bundle (`y7nt://internal/settings-ui.js`) | **`10,384 B`** (`10.1 KB`) | Budget `< 15 KB` (down from `12,794 B` in v0.6.0 and `101,007 B` legacy inline) |
+| Empty lazy preload bundle (`y7nt://internal/settings-ui.js`) | **`9,870 B`** (`9.6 KB`) | Slimmed `-806 B` (`-7.6%`) from `10,676 B` (`10,384 B` in Wave 2; `< 15 KB` budget) |
+| 7-plugin synthetic preload bundle | **`20,229 B`** (`19.8 KB`) | Slimmed `-3,378 B` (`-14.3%`) from `23,607 B` (lossless hydration, full `__rendererEntries` preserved) |
 | Compacted 2-page Settings UI (`settings-ui-compact.ts`) | **`101,844 B` raw / `25,694 B` gz** | Down `-11,971 B` (`-10.5%`) from `113,815 B` uncompacted baseline while adding 5 new UI features |
 
 Key IPC optimizations:
@@ -89,7 +90,7 @@ Key IPC optimizations:
 
 - **Lazy `y7nt://internal/settings-ui.js`:** Served via `lazyVirtualAssets` async `readFile` only when a settings route opens, dropping the permanent ~114 KB `virtualAssets` heap pin.
 - **Zero-dependency ES2020 compaction (`settings-ui-compact.ts`):** Memoized O(n) chunked emitter strips comments, blank lines, and redundant whitespace while preserving ASI safety (`101,844 B` raw / `25,694 B` gz; `firstMs = 10.62`, `cachedMs = 0.0031`).
-- **Skip-write disk guards:** Byte-equals skip-write for `y7nt-preload-bundle.js` and SHA-256 skip-write (`skippedWrite`) in `preload-bundler.ts`.
+- **Skip-write & slimming optimizations:** Default/empty field omission (`_D.plugins`, `_PP`), tuple-derived `_RU`, prefix codec for non-`__rendererEntries` fields, template compaction, byte-equals skip-write for `y7nt-preload-bundle.js`, and SHA-256 skip-write (`skippedWrite`) in `preload-bundler.ts`.
 - **Expanded lightweight window guards:** `location.search`, `document.title`, `devtools://`, `image-viewer`, and `media-viewer` skip heavy injection; initial batch is deferred while `document.visibilityState === "hidden"` (`visibilitychange` fallback + `pagehide` cleanup); settled renderer promise chains are cleared.
 - **Real `setBackgroundThrottling` role evaluation:** Evaluates `setBackgroundThrottling(role !== "main" && role !== "chat")` dynamically on `dom-ready`/`did-navigate` (and on creation only when URL/title is non-empty), self-detaching navigation listeners once notified.
 - **Non-clipping `rendererCssBoost`:** Optional minimal CSS boost uses non-clipping `contain: style;` (replacing earlier `contain: layout style;` that could clip popovers/dropdowns).
@@ -113,4 +114,4 @@ These tips touch **zero QQ protocols** and keep risk minimal:
 2. **Keep `perfBoost: true`.** Lightweight/hidden windows defer or skip heavy injection, renderer plugins load in micro-batches, and secondary windows enable Chromium `setBackgroundThrottling(true)`.
 3. **Keep `autoThrottleSlowPlugins: true`.** Prevents misbehaving third-party UI plugins from stalling QQ's main thread.
 4. **Optional `rendererCssBoost` (default `false`).** Applies non-clipping `contain: style;` on `main`/`chat` windows only. Disable immediately if any theme layout shifts.
-5. **Run `y7nt doctor --profile <dir>` and `y7nt status --profile <dir>`.** Inspects active `securityProfile`, runtime snapshot freshness/stale PID, daemon status, plugin health, and redacted router reachability.
+5. **Run `y7nt doctor`, `y7nt status`, `y7nt logs`, and `y7nt plugin audit`:** Inspects real `<profile>/configs/` & `<profile>/logs/` paths (`data/` fallback), active `securityProfile`, runtime snapshot freshness/stale PID, daemon status, redacted boot logs, plugin compat/perf risks, and redacted router reachability.

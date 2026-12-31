@@ -5,9 +5,9 @@ Y7NT is structured as a **5-layer modular monorepo** with strict separation betw
 ```mermaid
 flowchart TD
     L4A["Layer 4: @y7nt/compat-liteloader-v4<br/>(LLQQNT v4 + Range/Zip/Slug Hardening + ipc_interceptor)"]
-    L4B["Layer 4: @y7nt/bot-milky<br/>(Milky v1.3.0: 32 Actions, Dedup Events, Hardened Webhooks)"]
-    L4C["Layer 4: Custom Y7NT Plugins"]
-    L3["Layer 3: Plugin Runtime, @y7nt/sdk, @y7nt/daemon & @y7nt/cli<br/>(Manifest vNext, ctx.effect, Router, HDRHistogram, status/plugin CLI)"]
+    L4B["Layer 4: @y7nt/bot-milky<br/>(Milky v1.3.0: 42 Actions, 12 Events, SSE/WS, Hardened Webhooks)"]
+    L4C["Layer 4: Custom Y7NT Plugins & examples/"]
+    L3["Layer 3: Plugin Runtime, @y7nt/sdk, @y7nt/daemon & @y7nt/cli<br/>(Manifest vNext, SSE/WS Router, HDRHistogram, config/logs/audit CLI)"]
     L2["Layer 2: Electron 40+ Host Arbiter<br/>(UnifiedPreloadRegistry, compat-ipc Zero-Wildcard Predicate, settings-ui-compact)"]
     L1["Layer 1: NTQQ Native Kernel Hook<br/>(dlopen Hook, WeakMap Relay, Multicast Hub, onSessionOffline Teardown)"]
     L0["Layer 0: Boot & Guard<br/>(BootstrapAdapter, Profile Isolation, QQEX Guard, BootLogger 2 MB Rotation)"]
@@ -28,8 +28,8 @@ flowchart TD
 | **Layer 0 — Boot & Guard** | `@y7nt/core` (`boot/`, `launcher/runtime-state.ts`) | `BootstrapAdapter`, profile isolation, `QQEX.exe` guard, updater watch, `BootLogger` (2,000-line cap, 2 MB `.1` rotation). |
 | **Layer 1 — Native Kernel Hook** | `@y7nt/core` (`native/`) | Pure-JS `process.dlopen` hook, HMR-safe `WeakMap` relay, ref-counted multicast hub, `AccountIsolateStore` (`writeGeneration` guard), `onSessionOffline` cache teardown. |
 | **Layer 2 — Electron 40+ Arbiter** | `@y7nt/core` (`electron/`, `launcher/`) | `UnifiedPreloadRegistry`, `LOCAL_SCHEME_PRIVILEGES` (`corsEnabled: true`), `compat-ipc` zero-wildcard `IpcPacketPredicate`, `settings-ui-compact`, lazy `y7nt://internal/settings-ui.js`, dynamic `setBackgroundThrottling`. |
-| **Layer 3 — Plugin Runtime, Daemon & CLI** | `@y7nt/sdk`, `@y7nt/core` (`runtime/`, `bridge/`), `@y7nt/daemon`, `@y7nt/cli` | Manifest vNext, `PluginContext`, `ctx.effect` LIFO teardown, windowed `HDRHistogram`, bounded `PluginWatchdog` (`maxPlugins = 256`), loopback Bearer router, UDS/Named-Pipe daemon, `init`/`doctor`/`status`/`plugin`/`link`/`unlink`/`migrate`/`launch`/`daemon`. |
-| **Layer 4 — Extensions & Protocols** | `@y7nt/compat-liteloader-v4`, `@y7nt/bot-milky` | Safe slug/zip/topology/Range-hardened LLQQNT v4 adapter and Milky v1.3.0 Bot plugin (32 actions, UIN→`uid` resolution, hardened webhooks). |
+| **Layer 3 — Plugin Runtime, Daemon & CLI** | `@y7nt/sdk`, `@y7nt/core` (`runtime/`, `bridge/`), `@y7nt/daemon`, `@y7nt/cli` | Manifest vNext (`__proto__`/`constructor`/`prototype` guards), `PluginContext`, `ctx.effect` LIFO teardown, windowed `HDRHistogram`, bounded `PluginWatchdog` (`maxPlugins = 256`), HTTP/SSE/WS loopback router (SHA-256 `timingSafeEqual`, `413` streaming limit, WS ping/pong), UDS/Named-Pipe daemon, `init`/`doctor`/`status`/`config`/`logs`/`plugin` (`audit`)/`link`/`unlink`/`migrate`/`launch`/`daemon`. |
+| **Layer 4 — Extensions & Protocols** | `@y7nt/compat-liteloader-v4`, `@y7nt/bot-milky`, `examples/` | Safe slug/zip/topology/Range-hardened LLQQNT v4 adapter, Milky v1.3.0 Bot plugin (**42 actions**, **12 events**, SSE `/event`, hardened WS/webhooks), and 3 runnable starter examples. |
 
 ## Layer 0 — Boot & Guard (`@y7nt/core/boot`)
 
@@ -66,7 +66,7 @@ Opt-in split-process architecture (`Y7NT_DAEMON=1` + `y7nt daemon start|status|s
 ## Layer 2 — Electron 40+ Host Arbiter
 
 - **`UnifiedPreloadRegistry`**: Tracks all host, QQNT, and plugin preload entries by stable ID and re-applies managed entries after any legacy `setPreloads()` call.
-- **Lazy Preload Bundle (`preload-bundle.ts`)**: Generates a **`10,384 B` (10.1 KB)** empty lazy preload bundle with zero sync XHR and zero `sendSync`, expanded lightweight window guards (`location.search`, `document.title`, `devtools://`, `image-viewer`, `media-viewer`), hidden-window batch deferral, and byte-equals / SHA-256 skip-write checks.
+- **Lazy Preload Bundle (`preload-bundle.ts`)**: Generates a slimmed **`9,870 B`** empty lazy preload bundle (**`20,229 B`** for 7 synthetic plugins) with zero sync XHR and zero `sendSync`, default/`_PP` omission, prefix codec for non-`__rendererEntries` fields, expanded lightweight window guards (`location.search`, `document.title`, `devtools://`, `image-viewer`, `media-viewer`), hidden-window batch deferral, and byte-equals / SHA-256 skip-write checks.
 - **Pre-Ready Scheme Merging**: Merges `local://` (with `corsEnabled: true`) and `y7nt://` (`bypassCSP`, CORS) privileges before Electron emits `ready`. `y7nt://internal/settings-ui.js` is served lazily via `lazyVirtualAssets` async `readFile` (dropping ~114 KB permanent heap pin).
 - **Zero-Wildcard `compat-ipc` & `IpcPacketPredicate`**: Targeted per-channel listeners replace permanent `"*"` observers in `safe` mode (auto-promoting/downgrading as listeners change). `IpcPacketPredicate` runs before `AsyncLocalStorage.run`, `Set`, `Date.now()`, `slice()`, and `Object.freeze()` across `wc.send`, `wc.emit`, and `session.emit`.
 - **Window Tracker & Dynamic Throttling**: O(1) `getById`/`getByWebContentsId` lookups without retaining destroyed handles. Evaluates `setBackgroundThrottling(role !== "main" && role !== "chat")` dynamically on `dom-ready`/`did-navigate`.
@@ -76,14 +76,15 @@ Opt-in split-process architecture (`Y7NT_DAEMON=1` + `y7nt daemon start|status|s
 
 - **Manifest vNext (`manifestVersion: 2`)**: Draft 2020-12 JSON Schema covering `engines`, `mode` (`gui` | `headless`), `platforms`, `entry`, `schemes`, `permissions`, `services` (`provides` / `required` / `optional`), and `configSchema`.
 - **`PluginContext` & `ctx.effect`**: Provides `paths`, `logger` (O(1) ring-buffered `LogStore`), `config` (async atomic `randomUUID()` temp-nonce writes), `services`, `electron`, `native`, `router`, `isolate(accountId, uid?)`, `effect(dispose)` (LIFO teardown), and `getMetrics()`.
-- **Single Local HTTP/WS Router**: Loopback-bound (`127.0.0.1`) Bearer-authenticated server under `/api/plugins/<id>` and `/ws/plugins/<id>` (disabled in `safe` mode).
+- **Single Local HTTP/SSE/WS Router**: Loopback-bound (`127.0.0.1`) Bearer-authenticated server (fixed 32-byte SHA-256 digest `crypto.timingSafeEqual`, streaming `413` body limit, `headersTimeout`/`requestTimeout`/`keepAliveTimeout`) under `/api/plugins/<id>` (incl. `sse()` / `SseConnection`) and `/ws/plugins/<id>` (RFC 6455 `ping`/`pong`/`onPong`/`bufferedAmount`/`readyState`; disabled in `safe` mode).
+- **Schema & Runtime Hygiene**: `manifest-validator.ts` and `settings-registry.ts` reject `__proto__`/`constructor`/`prototype` keys (schema depth cap `16`); `fiber-scope.ts` clears disposed parent refs; `preload-registry.ts` handles empty-string partitions; `scheme-registry.ts` skips caching when `maxEntries <= 0`.
 - **Profiler & Bounded Watchdog**: `perf_hooks.monitorEventLoopDelay` rolling `windowMs` (default `60 s`) `HDRHistogram` preserving `bootMax` + `resetWindow()`, slow-call auto-throttling (`5` consecutive calls `> 25 ms`, `30 s` cooldown), and `PluginWatchdog` capped at `maxPlugins = 256` with ring-buffered latency samples.
-- **Unified CLI (`@y7nt/cli`)**: `init`, `doctor --profile`, `status`, `plugin list|enable|disable|install|remove`, `link`/`unlink`, `migrate`, `launch --zero-disk`, and `daemon start|status|stop`.
+- **Unified CLI (`@y7nt/cli`)**: `init`, `doctor --profile`, `status`, `config`, `logs` (redacted), `plugin list|enable|disable|install|remove|audit`, `link`/`unlink`, `migrate`, `launch --zero-disk`, and `daemon start|status|stop` (resolving real `configs/` and `logs/` paths with `data/` fallback).
 
 ## Layer 4 — Extensions & Protocol Adapters
 
 - **`@y7nt/compat-liteloader-v4`**: Parses `manifest_version: 4` plugins with strict `isSafePluginSlug()`, deterministic semver duplicate resolution, dependency topology warnings, hardened zip extraction, `resolveRealPathWithAncestors()` containment, `local://` `Range` (`206`/`416`) / `HEAD` / extended media MIME support, `ShadowRoot.host` traversal in `vue-hook`, and clean-room `ipc_interceptor`.
-- **`@y7nt/bot-milky`**: Reference **Milky v1.3.0** Bot protocol plugin with 32 actions across 5 categories, 10 message segment types, 7 deduplicated events, UIN→`uid` resolution, and bounded retry/concurrency HTTP Webhooks.
+- **`@y7nt/bot-milky`**: Reference **Milky v1.3.0** Bot protocol plugin with **42 actions** across 5 categories, 10 message segment types, **12 deduplicated events**, SSE `/event`, WS ping/pong/backpressure, UIN→`uid` resolution, and bounded retry/concurrency HTTP Webhooks.
 
 ## Zero-Dependency Design
 

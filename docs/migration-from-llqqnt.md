@@ -26,14 +26,21 @@ Y7NT ships built-in CLI commands for migrating, inspecting, and managing LiteLoa
 # 1. Non-destructive migration (never modifies or deletes --from)
 y7nt migrate --from <old-llqqnt-dir> --to <y7nt-profile-dir> [--skip-redirect-pic] [--dry-run]
 
-# 2. Live diagnostics against a specific profile (runtime snapshot, daemon, plugins, redacted router probe)
+# 2. Live diagnostics against a specific profile (resolves configs/ & logs/, data/ fallback)
 y7nt doctor --profile <y7nt-profile-dir> [--qq-dir <dir>] [--json]
 
 # 3. Unified status snapshot (QQNT, launcher link, securityProfile, daemon/instances, router, plugin counts)
 y7nt status [--qq-dir <dir>] [--profile <y7nt-profile-dir>] [--json]
 
-# 4. Plugin lifecycle management (strict slug validation & Zip-Slip rejection)
+# 4. Inspect or update configs/y7nt-config.json (strict validation, warns on enabling bot)
+y7nt config list|get|set|reset [--profile <y7nt-profile-dir>] [--json]
+
+# 5. Inspect redacted tail of logs/y7nt-boot.log (strips Bearer/token/authorization patterns)
+y7nt logs [--profile <y7nt-profile-dir>] [--lines N] [--level INFO|WARN|ERROR] [--json]
+
+# 6. Plugin lifecycle management & read-only compatibility/perf audit
 y7nt plugin list [--profile <dir>] [--json]
+y7nt plugin audit [--profile <dir>] [--json]
 y7nt plugin enable <slug> [--profile <dir>] [--json]
 y7nt plugin disable <slug> [--profile <dir>] [--json]
 y7nt plugin install <path.zip|manifest.json|dir> [--profile <dir>] [--json]

@@ -491,7 +491,13 @@ describe("llqqnt-v4-parity/store-metadata-shell-and-hooks", () => {
         { peerId: 2 },
         { cmdName: "nodeIKernelSessionListener/onSessionInitComplete", payload: { uid: "u_safe_42" } },
       );
-      await new Promise((r) => setTimeout(r, 20));
+      const loginDeadline = Date.now() + 2000;
+      while (
+        hookEvents.filter((e) => e.type === "onLogin").length === 0 &&
+        Date.now() < loginDeadline
+      ) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
       assert.deepEqual(
         hookEvents.filter((e) => e.type === "onLogin"),
         [{ type: "onLogin", uid: "u_safe_42" }],
@@ -1239,5 +1245,171 @@ describe("llqqnt-v4-parity/wave2-security-install-cache-and-shadow", () => {
     assert.ok(Array.isArray(hostEl.__VUE__));
     assert.equal(hostEl.__VUE__.includes(fakeComp), true);
     assert.equal(hostEl.classes.has("vue-component"), true);
+  });
+});
+
+describe("llqqnt-v4-parity/wave5-perf-badge-and-electron-bridge", () => {
+  it("wires live slowCalls, consecutiveSlowCalls, throttled, and avgMs into settings plugin list and verifies role throttling + listener cleanup", async () => {
+    const profileDir = makeTempDir("y7nt-par-w5-");
+    const pluginsDir = join(profileDir, "plugins");
+    const dataDir = join(profileDir, "data");
+    mkdirSync(join(dataDir, "LiteLoader"), { recursive: true });
+    writeFileSync(
+      join(dataDir, "LiteLoader", "config.json"),
+      JSON.stringify({ enable_plugins: true, disabled_plugins: [], deleting_plugins: {} }),
+      "utf8",
+    );
+
+    // Plugin with deterministic slow hook (>25ms) to light up slowCalls badge & auto-throttle
+    writePlugin(
+      pluginsDir,
+      "slow-plugin",
+      {
+        manifest_version: 4,
+        type: "extension",
+        name: "Slow Plugin",
+        slug: "slow-plugin",
+        version: "1.0.0",
+        platform: ["win32", "linux", "darwin"],
+        injects: { main: "./main.js" },
+      },
+      {
+        "main.js": `
+          module.exports = {
+            onBrowserWindowCreated() {
+              const end = performance.now() + 30;
+              while (performance.now() < end) {}
+            },
+          };
+        `,
+      },
+    );
+
+    const mock = createMockElectron();
+    const throttleCalls = [];
+    const OrigWin = mock.electronModule.BrowserWindow;
+    class TrackingBrowserWindow extends OrigWin {
+      constructor(opts = {}) {
+        super(opts);
+        this._title = opts.title ?? "";
+        this.webContents.getTitle = () => this._title;
+        this.webContents.setBackgroundThrottling = (allowed) => {
+          throttleCalls.push({ id: this.id, url: this._url, title: this._title, allowed });
+        };
+      }
+    }
+    mock.electronModule.BrowserWindow = TrackingBrowserWindow;
+
+    const fakeCache = { electron: { exports: mock.electronModule } };
+    const fakeRequire = (id) => (id === "electron" ? fakeCache.electron.exports : require(id));
+    fakeRequire.resolve = (id) => (id === "electron" ? "electron" : require.resolve(id));
+    fakeRequire.cache = fakeCache;
+
+    const handle = startLiveLauncher({
+      process: {
+        execPath: "C:\\Program Files\\Tencent\\QQNT\\QQ.exe",
+        argv: ["QQ.exe"],
+        processType: "browser",
+      },
+      profileOverride: profileDir,
+      resourcesPath: profileDir,
+      securityProfile: "safe",
+      chainToQQ: false,
+      enableMilky: false,
+      requireFn: fakeRequire,
+    });
+
+    try {
+      await handle.ready;
+      const el = fakeRequire("electron");
+      const getState = mock.ipcHandlers.get("y7nt:settings:getState");
+
+      // Role classification checks for setBackgroundThrottling
+      const roleCases = [
+        { url: "app://./renderer/index.html#/main", title: "QQ", expectThrottle: false },
+        { url: "app://./renderer/index.html#/chat", title: "Chat", expectThrottle: false },
+        { url: "app://./renderer/index.html#/setting/common", title: "设置", expectThrottle: true },
+        { url: "app://./renderer/index.html#/tray-menu", title: "Tray", expectThrottle: true },
+        { url: "app://./renderer/index.html#/tray-notification", title: "Notification", expectThrottle: true },
+        { url: "about:blank", title: "", expectThrottle: true },
+        { url: "app://./renderer/popup.html", title: "tooltip", expectThrottle: true },
+      ];
+
+      let wins = [];
+      for (const tc of roleCases) {
+        const w = new el.BrowserWindow({ url: tc.url, title: tc.title });
+        wins.push(w);
+        const last = throttleCalls.filter((c) => c.id === w.id).at(-1);
+        assert.ok(last, `expected setBackgroundThrottling call for ${tc.url}`);
+        assert.equal(last.allowed, tc.expectThrottle, `role mismatch for ${tc.url} (${tc.title})`);
+        if (wins.length === 1) {
+          const warnState = getState({});
+          const warnEntry = warnState.plugins.find((p) => p.slug === "slow-plugin");
+          assert.ok(warnEntry, "slow-plugin must exist in settings plugin list");
+          assert.equal(warnEntry.slowCalls, 1);
+          assert.equal(warnEntry.consecutiveSlowCalls, 1);
+          assert.equal(warnEntry.throttled, false);
+          assert.ok(typeof warnEntry.avgMs === "number" && warnEntry.avgMs >= 25);
+        }
+      }
+
+      // After 5 consecutive slow calls the plugin transitions to throttled=true
+      const state = getState({});
+      const slowEntry = state.plugins.find((p) => p.slug === "slow-plugin");
+      assert.ok(slowEntry, "slow-plugin must exist in settings plugin list");
+      assert.equal(slowEntry.slowCalls, 5);
+      assert.equal(slowEntry.consecutiveSlowCalls, 5);
+      assert.equal(slowEntry.throttled, true);
+      assert.ok(typeof slowEntry.avgMs === "number" && slowEntry.avgMs >= 25);
+
+      // Verify listeners detach cleanly on destroyed
+      const mainWin = wins[0];
+      assert.ok(mainWin.webContents.listenerCount("dom-ready") >= 1);
+      assert.ok(mainWin.webContents.listenerCount("did-navigate") >= 1);
+      assert.ok(mainWin.webContents.listenerCount("destroyed") >= 1);
+      mainWin.close();
+      assert.equal(mainWin.webContents.listenerCount("dom-ready"), 0);
+      assert.equal(mainWin.webContents.listenerCount("did-navigate"), 0);
+      assert.equal(mainWin.webContents.listenerCount("destroyed"), 0);
+
+      // Settings window detaches electron-bridge nav listeners after navigating to #/setting
+      // (window-tracker retains its own dom-ready listener until destroyed)
+      const settingWin = wins[2];
+      const beforeDomReady = settingWin.webContents.listenerCount("dom-ready");
+      const beforeDidNav = settingWin.webContents.listenerCount("did-navigate");
+      assert.equal(beforeDomReady, 2);
+      assert.equal(beforeDidNav, 1);
+      settingWin.webContents.emit("dom-ready");
+      assert.equal(settingWin.webContents.listenerCount("dom-ready"), beforeDomReady - 1);
+      assert.equal(settingWin.webContents.listenerCount("did-navigate"), 0);
+      settingWin.close();
+      assert.equal(settingWin.webContents.listenerCount("dom-ready"), 0);
+      assert.equal(settingWin.webContents.listenerCount("did-navigate"), 0);
+      assert.equal(settingWin.webContents.listenerCount("destroyed"), 0);
+
+      // Blank window with empty URL & title defers throttling until navigation
+      const blankWin = new el.BrowserWindow({ url: "", title: "" });
+      assert.equal(throttleCalls.filter((c) => c.id === blankWin.id).length, 0);
+      blankWin._url = "app://./renderer/index.html#/chat";
+      blankWin.webContents.emit("did-navigate");
+      assert.equal(throttleCalls.filter((c) => c.id === blankWin.id).at(-1)?.allowed, false);
+      blankWin.close();
+
+      // Already-destroyed webContents must not attach leaked electron-bridge nav/destroyed listeners
+      // (window-tracker.ts registers its own dom-ready/destroyed listener outside electron-bridge)
+      const deadWin = new OrigWin({ url: "about:blank" });
+      deadWin._destroyed = true;
+      mock.electronModule.app.emit("browser-window-created", {}, deadWin);
+      assert.equal(deadWin.webContents.listenerCount("did-navigate"), 0);
+      assert.equal(deadWin.webContents.listenerCount("dom-ready"), 1);
+      assert.equal(deadWin.webContents.listenerCount("destroyed"), 1);
+
+      for (const w of wins) {
+        if (!w.isDestroyed()) w.close();
+      }
+    } finally {
+      await handle.dispose();
+      rmSync(profileDir, { recursive: true, force: true });
+    }
   });
 });

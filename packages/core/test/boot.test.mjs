@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -88,6 +88,62 @@ describe("boot/process-guard", () => {
     });
     assert.equal(viaFlag.activate, true);
     assert.equal(viaFlag.mode, "headless");
+
+    const viaFlagTrue = shouldActivateHost({
+      execPath: "/opt/QQ/qq",
+      argv: ["/opt/QQ/qq", "--y7nt-headless=true"],
+      processType: "browser",
+      env: { Y7NT_MODE: "gui" },
+    });
+    assert.equal(viaFlagTrue.mode, "headless");
+
+    const viaFlagFalse = shouldActivateHost({
+      execPath: "/opt/QQ/qq",
+      argv: ["/opt/QQ/qq", "--y7nt-headless=false"],
+      processType: "browser",
+      env: { Y7NT_MODE: "headless" },
+    });
+    assert.equal(viaFlagFalse.mode, "gui");
+  });
+
+  it("handles mixed-case qqex.exe, whitespace, POSIX qqex, and --loadapp edge args", () => {
+    for (const execPath of [
+      "C:\\Program Files\\Tencent\\QQNT\\QqEx.ExE",
+      "C:\\Program Files\\Tencent\\QQNT\\QQEX.exe   ",
+      "/opt/QQ/qqex",
+    ]) {
+      const res = shouldActivateHost({
+        execPath,
+        argv: [execPath],
+        processType: "browser",
+        env: {},
+      });
+      assert.equal(res.activate, false, `expected skip for ${execPath}`);
+    }
+
+    for (const argv of [
+      ["QQ.exe", '--loadapp="exAppDoc"'],
+      ["QQ.exe", "--loadapp='exAppMini'"],
+      ["QQ.exe", "  --loadapp=EXAPPDEBUG"],
+      ["QQ.exe", "--loadapp", "exAppDoc"],
+      ["QQ.exe", "--TYPE=RENDERER"],
+    ]) {
+      const res = shouldActivateHost({
+        execPath: "C:\\Program Files\\Tencent\\QQNT\\QQ.exe",
+        argv,
+        processType: "browser",
+        env: {},
+      });
+      assert.equal(res.activate, false, `expected skip for ${JSON.stringify(argv)}`);
+    }
+
+    const nonExApp = shouldActivateHost({
+      execPath: "C:\\Program Files\\Tencent\\QQNT\\QQ.exe",
+      argv: ["QQ.exe", "--loadapp=main"],
+      processType: "browser",
+      env: {},
+    });
+    assert.equal(nonExApp.activate, true);
   });
 });
 
@@ -126,6 +182,49 @@ describe("boot/profile", () => {
     assert.equal(profile.source, "default");
     assert.equal(profile.root, resolve(fallback));
   });
+
+  it("ignores empty or whitespace-only override, env vars, and defaultRoot", () => {
+    const fallback = join(tmpdir(), "ws-fallback-root");
+    const fromDefault = resolveProfile({
+      overrideRoot: "   ",
+      env: { Y7NT_PROFILE: "  ", LITELOADERQQNT_PROFILE: "" },
+      defaultRoot: fallback,
+    });
+    assert.equal(fromDefault.source, "default");
+    assert.equal(fromDefault.root, resolve(fallback));
+
+    const fromEmptyDefault = resolveProfile({
+      overrideRoot: "",
+      env: { Y7NT_PROFILE: "", LITELOADERQQNT_PROFILE: "   " },
+      defaultRoot: "   ",
+    });
+    assert.equal(fromEmptyDefault.source, "default");
+    assert.notEqual(fromEmptyDefault.root, resolve(""));
+  });
+
+  it("derives subpaths cleanly for symlinked profile roots", () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "y7nt-prof-sym-"));
+    try {
+      const target = join(tempDir, "real-profile");
+      const link = join(tempDir, "linked-profile");
+      mkdirSync(target, { recursive: true });
+      let linked = false;
+      try {
+        symlinkSync(target, link, process.platform === "win32" ? "junction" : "dir");
+        linked = true;
+      } catch {
+        // OS may disallow symlinks/junctions
+      }
+      if (!linked) return;
+      const profile = resolveProfile({ overrideRoot: link });
+      assert.equal(profile.source, "override");
+      assert.equal(profile.root, resolve(link));
+      assert.equal(profile.plugins, join(resolve(link), "plugins"));
+      assert.equal(profile.configs, join(resolve(link), "configs"));
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("boot/bootstrap-adapter", () => {
@@ -160,6 +259,13 @@ describe("boot/bootstrap-adapter", () => {
       );
       const active = adapter.inspect({ versionAppDir: tempDir });
       assert.equal(active.state, "active");
+
+      // Empty/whitespace versionAppDir falls back to appResourcesDir
+      const fallback = adapter.inspect({ versionAppDir: "   ", appResourcesDir: tempDir });
+      assert.equal(fallback.state, "active");
+
+      const empty = adapter.inspect({ versionAppDir: "  ", appResourcesDir: "" });
+      assert.equal(empty.state, "unknown");
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }
@@ -217,8 +323,41 @@ describe("boot/updater-watch", () => {
       const initial = compareVersionsConfig(undefined, snap);
       assert.equal(initial.updateStaged, true);
       assert.equal(initial.changed, false);
+      assert.equal(readVersionsConfig("   "), undefined);
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }
+  });
+
+  it("handles UTF-8 BOM, trimmed error versions, rollback without prevVersion swap, and malformed JSON", () => {
+    const bomParsed = parseVersionsConfig(
+      "\uFEFF" +
+        JSON.stringify({
+          baseVersion: "   ",
+          curVersion: "9.9.34-52000",
+          prevVersion: "9.9.33-51728",
+          onErrorVersions: [" 9.9.32-50000 ", "", "   "],
+        }),
+    );
+    assert.equal(bomParsed.baseVersion, undefined);
+    assert.deepEqual(bomParsed.onErrorVersions, ["9.9.32-50000"]);
+
+    // Rollback where current.prevVersion is omitted
+    const rolledBackOmitted = compareVersionsConfig(bomParsed, {
+      curVersion: "9.9.33-51728",
+    });
+    assert.equal(rolledBackOmitted.changed, true);
+    assert.ok(rolledBackOmitted.notices.some((n) => n.kind === "rollback-detected"));
+
+    // Rollback where current.prevVersion equals previous.curVersion
+    const rolledBackSwapped = compareVersionsConfig(bomParsed, {
+      curVersion: "9.9.33-51728",
+      prevVersion: "9.9.34-52000",
+    });
+    assert.equal(rolledBackSwapped.changed, true);
+    assert.ok(rolledBackSwapped.notices.some((n) => n.kind === "rollback-detected"));
+
+    // Domain error wrap for malformed JSON
+    assert.throws(() => parseVersionsConfig("{not-json"), /Invalid versions\/config\.json:/);
   });
 });

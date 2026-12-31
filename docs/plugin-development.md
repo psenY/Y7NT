@@ -44,7 +44,7 @@ Every Y7NT plugin declares a Manifest vNext descriptor (`manifestVersion: 2`):
 }
 ```
 
-The full Draft 2020-12 JSON Schema is exported from `@y7nt/sdk/schema` as `MANIFEST_VNEXT_JSON_SCHEMA`.
+The full Draft 2020-12 JSON Schema is exported from `@y7nt/sdk/schema` as `MANIFEST_VNEXT_JSON_SCHEMA`. At runtime, `manifest-validator.ts` also rejects prototype-pollution keys (`__proto__`, `constructor`, `prototype`) in `configSchema` and nested `properties` (max nesting depth `16`).
 
 ### Safe Slug & ID Rules
 
@@ -63,7 +63,7 @@ Understand which host capabilities are active under each profile so your plugin 
 | GUI / Electron preload / `local://` / `y7nt://` | Available | Available |
 | `ctx.electron.ipc` (targeted per-channel) | Available | Available |
 | `process.dlopen` / `wrapper.node` (`ctx.native`) | **Disabled** | Available |
-| Local HTTP/WS router (`ctx.router`) | **Disabled (0 TCP ports)** | Available (`127.0.0.1`, Bearer auth) |
+| Local HTTP/SSE/WS router (`ctx.router`) | **Disabled (0 TCP ports)** | Available (`127.0.0.1`, Bearer auth, optional `sse?`) |
 | `@y7nt/bot-milky` / `@y7nt/daemon` bridge | **Not mounted / skipped** | Available when enabled |
 
 GUI extensions should work without touching `ctx.native` or `ctx.router`. Bot plugins should declare `mode: ["headless"]` (or instruct users to enable `securityProfile: "bot"`).
@@ -209,6 +209,16 @@ test("plugin unsubscribes cleanly on unload", async () => {
   assert.equal(bundle.ctx.native.hub.getSubscriberCount(), 0);
 });
 ```
+
+## 9. Runnable Starter Examples
+
+Explore the 3 zero-dependency MIT starter projects under [`examples/`](../examples/README.md):
+
+- [`examples/hello-gui-plugin`](../examples/hello-gui-plugin/README.md) — `safe`-mode GUI plugin (`ctx.effect`, async preload, theme-aware renderer)
+- [`examples/echo-bot-milky`](../examples/echo-bot-milky/README.md) — Node 22+ Milky v1.3.0 client supporting WebSocket and SSE `/event`
+- [`examples/native-event-plugin`](../examples/native-event-plugin/README.md) — `bot`-mode kernel subscriber + `AccountIsolateStore` + custom router endpoint
+
+Verify all examples locally with `npm run test:examples`.
 
 ## Best Practices
 

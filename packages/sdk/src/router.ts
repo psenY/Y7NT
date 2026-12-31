@@ -1,5 +1,5 @@
 /**
- * Namespaced HTTP and WebSocket plugin router contracts.
+ * Namespaced HTTP, SSE, and WebSocket plugin router contracts.
  * Hosted on a single local server (default 127.0.0.1 + Bearer auth for
  * privileged routes) so plugins never fight over ports or expose LAN sockets.
  */
@@ -68,10 +68,28 @@ export interface WsConnection {
 
 export type WsHandler = (conn: WsConnection) => void | Promise<void>;
 
+export interface SseConnection {
+  readonly id: string;
+  readonly path: string;
+  readonly query: Record<string, string | string[]>;
+  readonly headers: Record<string, string | string[] | undefined>;
+  readonly authenticated: boolean;
+  readonly closed: boolean;
+  readonly bufferedAmount: number;
+  send(event: string, data: unknown, id?: string): boolean;
+  comment(text?: string): boolean;
+  close(): void;
+  onClose(handler: () => void): EffectDisposer;
+}
+
+export type SseHandler = (conn: SseConnection) => void | Promise<void>;
+
 export interface RouteOptions {
   /** Whether host Bearer authentication is required (default: true). */
   auth?: boolean;
 }
+
+export interface SseRouteOptions extends RouteOptions {}
 
 export interface PluginRouter {
   /** Base URL path mounted for authenticated plugin APIs (`/api/plugins/<id>`). */
@@ -92,6 +110,9 @@ export interface PluginRouter {
     handler: RouteHandler,
     options?: RouteOptions,
   ): EffectDisposer;
+
+  /** Registers an SSE (`text/event-stream`) GET route under this plugin's namespace when supported. */
+  sse?(path: string, handler: SseHandler, options?: SseRouteOptions): EffectDisposer;
 
   /** Registers a WebSocket handler under this plugin's namespace. */
   ws(path: string, handler: WsHandler, options?: RouteOptions): EffectDisposer;

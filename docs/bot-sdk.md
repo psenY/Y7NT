@@ -6,11 +6,12 @@ Y7NT treats Bots as **first-class plugins** running on the same native kernel hu
 
 ## Mount Paths & Authentication
 
-All routes are mounted on the host's single loopback HTTP/WS server (`127.0.0.1`) with host-managed **Bearer token authentication** (`auth: true`):
+All routes are mounted on the host's single loopback HTTP/SSE/WS server (`127.0.0.1`) with host-managed **Bearer token authentication** (`auth: true`, verified via fixed 32-byte SHA-256 digest `crypto.timingSafeEqual`):
 
 - **HTTP Actions:** `POST /api/plugins/bot-milky/api/:action` (also accepts `GET`)
 - **Action Discovery:** `GET /api/plugins/bot-milky/actions`
-- **WebSocket Events:** `WS /ws/plugins/bot-milky/event`
+- **SSE Events:** `GET /api/plugins/bot-milky/event` (`text/event-stream; charset=utf-8`, Bearer header or `?token=`)
+- **WebSocket Events:** `WS /ws/plugins/bot-milky/event` (hardened optional `ping()`/`onPong()` keepalive & `bufferedAmount` backpressure)
 
 Every HTTP response uses the standard Milky envelope:
 
@@ -31,17 +32,17 @@ or on error (with matching HTTP status code and typed `MilkyError` `retcode`):
 | Native kernel service/method unavailable | `501` | `-501` |
 | Account not logged in | `503` | `-503` |
 
-## Action Categories (Milky v1.3.0 — 32 Actions)
+## Action Categories (Milky v1.3.0 — 42 Actions)
 
 | Category | Implemented Actions |
 | --- | --- |
 | **`system`** (2) | `get_login_info`, `get_impl_info` |
-| **`message`** (7) | `send_private_message`, `send_group_message`, `get_message`, `get_history_messages` *(new)*, `mark_message_as_read` *(new)*, `recall_private_message`, `recall_group_message` |
-| **`friend`** (6) | `get_friend_list`, `get_friend_info`, `send_friend_nudge`, `accept_friend_request`, `reject_friend_request`, `delete_friend` *(new)* |
-| **`group`** (12) | `get_group_list`, `get_group_info`, `get_group_member_list`, `get_group_member_info`, `set_group_name`, `set_group_member_card`, `set_group_member_mute`, `set_group_whole_mute` *(new)*, `set_group_member_admin` *(new)*, `kick_group_member` *(new)*, `quit_group`, `send_group_nudge` |
-| **`file`** (5) | `upload_group_file`, `get_group_files`, `get_group_file_download_url`, `delete_group_file`, `create_group_file_folder` |
+| **`message`** (9) | `send_private_message`, `send_group_message`, `get_message`, `get_history_messages`, `mark_message_as_read`, `get_forwarded_messages` *(w4)*, `get_resource_temp_url` *(w4)*, `recall_private_message`, `recall_group_message` |
+| **`friend`** (8) | `get_friend_list`, `get_friend_info`, `send_friend_nudge`, `get_user_profile` *(w4)*, `get_friend_requests` *(w4)*, `accept_friend_request`, `reject_friend_request`, `delete_friend` |
+| **`group`** (15) | `get_group_list`, `get_group_info`, `get_group_member_list`, `get_group_member_info`, `set_group_name`, `set_group_member_card`, `set_group_member_mute`, `set_group_whole_mute`, `set_group_member_admin`, `kick_group_member`, `quit_group`, `set_group_member_special_title` *(w4)*, `get_group_announcements` *(w4)*, `send_group_announcement` *(w4)*, `send_group_nudge` |
+| **`file`** (8) | `upload_group_file`, `get_group_files`, `get_group_file_download_url`, `delete_group_file`, `create_group_file_folder`, `rename_group_file_folder` *(w4)*, `delete_group_file_folder` *(w4)*, `move_group_file` *(w4)* |
 
-All 6 actions marked *(new)* return typed `MilkyError(-501, 501)` cleanly if the underlying QQNT `wrapper.node` build lacks the corresponding native method.
+All 10 actions added in Wave 4 *(w4)* — as well as earlier optional actions — return typed `MilkyError(-501, 501)` cleanly if the underlying QQNT `wrapper.node` build lacks the corresponding native method, `-400` on invalid params, and `-503` when not logged in. `accept_friend_request` supports optional `is_filtered`, and `get_login_info` safely falls back `nickname` to `""`.
 
 ### Action Hardening & Fidelity Notes
 
@@ -59,7 +60,7 @@ Pure bidirectional mappers (`milkySegmentsToNtqqElements` / `ntqqElementsToMilky
 
 Media segments (`image`, `record`, `video`, `file`) preserve an optional in-process `buffer?: Uint8Array` reference without cloning.
 
-## Events
+## Events (12 Event Types) & Transports
 
 Subscribed through `ctx.native.hub` (ref-counted, auto-unsubscribed on unload via `ctx.effect`):
 
@@ -72,11 +73,20 @@ Subscribed through `ctx.native.hub` (ref-counted, auto-unsubscribed on unload vi
 | `group_member_increase` | `GroupService:onGroupMemberIncrease` |
 | `group_member_decrease` | `GroupService:onGroupMemberDecrease` |
 | `group_nudge` | `MsgService:onGroupNudge`, `GroupService:onGroupNudge` |
+| `bot_offline` *(w4)* | `Msg`/`Session`/`Login:onKickedOffLine`, `Msg`/`Session:onBotOffline` |
+| `group_admin_change` *(w4)* | `GroupService:onGroupAdminChange` |
+| `group_mute` *(w4)* | `GroupService:onGroupMute`, `onMemberShutUp`, `onShutUp` |
+| `group_whole_mute` *(w4)* | `GroupService:onGroupWholeMute`, `onGroupAllShutUp`, `onGroupShutUp` |
+| `group_name_change` *(w4)* | `GroupService:onGroupNameChange`, `onGroupDetailInfoChange` |
 
-Event pipeline hardening:
+Event pipeline & transport hardening:
+- **SSE `/event` stream:** Uses optional `ctx.router.sse("/event", ..., { auth: true })` (from `@y7nt/sdk` `SseConnection` / `SseRouteOptions`) with streaming `GET /event` fallback. Broadcasts `event: <event_type>\ndata: <json>\n\n`, sends `: ping\n\n` keepalives on an unref'd timer cleaned up on disconnect/`ctx.effect`, and drops slow consumers above `1 MiB` (`writableLength`/`bufferedAmount`).
+- **WS transport hardening:** Feature-detects optional `ping()`/`onPong()` keepalive (unref'd timer, pong timeout closes `1001`), checks `readyState`, and closes slow consumers above `4 MiB` (`bufferedAmount`, code `1008`).
 - Filters `MsgService:onRecvSysMsg` and `GroupService:onGroupNotifiesUpdated` by notification type and status.
 - Bounded TTL deduplication in `events.ts` suppresses duplicate `message_recall`, `group_nudge`, and `friend_request` emissions.
 - Catches rejected `emit()` promises and logs missing `currentAccount` cleanly instead of dropping events silently.
+
+See [examples/echo-bot-milky](../examples/echo-bot-milky/README.md) for a runnable Node 22+ client supporting both WebSocket and SSE.
 
 Each event is wrapped in:
 

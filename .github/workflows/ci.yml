@@ -33,6 +33,9 @@ jobs:
       - name: Test
         run: npm test
 
+      - name: Test examples
+        run: npm run test:examples
+
       - name: Compliance audit
         run: npm run audit:compliance
 

@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { statSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -156,6 +156,40 @@ describe("@y7nt/sdk schema and testing mocks", () => {
     off2();
     off3();
     assert.equal(bundle.ctx.native.hub.getSubscriberCount("Msg"), 0);
+    await bundle.disposeAll();
+  });
+
+  it("exports SseConnection, SseRouteOptions, and optional PluginRouter.sse? contract", async () => {
+    const dts = readFileSync(join(SDK_DIST, "index.d.ts"), "utf8");
+    const routerDts = dts.includes("interface SseConnection")
+      ? dts
+      : readFileSync(join(SDK_DIST, "router.d.ts"), "utf8");
+    assert.match(routerDts, /export interface SseConnection\b/);
+    assert.match(routerDts, /export interface SseRouteOptions extends RouteOptions\b/);
+    for (const member of [
+      "readonly id: string;",
+      "readonly path: string;",
+      "readonly query: Record<string, string | string[]>;",
+      "readonly headers: Record<string, string | string[] | undefined>;",
+      "readonly authenticated: boolean;",
+      "readonly closed: boolean;",
+      "readonly bufferedAmount: number;",
+      "send(event: string, data: unknown, id?: string): boolean;",
+      "comment(text?: string): boolean;",
+      "close(): void;",
+      "onClose(handler: () => void): EffectDisposer;",
+    ]) {
+      assert.ok(routerDts.includes(member), `Missing SseConnection member: ${member}`);
+    }
+    assert.match(
+      routerDts,
+      /sse\?\(path: string, handler: SseHandler, options\?: SseRouteOptions\): EffectDisposer;/,
+    );
+
+    // Mock router remains valid without implementing optional sse()
+    const bundle = createMockPluginContext({ manifest: { id: "sse-contract-test" } });
+    assert.equal(typeof bundle.ctx.router.get, "function");
+    assert.equal(bundle.ctx.router.sse, undefined);
     await bundle.disposeAll();
   });
 });

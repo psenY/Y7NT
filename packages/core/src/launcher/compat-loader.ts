@@ -42,7 +42,7 @@ import {
   formatErrorDetail,
   loadUserConfig,
   readJsonFile,
-  saveUserConfig,
+  saveUserConfigAsync,
   Y7NT_VERSION,
   type BootLogger,
   type RuntimeStateController,
@@ -240,7 +240,15 @@ function safeRemoveJailedDir(targetPath: string, jailRoot: string): boolean {
   if (!targetPath || !jailRoot) return false;
   const resolvedTarget = resolve(targetPath);
   const resolvedRoot = resolve(jailRoot);
-  if (resolvedTarget.toLowerCase() === resolvedRoot.toLowerCase()) return false;
+  const isWin = process.platform === "win32";
+  const cmpTarget = isWin ? resolvedTarget.toLowerCase() : resolvedTarget;
+  const cmpRoot = isWin ? resolvedRoot.toLowerCase() : resolvedRoot;
+  if (cmpTarget === cmpRoot) return false;
+  const realTarget = resolveRealPathWithAncestors(resolvedTarget);
+  const realRoot = resolveRealPathWithAncestors(resolvedRoot);
+  const cmpRealTarget = isWin ? realTarget.toLowerCase() : realTarget;
+  const cmpRealRoot = isWin ? realRoot.toLowerCase() : realRoot;
+  if (cmpRealTarget === cmpRealRoot) return false;
   if (!isPathWithinRoots(resolvedTarget, [resolvedRoot])) return false;
   if (!existsSync(resolvedTarget)) return true;
   rmSync(resolvedTarget, { recursive: true, force: true });
@@ -1515,7 +1523,7 @@ export function installCompatLoaderBridge(
     return resolvedTarget;
   };
 
-  const buildSettingsPluginList = () => {
+  const buildSettingsPluginList = (perfSnapshot?: PerfSnapshot | null) => {
     const liveCfg = readJsonFile<LiteLoaderConfigFile>(llConfigPath, {
       enable_plugins: true,
       disabled_plugins: [],
@@ -1528,6 +1536,14 @@ export function installCompatLoaderBridge(
       liveCfg.deleting_plugins && typeof liveCfg.deleting_plugins === "object"
         ? liveCfg.deleting_plugins
         : {};
+    const perfBySlug = new Map<string, PerfSnapshot["plugins"][number]>();
+    if (perfSnapshot && Array.isArray(perfSnapshot.plugins)) {
+      for (const stat of perfSnapshot.plugins) {
+        if (!stat || typeof stat !== "object") continue;
+        const key = stat.slug || stat.pluginId;
+        if (key) perfBySlug.set(key, stat);
+      }
+    }
     const list: Array<Record<string, unknown>> = [];
     let hasIpcShimEntry = false;
 
@@ -1547,6 +1563,7 @@ export function installCompatLoaderBridge(
           thumbUrl = pathToLocalUrl(candidateThumb);
         }
       }
+      const perfStat = perfBySlug.get(rec.manifest.slug);
       list.push({
         slug: rec.manifest.slug,
         name: rec.manifest.name,
@@ -1566,6 +1583,14 @@ export function installCompatLoaderBridge(
         ...(rec.manifest.repository ? { repository: rec.manifest.repository } : {}),
         ...(rec.manifest.dependencies ? { dependencies: rec.manifest.dependencies } : {}),
         ...(thumbUrl ? { thumb: thumbUrl } : {}),
+        ...(perfStat
+          ? {
+              slowCalls: perfStat.slowCalls,
+              consecutiveSlowCalls: perfStat.consecutiveSlowCalls,
+              throttled: perfStat.throttled,
+              avgMs: perfStat.avgMs,
+            }
+          : {}),
       });
     }
 
@@ -1630,7 +1655,15 @@ export function installCompatLoaderBridge(
       if (!existsSync(manifestPath)) {
         return { ok: false, error: "manifest.json not found" };
       }
-      const rawManifest: unknown = JSON.parse(readFileSync(manifestPath, "utf8"));
+      let rawManifest: unknown;
+      try {
+        rawManifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+      } catch (err) {
+        return {
+          ok: false,
+          error: `Invalid manifest.json (${manifestPath}): ${err instanceof Error ? err.message : String(err)}`,
+        };
+      }
       const manifest = options.parseManifestV4
         ? options.parseManifestV4(rawManifest, manifestPath)
         : validateManifestV4ForInstall(rawManifest, manifestPath);
@@ -1852,7 +1885,8 @@ export function installCompatLoaderBridge(
 
     // NOTE: `y7nt:settings:getState` MUST NEVER include the raw Bearer token.
     addHandle("y7nt:settings:getState", () => {
-      const { enablePlugins: liveEnable, plugins } = buildSettingsPluginList();
+      const perfSnapshot = options.getPerfSnapshot?.() ?? null;
+      const { enablePlugins: liveEnable, plugins } = buildSettingsPluginList(perfSnapshot);
       const flags = runtimeState.getFlags();
       const snapshot = runtimeState.getSnapshot();
       const milky = getMilkyStatus();
@@ -1865,7 +1899,7 @@ export function installCompatLoaderBridge(
         autoThrottleSlowPlugins: activeConfig.autoThrottleSlowPlugins,
         rendererCssBoost: activeConfig.rendererCssBoost,
         config: { ...activeConfig },
-        perf: options.getPerfSnapshot?.() ?? null,
+        perf: perfSnapshot,
         versions: {
           y7nt: Y7NT_VERSION,
           qqnt: qqVersion,
@@ -1896,10 +1930,10 @@ export function installCompatLoaderBridge(
         plugins,
       };
     });
-    addHandle("y7nt:settings:updateConfig", (_ev, patch) => {
+    addHandle("y7nt:settings:updateConfig", async (_ev, patch) => {
       try {
         const prev = currentUserConfig;
-        const next = saveUserConfig(userConfigPath, patch);
+        const next = await saveUserConfigAsync(userConfigPath, patch);
         currentUserConfig = next;
         options.onUserConfigUpdated?.(next);
         const restartRequired =

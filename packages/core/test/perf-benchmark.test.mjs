@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import vm from "node:vm";
+import zlib from "node:zlib";
 import { build as esbuildBuild } from "esbuild";
 
 const electronEntrySpec = process.env.Y7NT_ELECTRON_MODULE
@@ -15,7 +16,8 @@ const runtimeEntrySpec = process.env.Y7NT_RUNTIME_BUNDLE
   ? pathToFileURL(process.env.Y7NT_RUNTIME_BUNDLE).href
   : new URL("../dist/runtime/index.mjs", import.meta.url).href;
 
-const { createIpcBus, createWindowTracker, writePreloadBundle } = await import(electronEntrySpec);
+const { createIpcBus, createWindowTracker, serializeSettingsUiSource, writePreloadBundle } =
+  await import(electronEntrySpec);
 const { LogStore, PluginWatchdog } = await import(runtimeEntrySpec);
 
 const compatIpcSourcePath = fileURLToPath(
@@ -740,5 +742,32 @@ describe("perf/bounded-structures-and-warm-boot", () => {
     for (const fn of [...(hiddenEnv.docListeners.get("visibilitychange") || [])]) fn({});
     assert.equal(hiddenEnv.injected.filter((el) => el.src === "local:///p1.js").length, 1);
     assert.equal(hiddenEnv.docListeners.get("visibilitychange")?.size ?? 0, 0);
+  });
+
+  it("serializeSettingsUiSource() stays < 90 KB raw, < 23 KB gz, < 50 ms cold, < 1 ms cached, and parses cleanly", () => {
+    const t0 = performance.now();
+    const s1 = serializeSettingsUiSource();
+    const coldMs = performance.now() - t0;
+
+    const t1 = performance.now();
+    const s2 = serializeSettingsUiSource();
+    const cachedMs = performance.now() - t1;
+
+    const rawBytes = Buffer.byteLength(s1, "utf8");
+    const gzBytes = zlib.gzipSync(Buffer.from(s1, "utf8")).byteLength;
+
+    console.log(
+      `[bench] settings-ui compaction: ${rawBytes} B raw / ${gzBytes} B gz (cold ${coldMs.toFixed(2)} ms, cached ${cachedMs.toFixed(4)} ms)`,
+    );
+
+    assert.equal(s1, s2);
+    assert.ok(rawBytes < 90 * 1024, `Expected < 90 KB raw, got ${rawBytes} B`);
+    assert.ok(gzBytes < 23 * 1024, `Expected < 23 KB gz, got ${gzBytes} B`);
+    assert.ok(coldMs < 50, `Expected cold compaction < 50 ms, got ${coldMs.toFixed(2)} ms`);
+    assert.ok(cachedMs < 1, `Expected cached lookup < 1 ms, got ${cachedMs.toFixed(4)} ms`);
+    assert.doesNotThrow(() => new Function(s1));
+    assert.equal(/XMLHttpRequest/.test(s1), false);
+    assert.equal(/\.sendSync\s*\(/.test(s1), false);
+    assert.equal(/\bsetInterval\s*\(/.test(s1), false);
   });
 });

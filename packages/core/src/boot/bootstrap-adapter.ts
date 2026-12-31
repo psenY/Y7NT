@@ -7,7 +7,7 @@
  * signature/anti-cheat bypasses.
  */
 
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
 export type BootstrapState =
@@ -67,7 +67,9 @@ export class AppLauncherBootstrapAdapter implements BootstrapAdapter {
   }
 
   inspect(input: BootstrapInspectInput = {}): BootstrapStatus {
-    const baseDir = input.versionAppDir ?? input.appResourcesDir;
+    const versionAppDir = input.versionAppDir?.trim();
+    const appResourcesDir = input.appResourcesDir?.trim();
+    const baseDir = versionAppDir || appResourcesDir;
     if (!baseDir) {
       return {
         adapterId: this.id,
@@ -79,24 +81,23 @@ export class AppLauncherBootstrapAdapter implements BootstrapAdapter {
     }
 
     const entryPath = join(baseDir, "app_launcher", "index.js");
-    if (!existsSync(entryPath)) {
-      return {
-        adapterId: this.id,
-        state: "missing",
-        readOnly: true,
-        entryPath,
-        summary: "app_launcher/index.js was not found.",
-        notes: [
-          "Verify the provided path points to QQNT resources/app.",
-          "Y7NT does not patch binaries or auto-modify signed host files.",
-        ],
-      };
-    }
-
     let content = "";
     try {
       content = readFileSync(entryPath, "utf8");
     } catch (err) {
+      if ((err as NodeJS.ErrnoException | undefined)?.code === "ENOENT") {
+        return {
+          adapterId: this.id,
+          state: "missing",
+          readOnly: true,
+          entryPath,
+          summary: "app_launcher/index.js was not found.",
+          notes: [
+            "Verify the provided path points to QQNT resources/app.",
+            "Y7NT does not patch binaries or auto-modify signed host files.",
+          ],
+        };
+      }
       return {
         adapterId: this.id,
         state: "unknown",
