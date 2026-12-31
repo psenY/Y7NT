@@ -9,6 +9,8 @@ import type {
   MilkyEventEnvelope,
   MilkyEventType,
   MilkyFriendEntity,
+  MilkyFriendRequestEntity,
+  MilkyGroupAnnouncementEntity,
   MilkyGroupEntity,
   MilkyGroupFileEntity,
   MilkyGroupFolderEntity,
@@ -16,6 +18,7 @@ import type {
   MilkyIncomingMessage,
   MilkyMessageScene,
   MilkyMessageSegment,
+  MilkyUserProfileEntity,
 } from "./types";
 
 /** Loose structural view of an NTQQ MsgElement. */
@@ -569,6 +572,72 @@ export function ntqqGroupMemberToMilky(
   };
 }
 
+export function ntqqUserProfileToMilky(
+  raw: Record<string, unknown>,
+): MilkyUserProfileEntity {
+  const sexRaw = raw.sex;
+  const sex: MilkyUserProfileEntity["sex"] =
+    sexRaw === 1 || sexRaw === "male"
+      ? "male"
+      : sexRaw === 2 || sexRaw === "female"
+        ? "female"
+        : "unknown";
+  return {
+    nickname: String(raw.nick ?? raw.nickname ?? ""),
+    qid: String(raw.qid ?? ""),
+    age: toSafePositiveNumber(raw.age, 0),
+    sex,
+    remark: String(raw.remark ?? ""),
+    bio: String(raw.bio ?? raw.longNick ?? raw.signature ?? ""),
+    level: toSafePositiveNumber(raw.level ?? raw.qqLevel, 0),
+    country: String(raw.country ?? ""),
+    city: String(raw.city ?? ""),
+    school: String(raw.school ?? ""),
+  };
+}
+
+export function ntqqFriendRequestToMilky(
+  raw: Record<string, unknown>,
+): MilkyFriendRequestEntity {
+  const stateRaw = raw.state ?? raw.reqType ?? raw.status;
+  let state: MilkyFriendRequestEntity["state"] = "pending";
+  if (stateRaw === "accepted" || stateRaw === 1 || stateRaw === 2) {
+    state = "accepted";
+  } else if (stateRaw === "rejected" || stateRaw === 3) {
+    state = "rejected";
+  }
+  return {
+    time: toSafePositiveNumber(raw.time ?? raw.reqTime, 0),
+    initiator_id: toSafePositiveNumber(raw.initiator_id ?? raw.friendUin ?? raw.uin, 0),
+    initiator_uid: String(raw.initiator_uid ?? raw.friendUid ?? raw.uid ?? ""),
+    target_user_id: toSafePositiveNumber(raw.target_user_id ?? raw.targetUin, 0),
+    state,
+    comment: String(raw.comment ?? raw.extWords ?? ""),
+    via: String(raw.via ?? raw.reqSubType ?? ""),
+    is_filtered: Boolean(raw.is_filtered ?? raw.isDoubt ?? raw.doubt),
+  };
+}
+
+export function ntqqGroupAnnouncementToMilky(
+  raw: Record<string, unknown>,
+  fallbackGroupId = 0,
+): MilkyGroupAnnouncementEntity {
+  const imageUrl =
+    typeof raw.image_url === "string"
+      ? raw.image_url
+      : typeof raw.picUrl === "string"
+        ? raw.picUrl
+        : undefined;
+  return {
+    group_id: toSafePositiveNumber(raw.group_id ?? raw.groupCode, fallbackGroupId),
+    announcement_id: String(raw.announcement_id ?? raw.feedsId ?? raw.id ?? ""),
+    user_id: toSafePositiveNumber(raw.user_id ?? raw.senderUin ?? raw.uin, 0),
+    time: toSafePositiveNumber(raw.time ?? raw.publishTime, 0),
+    content: String(raw.content ?? raw.text ?? ""),
+    ...(imageUrl ? { image_url: imageUrl } : {}),
+  };
+}
+
 function wrapEvent<TType extends MilkyEventType>(
   eventType: TType,
   selfId: number,
@@ -763,6 +832,147 @@ export function ntqqEventToMilkyEvents(
           : {}),
       }),
     );
+    return events;
+  }
+
+  if (
+    key === "SessionService:onKickedOffLine" ||
+    key === "KernelSession:onKickedOffLine" ||
+    key === "LoginService:onKickedOffLine" ||
+    key === "MsgService:onKickedOffLine" ||
+    key === "SessionService:onBotOffline" ||
+    key === "MsgService:onBotOffline"
+  ) {
+    const rawArg = args[0];
+    let reason = "offline";
+    if (typeof rawArg === "string" && rawArg.trim().length > 0) {
+      reason = rawArg.trim();
+    } else if (rawArg && typeof rawArg === "object") {
+      const rec = rawArg as Record<string, unknown>;
+      const candidate = rec.reason ?? rec.tipsDesc ?? rec.desc ?? rec.tipsTitle ?? rec.message;
+      if (typeof candidate === "string" && candidate.trim().length > 0) {
+        reason = candidate.trim();
+      }
+    }
+    events.push(wrapEvent("bot_offline", selfId, { reason }));
+    return events;
+  }
+
+  if (key === "GroupService:onGroupAdminChange") {
+    const list = Array.isArray(args[0]) ? args[0] : [args[0]];
+    for (const item of list) {
+      if (!item || typeof item !== "object") continue;
+      const raw = item as Record<string, unknown>;
+      const groupId = toSafePositiveNumber(raw.group_id ?? raw.groupCode, 0);
+      const userId = toSafePositiveNumber(raw.user_id ?? raw.memberUin ?? raw.uin, 0);
+      if (groupId <= 0 || userId <= 0) continue;
+      const isSet =
+        raw.is_set !== undefined
+          ? Boolean(raw.is_set)
+          : raw.isSet !== undefined
+            ? Boolean(raw.isSet)
+            : raw.role === 3 || raw.role === "admin";
+      events.push(
+        wrapEvent("group_admin_change", selfId, {
+          group_id: groupId,
+          user_id: userId,
+          is_set: isSet,
+          ...(raw.operator_id !== undefined || raw.operatorUin !== undefined
+            ? { operator_id: toSafePositiveNumber(raw.operator_id ?? raw.operatorUin, 0) }
+            : {}),
+        }),
+      );
+    }
+    return events;
+  }
+
+  if (
+    key === "GroupService:onGroupMute" ||
+    key === "GroupService:onMemberShutUp" ||
+    key === "GroupService:onShutUp"
+  ) {
+    const list = Array.isArray(args[0]) ? args[0] : [args[0]];
+    for (const item of list) {
+      if (!item || typeof item !== "object") continue;
+      const raw = item as Record<string, unknown>;
+      const groupId = toSafePositiveNumber(raw.group_id ?? raw.groupCode, 0);
+      if (groupId <= 0) continue;
+      const operatorId = toSafePositiveNumber(raw.operator_id ?? raw.operatorUin, 0);
+      const userId = toSafePositiveNumber(raw.user_id ?? raw.memberUin ?? raw.uin, 0);
+      const duration = toSafePositiveNumber(raw.duration ?? raw.timeStamp ?? raw.shutUpTime, 0);
+      const hasWholeFlag = raw.is_mute !== undefined || raw.allShutUp !== undefined;
+      if (userId <= 0 && hasWholeFlag) {
+        events.push(
+          wrapEvent("group_whole_mute", selfId, {
+            group_id: groupId,
+            operator_id: operatorId,
+            is_mute: Boolean(raw.is_mute ?? raw.allShutUp),
+          }),
+        );
+      } else if (userId > 0) {
+        events.push(
+          wrapEvent("group_mute", selfId, {
+            group_id: groupId,
+            user_id: userId,
+            operator_id: operatorId,
+            duration,
+          }),
+        );
+      }
+    }
+    return events;
+  }
+
+  if (
+    key === "GroupService:onGroupWholeMute" ||
+    key === "GroupService:onGroupAllShutUp" ||
+    key === "GroupService:onGroupShutUp"
+  ) {
+    const raw = (args[0] ?? {}) as Record<string, unknown>;
+    const groupId = toSafePositiveNumber(raw.group_id ?? raw.groupCode, 0);
+    if (groupId > 0) {
+      const isMute =
+        raw.is_mute !== undefined
+          ? Boolean(raw.is_mute)
+          : raw.allShutUp !== undefined
+            ? Boolean(raw.allShutUp)
+            : raw.isShutUp !== undefined
+              ? Boolean(raw.isShutUp)
+              : Boolean(raw.duration && toNumber(raw.duration) > 0);
+      events.push(
+        wrapEvent("group_whole_mute", selfId, {
+          group_id: groupId,
+          operator_id: toSafePositiveNumber(raw.operator_id ?? raw.operatorUin, 0),
+          is_mute: isMute,
+        }),
+      );
+    }
+    return events;
+  }
+
+  if (
+    key === "GroupService:onGroupNameChange" ||
+    key === "GroupService:onGroupDetailInfoChange"
+  ) {
+    const raw = (args[0] ?? {}) as Record<string, unknown>;
+    const groupId = toSafePositiveNumber(raw.group_id ?? raw.groupCode, 0);
+    const hasExplicitNewName =
+      typeof raw.new_group_name === "string" || typeof raw.newGroupName === "string";
+    if (
+      groupId > 0 &&
+      (key === "GroupService:onGroupNameChange" || hasExplicitNewName)
+    ) {
+      const newName = raw.new_group_name ?? raw.newGroupName ?? raw.groupName;
+      if (typeof newName === "string") {
+        events.push(
+          wrapEvent("group_name_change", selfId, {
+            group_id: groupId,
+            new_group_name: newName,
+            operator_id: toSafePositiveNumber(raw.operator_id ?? raw.operatorUin, 0),
+          }),
+        );
+      }
+    }
     return events;
   }
 

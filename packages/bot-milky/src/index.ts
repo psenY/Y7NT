@@ -2,18 +2,28 @@
  * @y7nt/bot-milky
  *
  * Reference Milky v1.3.0 Bot plugin for Y7NT.
- * Mounts authenticated HTTP action routes at `/api/plugins/bot-milky/api/:action`
- * and authenticated WebSocket event streaming at `/ws/plugins/bot-milky/event`.
+ * Mounts authenticated HTTP action routes at `/api/plugins/bot-milky/api/:action`,
+ * authenticated WebSocket event streaming at `/ws/plugins/bot-milky/event`,
+ * and authenticated SSE event streaming at `/api/plugins/bot-milky/event`.
  *
  * Clean-room MIT implementation.
  */
 
-import type { PluginContext, PluginLifecycleHooks, RouterRequest, RouterResponse } from "@y7nt/sdk";
+import type {
+  EffectDisposer,
+  PluginContext,
+  PluginLifecycleHooks,
+  RouteOptions,
+  RouterRequest,
+  RouterResponse,
+} from "@y7nt/sdk";
 import { createMilkyActionRegistry, type MilkyActionRegistry } from "./actions";
 import {
   createMilkyEventDispatcher,
+  formatMilkySseEvent,
   type MilkyEventDispatcher,
   type MilkyEventDispatcherOptions,
+  type MilkySseClient,
 } from "./events";
 import {
   MILKY_PROTOCOL_VERSION,
@@ -31,6 +41,39 @@ export interface MilkyPluginInstance {
   readonly actions: MilkyActionRegistry;
   readonly events: MilkyEventDispatcher;
   dispose(): void;
+}
+
+/** Structural contract matching HostRouter's optional `SseConnection`. */
+interface HostSseConnectionLike {
+  readonly id: string;
+  readonly path?: string;
+  readonly authenticated?: boolean;
+  readonly closed?: boolean;
+  readonly bufferedAmount?: number;
+  send(event: string, data: unknown, id?: string): boolean;
+  comment?(text?: string): boolean;
+  close(): void;
+  onClose(handler: () => void): EffectDisposer;
+}
+
+interface RouterWithOptionalSse {
+  sse?(
+    path: string,
+    handler: (conn: HostSseConnectionLike) => void | Promise<void>,
+    options?: RouteOptions,
+  ): EffectDisposer;
+}
+
+interface SseWritableLike {
+  write(chunk: string): boolean | void;
+  end?(): void;
+  flushHeaders?(): void;
+  on?(event: string, listener: (...args: unknown[]) => void): void;
+  off?(event: string, listener: (...args: unknown[]) => void): void;
+  removeListener?(event: string, listener: (...args: unknown[]) => void): void;
+  readonly writableLength?: number;
+  readonly destroyed?: boolean;
+  readonly writableEnded?: boolean;
 }
 
 function sendOk(res: RouterResponse, data: unknown): void {
@@ -72,6 +115,79 @@ function extractParams(req: RouterRequest): Record<string, unknown> {
   return out;
 }
 
+function adaptHostSseConnection(conn: HostSseConnectionLike): MilkySseClient {
+  return {
+    id: conn.id,
+    get closed() {
+      return Boolean(conn.closed);
+    },
+    get writableLength() {
+      return conn.bufferedAmount;
+    },
+    sendEvent(event) {
+      return conn.send(event.event_type, event);
+    },
+    sendPing() {
+      return conn.comment ? conn.comment("ping") : true;
+    },
+    close() {
+      conn.close();
+    },
+    onClose(handler) {
+      return conn.onClose(handler);
+    },
+  };
+}
+
+function detachStreamListener(
+  stream: SseWritableLike,
+  eventName: string,
+  listener: (...args: unknown[]) => void,
+): void {
+  if (typeof stream.off === "function") {
+    stream.off(eventName, listener);
+  } else if (typeof stream.removeListener === "function") {
+    stream.removeListener(eventName, listener);
+  }
+}
+
+function adaptWritableSseStream(id: string, stream: SseWritableLike): MilkySseClient {
+  return {
+    id,
+    get closed() {
+      return Boolean(stream.destroyed || stream.writableEnded);
+    },
+    get writableLength() {
+      return stream.writableLength;
+    },
+    sendEvent(event, payloadJson) {
+      return stream.write(formatMilkySseEvent(event.event_type, payloadJson));
+    },
+    sendPing() {
+      return stream.write(": ping\n\n");
+    },
+    close() {
+      if (!stream.destroyed && !stream.writableEnded) {
+        stream.end?.();
+      }
+    },
+    onClose(handler) {
+      if (typeof stream.on !== "function") return () => {};
+      const listener = () => handler();
+      stream.on("close", listener);
+      return () => detachStreamListener(stream, "close", listener);
+    },
+    onError(handler) {
+      if (typeof stream.on !== "function") return () => {};
+      const listener = (err: unknown) => {
+        handler(err instanceof Error ? err : new Error(String(err)));
+      };
+      stream.on("error", listener);
+      return () => detachStreamListener(stream, "error", listener);
+    },
+  };
+}
+
 /**
  * Instantiates and mounts the Milky v1.3.0 plugin onto a Y7NT `PluginContext`.
  */
@@ -81,6 +197,7 @@ export function attachMilkyPlugin(
 ): MilkyPluginInstance {
   const actions = createMilkyActionRegistry(ctx);
   const events = createMilkyEventDispatcher(ctx, eventOptions);
+  let nextSseId = 1;
 
   const handleAction = async (req: RouterRequest, res: RouterResponse): Promise<void> => {
     const action = req.params.action;
@@ -121,6 +238,56 @@ export function attachMilkyPlugin(
     { auth: true },
   );
 
+  // Authenticated SSE event route: /api/plugins/bot-milky/event
+  const routerWithSse = ctx.router as unknown as RouterWithOptionalSse;
+  const offSse =
+    typeof routerWithSse.sse === "function"
+      ? routerWithSse.sse(
+          "/event",
+          (conn) => {
+            if (conn.authenticated === false) {
+              conn.close();
+              return;
+            }
+            events.addSseClient(adaptHostSseConnection(conn));
+          },
+          { auth: true },
+        )
+      : ctx.router.get(
+          "/event",
+          (req, res) => {
+            if (!req.authenticated) {
+              sendError(res, new MilkyError("Unauthorized", -401, 401));
+              return;
+            }
+            const stream = (
+              typeof (res as unknown as SseWritableLike).write === "function"
+                ? res
+                : (res as unknown as { raw?: SseWritableLike }).raw
+            ) as SseWritableLike | undefined;
+            if (!stream || typeof stream.write !== "function") {
+              sendError(
+                res,
+                new MilkyError(
+                  "SSE streaming is not supported by the host router response",
+                  -501,
+                  501,
+                ),
+              );
+              return;
+            }
+            res
+              .status(200)
+              .header("Content-Type", "text/event-stream; charset=utf-8")
+              .header("Cache-Control", "no-cache")
+              .header("Connection", "keep-alive")
+              .header("X-Accel-Buffering", "no");
+            stream.flushHeaders?.();
+            events.addSseClient(adaptWritableSseStream(`sse-${nextSseId++}`, stream));
+          },
+          { auth: true },
+        );
+
   let disposed = false;
   const dispose = () => {
     if (disposed) return;
@@ -129,6 +296,7 @@ export function attachMilkyPlugin(
     void offGet();
     void offList();
     void offWs();
+    void offSse();
     events.dispose();
   };
 

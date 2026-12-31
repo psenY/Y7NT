@@ -1,0 +1,45 @@
+{
+  "manifestVersion": 2,
+  "id": "hello-gui-plugin",
+  "name": "Hello GUI Plugin",
+  "version": "0.1.0",
+  "description": "Minimal safe-mode GUI plugin demonstrating Manifest vNext, LIFO ctx.effect cleanup, async-only preload bridging, and QQNT adaptive CSS variables.",
+  "license": "MIT",
+  "engines": {
+    "y7nt": ">=0.8.0",
+    "node": ">=22.0.0",
+    "electron": ">=40.0.0"
+  },
+  "mode": ["gui"],
+  "platforms": ["win32", "linux", "darwin"],
+  "entry": {
+    "main": "./main.mjs",
+    "preload": "./preload.mjs",
+    "renderer": "./renderer.mjs"
+  },
+  "permissions": [
+    "preload:register",
+    "window:observe",
+    "ipc:observe",
+    "storage:global"
+  ],
+  "services": {
+    "provides": ["hello-gui.status"],
+    "required": [],
+    "optional": []
+  },
+  "configSchema": {
+    "greeting": {
+      "type": "string",
+      "title": "Greeting Prefix",
+      "description": "Message shown in the plugin status panel.",
+      "default": "Hello from Y7NT"
+    },
+    "showBadge": {
+      "type": "boolean",
+      "title": "Show Mode Badge",
+      "description": "Display the active runtime mode pill inside the status panel.",
+      "default": true
+    }
+  }
+}

@@ -287,6 +287,9 @@ const VALID_CONFIG_TYPES = new Set<string>([
   "object",
 ]);
 
+const UNSAFE_OBJECT_KEYS = new Set<string>(["__proto__", "constructor", "prototype"]);
+const MAX_CONFIG_SCHEMA_DEPTH = 16;
+
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -304,7 +307,15 @@ function validateConfigField(
   fieldPath: string,
   value: unknown,
   errors: ManifestValidationError[],
+  depth = 0,
 ): void {
+  if (depth > MAX_CONFIG_SCHEMA_DEPTH) {
+    errors.push({
+      field: fieldPath,
+      message: `config schema nesting exceeds maximum depth (${MAX_CONFIG_SCHEMA_DEPTH})`,
+    });
+    return;
+  }
   if (!isPlainObject(value)) {
     errors.push({ field: fieldPath, message: "config schema field must be an object" });
     return;
@@ -354,14 +365,21 @@ function validateConfigField(
     });
   }
   if (value.items !== undefined) {
-    validateConfigField(`${fieldPath}.items`, value.items, errors);
+    validateConfigField(`${fieldPath}.items`, value.items, errors, depth + 1);
   }
   if (value.properties !== undefined) {
     if (!isPlainObject(value.properties)) {
       errors.push({ field: `${fieldPath}.properties`, message: "must be an object" });
     } else {
       for (const [k, v] of Object.entries(value.properties)) {
-        validateConfigField(`${fieldPath}.properties.${k}`, v, errors);
+        if (UNSAFE_OBJECT_KEYS.has(k)) {
+          errors.push({
+            field: `${fieldPath}.properties.${k}`,
+            message: `unsafe property key "${k}" is forbidden`,
+          });
+          continue;
+        }
+        validateConfigField(`${fieldPath}.properties.${k}`, v, errors, depth + 1);
       }
     }
   }
@@ -595,8 +613,8 @@ export function validateManifest(
             });
             continue;
           }
-          const normalized = item.endsWith("?") ? item.slice(0, -1) : item;
-          if (!normalized.trim()) {
+          const normalized = normalizeServiceDep(item).name;
+          if (!normalized) {
             errors.push({
               field: `services.${bucket}`,
               message: `invalid service identifier "${item}"`,
@@ -638,6 +656,13 @@ export function validateManifest(
       errors.push({ field: "configSchema", message: "configSchema must be an object" });
     } else {
       for (const [key, field] of Object.entries(raw.configSchema)) {
+        if (UNSAFE_OBJECT_KEYS.has(key)) {
+          errors.push({
+            field: `configSchema.${key}`,
+            message: `unsafe config key "${key}" is forbidden`,
+          });
+          continue;
+        }
         validateConfigField(`configSchema.${key}`, field, errors);
       }
     }

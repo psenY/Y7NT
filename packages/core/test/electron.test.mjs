@@ -967,4 +967,84 @@ describe("electron/settings-registry & createElectronHost", () => {
     assert.equal(typeof host.registerSettingsPage, "function");
     host.dispose();
   });
+
+  it("handles invalid regex patterns, rejects unsafe object keys, isolates/idempotizes mountSlots, handles empty partition, and respects cacheMaxEntries=0", async () => {
+    // settings-registry: invalid regex returns { valid: false } instead of throwing
+    assert.equal(
+      validateSettingsFieldValue({ key: "re", type: "string", pattern: "[" }, "abc").valid,
+      false,
+    );
+    // settings-registry: object field rejects prototype-pollution keys
+    const unsafeObj = JSON.parse('{"__proto__":{"polluted":true}}');
+    assert.equal(
+      validateSettingsFieldValue({ key: "cfg", type: "object" }, unsafeObj).valid,
+      false,
+    );
+    // settings-registry: mountSlots disposer is idempotent and error-safe
+    const settings = createSettingsRegistry();
+    const calls = [];
+    settings.registerSlot({
+      id: "slot-a",
+      pageId: "p",
+      order: 1,
+      mount: () => () => {
+        calls.push("dispose-a");
+      },
+    });
+    settings.registerSlot({
+      id: "slot-b",
+      pageId: "p",
+      order: 2,
+      mount: () => () => {
+        calls.push("dispose-b");
+        throw new Error("slot-b boom");
+      },
+    });
+    const unmount = settings.mountSlots("p", {});
+    await unmount();
+    await unmount();
+    assert.deepEqual(calls, ["dispose-b", "dispose-a"]);
+    settings.dispose();
+
+    // preload-registry: empty string partition "" is honored distinctly from undefined
+    const session = new MockElectron40Session();
+    const reg = createUnifiedPreloadRegistry();
+    reg.attachSession(session, "");
+    const offEmpty = reg.register(
+      { id: "__y7nt_empty__", type: "frame", filePath: "C:\\Y7NT\\empty.js" },
+      "",
+    );
+    assert.equal(session.getPreloadScripts().length, 1);
+    offEmpty();
+    assert.equal(session.getPreloadScripts().length, 0);
+    reg.dispose();
+
+    // scheme-registry: cacheMaxEntries <= 0 skips inserting into realpathCache
+    const tmp = mkdtempSync(join(tmpdir(), "y7nt-cache0-"));
+    try {
+      const { build: esbuildBuild } = await import("esbuild");
+      const out = join(tmp, "scheme-registry.mjs");
+      await esbuildBuild({
+        entryPoints: [new URL("../src/electron/scheme-registry.ts", import.meta.url).pathname.replace(/^\/([a-zA-Z]:)/, "$1")],
+        outfile: out,
+        bundle: true,
+        platform: "node",
+        format: "esm",
+        target: "node22",
+        logLevel: "silent",
+      });
+      const mod = await import(pathToFileURL(out).href);
+      const f = join(tmp, "a.txt");
+      writeFileSync(f, "ok", "utf8");
+      mod.clearSafeAssetCache();
+      const res = mod.resolveSafeAssetPath("y7nt://assets/a.txt", [tmp], {
+        requireExists: true,
+        cacheMaxEntries: 0,
+      });
+      assert.equal(res.ok, true);
+      assert.equal(mod.getSafeAssetCacheStats().size, 0);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });

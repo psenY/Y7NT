@@ -5,9 +5,11 @@
  * - All 5 API categories: `system`, `message`, `friend`, `group`, `file`
  * - All 10 message segment types: `text`, `mention`, `mention_all`, `face`,
  *   `reply`, `image`, `record`, `video`, `file`, `forward`
- * - All 7 core event types: `message_receive`, `message_recall`,
+ * - All 12 core event types: `message_receive`, `message_recall`,
  *   `friend_request`, `group_join_request`, `group_member_increase`,
- *   `group_member_decrease`, `group_nudge`
+ *   `group_member_decrease`, `group_nudge`, `bot_offline`,
+ *   `group_admin_change`, `group_mute`, `group_whole_mute`,
+ *   `group_name_change`
  */
 
 export const MILKY_PROTOCOL_VERSION = "1.3.0" as const;
@@ -229,6 +231,39 @@ export interface MilkyGroupFolderEntity {
   file_count: number;
 }
 
+export interface MilkyUserProfileEntity {
+  nickname: string;
+  qid: string;
+  age: number;
+  sex: "male" | "female" | "unknown";
+  remark: string;
+  bio: string;
+  level: number;
+  country: string;
+  city: string;
+  school: string;
+}
+
+export interface MilkyFriendRequestEntity {
+  time: number;
+  initiator_id: number;
+  initiator_uid: string;
+  target_user_id: number;
+  state: "pending" | "accepted" | "rejected";
+  comment: string;
+  via: string;
+  is_filtered: boolean;
+}
+
+export interface MilkyGroupAnnouncementEntity {
+  group_id: number;
+  announcement_id: string;
+  user_id: number;
+  time: number;
+  content: string;
+  image_url?: string;
+}
+
 // ---------------------------------------------------------------------------
 // Events
 // ---------------------------------------------------------------------------
@@ -280,6 +315,36 @@ export interface MilkyGroupNudgeData {
   display_action_img_url?: string;
 }
 
+export interface MilkyBotOfflineData {
+  reason: string;
+}
+
+export interface MilkyGroupAdminChangeData {
+  group_id: number;
+  user_id: number;
+  is_set: boolean;
+  operator_id?: number;
+}
+
+export interface MilkyGroupMuteData {
+  group_id: number;
+  user_id: number;
+  operator_id: number;
+  duration: number;
+}
+
+export interface MilkyGroupWholeMuteData {
+  group_id: number;
+  operator_id: number;
+  is_mute: boolean;
+}
+
+export interface MilkyGroupNameChangeData {
+  group_id: number;
+  new_group_name: string;
+  operator_id: number;
+}
+
 export interface MilkyEventMap {
   message_receive: MilkyIncomingMessage;
   message_recall: MilkyMessageRecallData;
@@ -288,6 +353,11 @@ export interface MilkyEventMap {
   group_member_increase: MilkyGroupMemberIncreaseData;
   group_member_decrease: MilkyGroupMemberDecreaseData;
   group_nudge: MilkyGroupNudgeData;
+  bot_offline: MilkyBotOfflineData;
+  group_admin_change: MilkyGroupAdminChangeData;
+  group_mute: MilkyGroupMuteData;
+  group_whole_mute: MilkyGroupWholeMuteData;
+  group_name_change: MilkyGroupNameChangeData;
 }
 
 export type MilkyEventType = keyof MilkyEventMap;
@@ -340,4 +410,12 @@ export interface MilkyPluginConfig extends Record<string, unknown> {
   implName?: string;
   /** Implementation version reported by `get_impl_info`. */
   implVersion?: string;
+  /** SSE keepalive comment interval in milliseconds (default: 15000). */
+  ssePingIntervalMs?: number;
+  /** Max buffered bytes allowed for an SSE client before dropping (default: 1 MiB). */
+  sseMaxBufferedBytes?: number;
+  /** Optional WS ping interval in milliseconds when host transport supports ping() (default: 30000). */
+  wsPingIntervalMs?: number;
+  /** Max buffered bytes allowed for a WS client before dropping (default: 4 MiB). */
+  wsMaxBufferedBytes?: number;
 }

@@ -35,9 +35,9 @@ export function generateBearerToken(bytes = 32): string {
 
 export function timingSafeEqualToken(expected: string, actual: string): boolean {
   if (!expected || !actual) return false;
-  const a = Buffer.from(expected, "utf8");
-  const b = Buffer.from(actual, "utf8");
-  if (a.length !== b.length) return false;
+  // Hash both values to fixed-size 32-byte digests so length mismatch never early-returns.
+  const a = createHash("sha256").update(expected, "utf8").digest();
+  const b = createHash("sha256").update(actual, "utf8").digest();
   return timingSafeEqual(a, b);
 }
 
@@ -173,6 +173,8 @@ export class WsFrameDecoder {
   }
 }
 
+export const WS_MAX_CONTROL_PAYLOAD_BYTES = 125;
+
 export function attachWsConnection(
   socket: Duplex,
   meta: {
@@ -187,8 +189,10 @@ export function attachWsConnection(
   const messageHandlers = new Set<(data: string | Uint8Array, isBinary: boolean) => void>();
   const closeHandlers = new Set<(code: number, reason: string) => void>();
   const errorHandlers = new Set<(err: Error) => void>();
+  const pongHandlers = new Set<(data: Uint8Array) => void>();
   const decoder = new WsFrameDecoder(meta.maxPayloadBytes);
   let closed = false;
+  let closing = false;
   let fragOpcode = 0;
   let fragChunks: Buffer[] = [];
 
@@ -202,62 +206,18 @@ export function attachWsConnection(
     }
   };
 
-  const finalizeClose = (code: number, reason: string): void => {
-    if (closed) return;
-    closed = true;
-    for (const h of [...closeHandlers]) {
-      try {
-        h(code, reason);
-      } catch {
-        // Isolate subscriber faults
-      }
+  const toControlPayload = (data?: Uint8Array | string): Buffer => {
+    if (data === undefined) return Buffer.alloc(0);
+    const buf = typeof data === "string" ? Buffer.from(data, "utf8") : Buffer.from(data);
+    if (buf.length > WS_MAX_CONTROL_PAYLOAD_BYTES) {
+      throw new RangeError(
+        `WebSocket control frame payload must not exceed ${WS_MAX_CONTROL_PAYLOAD_BYTES} bytes`,
+      );
     }
-    messageHandlers.clear();
-    closeHandlers.clear();
-    errorHandlers.clear();
+    return buf;
   };
 
-  const conn: WsConnection = {
-    id: meta.id,
-    path: meta.path,
-    query: meta.query,
-    headers: meta.headers,
-    authenticated: meta.authenticated,
-    send(data) {
-      if (closed || socket.destroyed) return;
-      const isStr = typeof data === "string";
-      const frame = encodeWsFrame(data, isStr ? WS_OPCODE.TEXT : WS_OPCODE.BINARY);
-      socket.write(frame);
-    },
-    close(code = 1000, reason = "") {
-      if (closed) return;
-      if (!socket.destroyed) {
-        socket.write(encodeWsCloseFrame(code, reason));
-        socket.end();
-      }
-      finalizeClose(code, reason);
-    },
-    onMessage(handler) {
-      messageHandlers.add(handler);
-      return () => {
-        messageHandlers.delete(handler);
-      };
-    },
-    onClose(handler) {
-      closeHandlers.add(handler);
-      return () => {
-        closeHandlers.delete(handler);
-      };
-    },
-    onError(handler) {
-      errorHandlers.add(handler);
-      return () => {
-        errorHandlers.delete(handler);
-      };
-    },
-  };
-
-  socket.on("data", (chunk: Buffer) => {
+  const onData = (chunk: Buffer): void => {
     if (closed) return;
     let frames: DecodedWsFrame[];
     try {
@@ -277,12 +237,20 @@ export function attachWsConnection(
           break;
         }
         case WS_OPCODE.PONG: {
+          for (const h of [...pongHandlers]) {
+            try {
+              h(frame.payload);
+            } catch (err) {
+              emitError(err instanceof Error ? err : new Error(String(err)));
+            }
+          }
           break;
         }
         case WS_OPCODE.CLOSE: {
           const code = frame.payload.length >= 2 ? frame.payload.readUInt16BE(0) : 1000;
           const reason =
             frame.payload.length > 2 ? frame.payload.subarray(2).toString("utf8") : "";
+          closing = true;
           if (!socket.destroyed) {
             socket.write(encodeWsCloseFrame(code, reason));
             socket.end();
@@ -335,16 +303,108 @@ export function attachWsConnection(
         }
       }
     }
-  });
+  };
 
-  socket.on("error", (err) => {
+  const onSocketError = (err: Error): void => {
+    if (closed) return;
     emitError(err);
     finalizeClose(1006, err.message);
-  });
+  };
 
-  socket.on("close", () => {
+  const onSocketClose = (): void => {
+    socket.removeListener("error", onSocketError);
     finalizeClose(1006, "");
-  });
+  };
+
+  const finalizeClose = (code: number, reason: string): void => {
+    if (closed) return;
+    closed = true;
+    closing = false;
+    socket.removeListener("data", onData);
+    socket.removeListener("close", onSocketClose);
+    if (socket.destroyed) {
+      socket.removeListener("error", onSocketError);
+    }
+    for (const h of [...closeHandlers]) {
+      try {
+        h(code, reason);
+      } catch {
+        // Isolate subscriber faults
+      }
+    }
+    messageHandlers.clear();
+    closeHandlers.clear();
+    errorHandlers.clear();
+    pongHandlers.clear();
+    fragChunks = [];
+  };
+
+  const conn: WsConnection = {
+    id: meta.id,
+    path: meta.path,
+    query: meta.query,
+    headers: meta.headers,
+    authenticated: meta.authenticated,
+    get bufferedAmount(): number {
+      return typeof socket.writableLength === "number" ? socket.writableLength : 0;
+    },
+    get readyState(): number {
+      if (closed || socket.destroyed) return 3; // CLOSED
+      if (closing || socket.writableEnded) return 2; // CLOSING
+      return 1; // OPEN
+    },
+    send(data) {
+      if (closed || closing || socket.destroyed) return;
+      const isStr = typeof data === "string";
+      const frame = encodeWsFrame(data, isStr ? WS_OPCODE.TEXT : WS_OPCODE.BINARY);
+      socket.write(frame);
+    },
+    ping(data) {
+      if (closed || closing || socket.destroyed) return;
+      socket.write(encodeWsFrame(toControlPayload(data), WS_OPCODE.PING));
+    },
+    pong(data) {
+      if (closed || closing || socket.destroyed) return;
+      socket.write(encodeWsFrame(toControlPayload(data), WS_OPCODE.PONG));
+    },
+    close(code = 1000, reason = "") {
+      if (closed) return;
+      closing = true;
+      if (!socket.destroyed) {
+        socket.write(encodeWsCloseFrame(code, reason));
+        socket.end();
+      }
+      finalizeClose(code, reason);
+    },
+    onMessage(handler) {
+      messageHandlers.add(handler);
+      return () => {
+        messageHandlers.delete(handler);
+      };
+    },
+    onClose(handler) {
+      closeHandlers.add(handler);
+      return () => {
+        closeHandlers.delete(handler);
+      };
+    },
+    onError(handler) {
+      errorHandlers.add(handler);
+      return () => {
+        errorHandlers.delete(handler);
+      };
+    },
+    onPong(handler) {
+      pongHandlers.add(handler);
+      return () => {
+        pongHandlers.delete(handler);
+      };
+    },
+  };
+
+  socket.on("data", onData);
+  socket.on("error", onSocketError);
+  socket.on("close", onSocketClose);
 
   return conn;
 }
@@ -504,6 +564,35 @@ function resolveSafeStaticFile(
 // HostRouter
 // ---------------------------------------------------------------------------
 
+export interface SseConnection {
+  readonly id: string;
+  readonly path: string;
+  readonly query: Record<string, string | string[]>;
+  readonly headers: Record<string, string | string[] | undefined>;
+  readonly authenticated: boolean;
+  readonly closed: boolean;
+  readonly bufferedAmount: number;
+  send(event: string, data: unknown, id?: string): boolean;
+  comment(text?: string): boolean;
+  close(): void;
+  onClose(handler: () => void): EffectDisposer;
+}
+
+export type SseHandler = (conn: SseConnection) => void | Promise<void>;
+
+export interface ExtendedPluginRouter extends PluginRouter {
+  /** Registers an SSE (`text/event-stream`) GET route under this plugin's namespace. */
+  sse(path: string, handler: SseHandler, options?: RouteOptions): EffectDisposer;
+}
+
+interface SseRouteRecord {
+  owner: string;
+  basePath: string;
+  compiled: CompiledPattern;
+  requireAuth: boolean;
+  handler: SseHandler;
+}
+
 interface HttpRouteRecord {
   owner: string;
   method: HttpMethod;
@@ -539,6 +628,12 @@ export interface HostRouterOptions {
   maxBodyBytes?: number;
   /** Maximum WebSocket frame payload size in bytes (default: 16 MiB). */
   maxWsPayloadBytes?: number;
+  /** HTTP header receive timeout in ms (default: 30_000). */
+  headersTimeoutMs?: number;
+  /** HTTP request receive timeout in ms (default: 60_000). */
+  requestTimeoutMs?: number;
+  /** HTTP keep-alive idle timeout in ms (default: 5_000). */
+  keepAliveTimeoutMs?: number;
 }
 
 function createRouterResponse(res: ServerResponse): RouterResponse {
@@ -584,22 +679,55 @@ function createRouterResponse(res: ServerResponse): RouterResponse {
 }
 
 function readRequestBody(req: IncomingMessage, maxBytes: number): Promise<Buffer> {
+  const contentLengthRaw = req.headers["content-length"];
+  const declaredLen =
+    typeof contentLengthRaw === "string" ? Number.parseInt(contentLengthRaw, 10) : NaN;
+  if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
+    req.resume();
+    return Promise.reject(Object.assign(new Error("Payload too large"), { statusCode: 413 }));
+  }
+
   return new Promise((resolveBody, rejectBody) => {
     const chunks: Buffer[] = [];
     let total = 0;
-    req.on("data", (chunk: Buffer) => {
+    let settled = false;
+
+    const cleanup = (): void => {
+      req.removeListener("data", onData);
+      req.removeListener("end", onEnd);
+      req.removeListener("error", onError);
+    };
+
+    const onData = (chunk: Buffer): void => {
+      if (settled) return;
       total += chunk.length;
       if (total > maxBytes) {
+        settled = true;
+        cleanup();
+        req.resume();
         rejectBody(Object.assign(new Error("Payload too large"), { statusCode: 413 }));
-        req.destroy();
         return;
       }
       chunks.push(chunk);
-    });
-    req.on("end", () => {
+    };
+
+    const onEnd = (): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
       resolveBody(Buffer.concat(chunks));
-    });
-    req.on("error", rejectBody);
+    };
+
+    const onError = (err: Error): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      rejectBody(err);
+    };
+
+    req.on("data", onData);
+    req.on("end", onEnd);
+    req.on("error", onError);
   });
 }
 
@@ -625,13 +753,19 @@ export class HostRouter {
   private readonly requestedPort: number;
   private readonly maxBodyBytes: number;
   private readonly maxWsPayloadBytes: number;
+  private readonly headersTimeoutMs: number;
+  private readonly requestTimeoutMs: number;
+  private readonly keepAliveTimeoutMs: number;
   private readonly httpRoutes: HttpRouteRecord[] = [];
+  private readonly sseRoutes: SseRouteRecord[] = [];
   private readonly wsRoutes: WsRouteRecord[] = [];
   private readonly staticRoutes: StaticRouteRecord[] = [];
   private readonly activeSockets = new Set<Duplex>();
+  private readonly activeSseClosers = new Set<() => void>();
   private server?: Server;
   private boundPort = 0;
   private nextWsId = 1;
+  private nextSseId = 1;
 
   constructor(options: HostRouterOptions = {}) {
     this.host = options.host ?? "127.0.0.1";
@@ -639,6 +773,9 @@ export class HostRouter {
     this.token = options.token ?? generateBearerToken();
     this.maxBodyBytes = options.maxBodyBytes ?? 10 * 1024 * 1024;
     this.maxWsPayloadBytes = options.maxWsPayloadBytes ?? 16 * 1024 * 1024;
+    this.headersTimeoutMs = options.headersTimeoutMs ?? 30_000;
+    this.requestTimeoutMs = options.requestTimeoutMs ?? 60_000;
+    this.keepAliveTimeoutMs = options.keepAliveTimeoutMs ?? 5_000;
   }
 
   get port(): number {
@@ -710,7 +847,7 @@ export class HostRouter {
     };
   }
 
-  createPluginRouter(pluginId: string): PluginRouter {
+  createPluginRouter(pluginId: string): ExtendedPluginRouter {
     const authBasePath = `/api/plugins/${pluginId}`;
     const publicBasePath = `/plugins/${pluginId}/api`;
     const pageBasePath = `/plugins/${pluginId}/page`;
@@ -749,6 +886,22 @@ export class HostRouter {
       patch: (p, h, o) => addRoute("PATCH", p, h, o),
       delete: (p, h, o) => addRoute("DELETE", p, h, o),
       route: addRoute,
+      sse: (path, handler, routeOpts) => {
+        const requireAuth = routeOpts?.auth !== false;
+        const basePath = requireAuth ? authBasePath : publicBasePath;
+        const rec: SseRouteRecord = {
+          owner: pluginId,
+          basePath,
+          compiled: compileRoutePattern(path),
+          requireAuth,
+          handler,
+        };
+        this.sseRoutes.push(rec);
+        return () => {
+          const idx = this.sseRoutes.indexOf(rec);
+          if (idx >= 0) this.sseRoutes.splice(idx, 1);
+        };
+      },
       ws: (path, handler, routeOpts) => {
         const rel = normalizeRoutePath(path);
         const fullPath = rel === "/" ? wsBasePath : `${wsBasePath}${rel}`;
@@ -786,6 +939,9 @@ export class HostRouter {
   removePluginRoutes(pluginId: string): void {
     for (let i = this.httpRoutes.length - 1; i >= 0; i--) {
       if (this.httpRoutes[i]!.owner === pluginId) this.httpRoutes.splice(i, 1);
+    }
+    for (let i = this.sseRoutes.length - 1; i >= 0; i--) {
+      if (this.sseRoutes[i]!.owner === pluginId) this.sseRoutes.splice(i, 1);
     }
     for (let i = this.wsRoutes.length - 1; i >= 0; i--) {
       if (this.wsRoutes[i]!.owner === pluginId) this.wsRoutes.splice(i, 1);
@@ -852,8 +1008,135 @@ export class HostRouter {
       return;
     }
 
-    // 2. Match HTTP API routes
+    // 2. Match SSE routes
     let pathMatchedWrongMethod = false;
+    for (const route of this.sseRoutes) {
+      let relPath: string | undefined;
+      if (!route.basePath) {
+        relPath = pathname;
+      } else if (pathname === route.basePath) {
+        relPath = "/";
+      } else if (pathname.startsWith(`${route.basePath}/`)) {
+        relPath = pathname.slice(route.basePath.length);
+      } else {
+        continue;
+      }
+
+      if (!matchRoute(route.compiled, relPath)) continue;
+
+      if (method !== "GET") {
+        pathMatchedWrongMethod = true;
+        continue;
+      }
+
+      const sseAuthed = this.isAuthenticated(req, parsedUrl, true);
+      if (route.requireAuth && !sseAuthed) {
+        out.status(401).json({ error: "Unauthorized" });
+        return;
+      }
+
+      res.statusCode = 200;
+      res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+      res.setHeader("Cache-Control", "no-cache, no-transform");
+      res.setHeader("Connection", "keep-alive");
+      res.setHeader("X-Accel-Buffering", "no");
+      res.flushHeaders?.();
+
+      const closeHandlers = new Set<() => void>();
+      let closed = false;
+
+      const sanitizeHeaderLine = (val: string): string => val.replace(/[\r\n]+/g, " ");
+      const onDisconnect = (): void => {
+        close();
+      };
+      const close = (): void => {
+        if (closed) return;
+        closed = true;
+        this.activeSseClosers.delete(close);
+        req.removeListener("close", onDisconnect);
+        req.removeListener("error", onDisconnect);
+        res.removeListener("close", onDisconnect);
+        res.removeListener("error", onDisconnect);
+        if (!res.writableEnded && !res.destroyed) {
+          try {
+            res.end();
+          } catch {
+            // Ignore teardown write errors
+          }
+        }
+        for (const h of [...closeHandlers]) {
+          try {
+            h();
+          } catch {
+            // Isolate subscriber faults
+          }
+        }
+        closeHandlers.clear();
+      };
+
+      this.activeSseClosers.add(close);
+      req.once("close", onDisconnect);
+      req.once("error", onDisconnect);
+      res.once("close", onDisconnect);
+      res.once("error", onDisconnect);
+
+      const conn: SseConnection = {
+        id: `sse-${this.nextSseId++}`,
+        path: relPath,
+        query: parseQuery(parsedUrl.searchParams),
+        headers: req.headers,
+        authenticated: sseAuthed,
+        get closed(): boolean {
+          return closed;
+        },
+        get bufferedAmount(): number {
+          return typeof res.writableLength === "number" ? res.writableLength : 0;
+        },
+        send(event, data, id) {
+          if (closed || res.writableEnded || res.destroyed) return false;
+          const safeEvent = sanitizeHeaderLine(event);
+          let chunk = `event: ${safeEvent}\n`;
+          if (id !== undefined) {
+            chunk += `id: ${sanitizeHeaderLine(id)}\n`;
+          }
+          const serialized =
+            typeof data === "string" ? data : JSON.stringify(data);
+          for (const line of String(serialized ?? "").split(/\r?\n/)) {
+            chunk += `data: ${line}\n`;
+          }
+          chunk += "\n";
+          return res.write(chunk);
+        },
+        comment(text = "ping") {
+          if (closed || res.writableEnded || res.destroyed) return false;
+          return res.write(`: ${sanitizeHeaderLine(text)}\n\n`);
+        },
+        close,
+        onClose(handler) {
+          if (closed) {
+            try {
+              handler();
+            } catch {
+              // Isolate subscriber faults
+            }
+            return () => {};
+          }
+          closeHandlers.add(handler);
+          return () => {
+            closeHandlers.delete(handler);
+          };
+        },
+      };
+
+      try {
+        await route.handler(conn);
+      } catch {
+        close();
+      }
+      return;
+    }
+
+    // 3. Match HTTP API routes
     for (const route of this.httpRoutes) {
       let relPath: string | undefined;
       if (!route.basePath) {
@@ -885,6 +1168,9 @@ export class HostRouter {
           rawBody = await readRequestBody(req, this.maxBodyBytes);
         } catch (err) {
           const status = (err as { statusCode?: number }).statusCode ?? 400;
+          if (status === 413) {
+            out.header("Connection", "close");
+          }
           out.status(status).json({ error: err instanceof Error ? err.message : "Body read error" });
           return;
         }
@@ -1022,6 +1308,9 @@ export class HostRouter {
       const server = createServer((req, res) => {
         void this.handleHttp(req, res);
       });
+      server.headersTimeout = this.headersTimeoutMs;
+      server.requestTimeout = this.requestTimeoutMs;
+      server.keepAliveTimeout = this.keepAliveTimeoutMs;
       server.on("upgrade", (req, socket, head) => {
         this.handleUpgrade(req, socket, head);
       });
@@ -1044,6 +1333,15 @@ export class HostRouter {
   }
 
   close(): Promise<void> {
+    for (const closeSse of [...this.activeSseClosers]) {
+      try {
+        closeSse();
+      } catch {
+        // Ignore
+      }
+    }
+    this.activeSseClosers.clear();
+
     for (const sock of this.activeSockets) {
       try {
         sock.destroy();
@@ -1056,6 +1354,10 @@ export class HostRouter {
     const server = this.server;
     this.server = undefined;
     if (!server) return Promise.resolve();
+
+    server.removeAllListeners("request");
+    server.removeAllListeners("upgrade");
+    server.removeAllListeners("error");
 
     return new Promise((resolveClose) => {
       server.close(() => resolveClose());

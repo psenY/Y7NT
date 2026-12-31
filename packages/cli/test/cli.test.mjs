@@ -13,15 +13,23 @@ const cliBundlePath = process.env.Y7NT_CLI_BUNDLE
 const {
   BACKUP_SUFFIX,
   LAUNCHER_MARKER,
+  MAX_LOG_LINES,
+  auditPlugins,
   buildZeroDiskLaunchPlan,
+  getConfigValue,
   isSafePluginSlug,
   isStrictChildPath,
   validateZipEntryName,
   inspectUnzipListOutput,
   linkLauncher,
+  listConfig,
   listPlugins,
   installPlugin,
+  readBootLogs,
+  redactLogLine,
   removePlugin,
+  resetConfig,
+  setConfigValue,
   setPluginEnabled,
   collectStatus,
   migrateProfile,
@@ -619,6 +627,415 @@ describe("cli/plugin", () => {
       }
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("cli/profile-paths", () => {
+  it("prefers configs/ and logs/ over data/ fallback in doctor & status and redacts nested router.token", async () => {
+    const profileDir = mkdtempSync(join(tmpdir(), "y7nt-cli-paths-"));
+    try {
+      mkdirSync(join(profileDir, "data"), { recursive: true });
+      writeFileSync(
+        join(profileDir, "data", "y7nt-runtime.json"),
+        JSON.stringify({
+          pid: 1111,
+          securityProfile: "bot",
+          router: { url: "http://127.0.0.1:19999", port: 19999, token: "LEGACY_SECRET_TOKEN" },
+        }),
+        "utf8",
+      );
+      writeFileSync(
+        join(profileDir, "data", "y7nt-config.json"),
+        JSON.stringify({ securityProfile: "bot", perfBoost: false }),
+        "utf8",
+      );
+      writeFileSync(
+        join(profileDir, "data", "y7nt-boot.log"),
+        "2026-12-31T09:00:00.000Z [INFO] legacy log\n",
+        "utf8",
+      );
+
+      // With only data/ present, doctor & status fall back to data/
+      const docFallback = runDoctor({ profile: profileDir });
+      assert.equal(docFallback.paths.configSource, "data");
+      assert.equal(docFallback.paths.runtimeSource, "data");
+      assert.equal(docFallback.paths.bootLogSource, "data");
+      assert.equal(docFallback.paths.runtimePath, join(profileDir, "data", "y7nt-runtime.json"));
+
+      const statusFallback = await collectStatus({ profile: profileDir });
+      assert.equal(statusFallback.runtime.source, "data");
+      assert.equal(statusFallback.securityProfile, "bot");
+      assert.equal(statusFallback.router.hasToken, true);
+      assert.equal(JSON.stringify(statusFallback).includes("LEGACY_SECRET_TOKEN"), false);
+
+      // Now add configs/ and logs/: they MUST win over data/
+      mkdirSync(join(profileDir, "configs"), { recursive: true });
+      mkdirSync(join(profileDir, "logs"), { recursive: true });
+      writeFileSync(
+        join(profileDir, "configs", "y7nt-runtime.json"),
+        JSON.stringify({
+          pid: 2222,
+          securityProfile: "safe",
+          router: { url: "", port: 0, token: "NEW_SECRET_TOKEN" },
+        }),
+        "utf8",
+      );
+      writeFileSync(
+        join(profileDir, "configs", "y7nt-config.json"),
+        JSON.stringify({ securityProfile: "safe", perfBoost: true }),
+        "utf8",
+      );
+      writeFileSync(
+        join(profileDir, "logs", "y7nt-boot.log"),
+        "2026-12-31T09:01:00.000Z [INFO] live log\n",
+        "utf8",
+      );
+
+      const docLive = runDoctor({ profile: profileDir });
+      assert.equal(docLive.paths.configSource, "configs");
+      assert.equal(docLive.paths.runtimeSource, "configs");
+      assert.equal(docLive.paths.bootLogSource, "logs");
+      assert.equal(docLive.paths.runtimePath, join(profileDir, "configs", "y7nt-runtime.json"));
+      assert.equal(docLive.paths.bootLogPath, join(profileDir, "logs", "y7nt-boot.log"));
+
+      const statusLive = await collectStatus({ profile: profileDir });
+      assert.equal(statusLive.runtime.source, "configs");
+      assert.equal(statusLive.runtime.pid, 2222);
+      assert.equal(statusLive.securityProfile, "safe");
+      assert.equal(statusLive.router.configured, false);
+      assert.equal(JSON.stringify(statusLive).includes("NEW_SECRET_TOKEN"), false);
+    } finally {
+      rmSync(profileDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("cli/config", () => {
+  it("supports list/get/set/reset, validates keys & types, reads data/ fallback, writes atomically to configs/, and warns on bot profile", async () => {
+    const profileDir = mkdtempSync(join(tmpdir(), "y7nt-cli-config-"));
+    try {
+      const out = [];
+      const err = [];
+      const io = { stdout: (l) => out.push(l), stderr: (l) => err.push(l) };
+
+      // Empty profile is read-only and returns safe defaults
+      const initial = listConfig({ profile: profileDir });
+      assert.equal(initial.sourceLocation, "none");
+      assert.deepEqual(initial.values, {
+        securityProfile: "safe",
+        perfBoost: true,
+        autoThrottleSlowPlugins: true,
+        rendererCssBoost: false,
+      });
+      assert.equal(existsSync(join(profileDir, "configs")), false);
+
+      // Legacy data/ fallback is read cleanly
+      mkdirSync(join(profileDir, "data"), { recursive: true });
+      writeFileSync(
+        join(profileDir, "data", "y7nt-config.json"),
+        JSON.stringify({ perfBoost: false, securityProfile: "safe" }),
+        "utf8",
+      );
+      assert.equal(getConfigValue("perfBoost", { profile: profileDir }).value, false);
+      assert.equal(getConfigValue("perfBoost", { profile: profileDir }).source, "file");
+      assert.equal(listConfig({ profile: profileDir }).sourceLocation, "data");
+
+      // Strict allowlist and type validation
+      assert.throws(() => getConfigValue("unknownKey", { profile: profileDir }), /Unknown config key/);
+      assert.throws(() => setConfigValue("unknownKey", true, { profile: profileDir }), /Unknown config key/);
+      assert.throws(() => setConfigValue("securityProfile", "unsafe", { profile: profileDir }), /Invalid value/);
+      assert.throws(() => setConfigValue("perfBoost", "maybe", { profile: profileDir }), /Invalid value/);
+
+      // Setting securityProfile to "bot" writes to configs/ and emits explicit warning
+      const setCode = await runCli(
+        ["config", "set", "securityProfile", "bot", "--profile", profileDir, "--json"],
+        io,
+      );
+      assert.equal(setCode, 0);
+      assert.ok(err.some((l) => /WARNING.*bot/i.test(l)), "must warn on stderr when switching to bot");
+      const setJson = JSON.parse(out.join("\n"));
+      assert.equal(setJson.previousValue, "safe");
+      assert.equal(setJson.value, "bot");
+      assert.equal(setJson.warnings.length, 1);
+      assert.equal(setJson.migratedFrom, join(profileDir, "data", "y7nt-config.json"));
+      assert.equal(existsSync(join(profileDir, "configs", "y7nt-config.json")), true);
+
+      // Preserved previous value from data/ fallback during write to configs/
+      assert.equal(getConfigValue("perfBoost", { profile: profileDir }).value, false);
+
+      // Set boolean via CLI
+      out.length = 0;
+      err.length = 0;
+      assert.equal(await runCli(["config", "set", "rendererCssBoost", "true", "--profile", profileDir], io), 0);
+      assert.equal(getConfigValue("rendererCssBoost", { profile: profileDir }).value, true);
+
+      // Get via CLI
+      out.length = 0;
+      assert.equal(await runCli(["config", "get", "rendererCssBoost", "--profile", profileDir], io), 0);
+      assert.equal(out[0], "true");
+
+      // Invalid key via CLI returns exit 1
+      assert.equal(await runCli(["config", "set", "evilKey", "1", "--profile", profileDir], io), 1);
+
+      // Single-key reset
+      const partialReset = resetConfig("rendererCssBoost", { profile: profileDir });
+      assert.equal(partialReset.values.rendererCssBoost, false);
+      assert.equal(partialReset.values.securityProfile, "bot");
+
+      // Full reset
+      out.length = 0;
+      assert.equal(await runCli(["config", "reset", "--profile", profileDir, "--json"], io), 0);
+      const resetJson = JSON.parse(out.join("\n"));
+      assert.deepEqual(resetJson.values, {
+        securityProfile: "safe",
+        perfBoost: true,
+        autoThrottleSlowPlugins: true,
+        rendererCssBoost: false,
+      });
+    } finally {
+      rmSync(profileDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("cli/logs", () => {
+  it("reads tail with --lines and --level filter, prefers logs/ over data/, parses both timestamp styles, and redacts secrets before output", async () => {
+    const profileDir = mkdtempSync(join(tmpdir(), "y7nt-cli-logs-"));
+    try {
+      const s1 = "BEARER_SECRET_ALPHA_111";
+      const s2 = "JSON_SECRET_BETA_222";
+      const s3 = "QUERY_SECRET_GAMMA_333";
+      const s4 = "AUTH_HEADER_DELTA_444";
+
+      // Test redactLogLine directly
+      assert.equal(redactLogLine(`Authorization: Bearer ${s1}`).includes(s1), false);
+      assert.equal(redactLogLine(`{"token":"${s2}"}`).includes(s2), false);
+      assert.equal(redactLogLine(`http://127.0.0.1:8080/ws?token=${s3}&ok=1`).includes(s3), false);
+      assert.equal(redactLogLine(`authorization: Basic ${s4}`).includes(s4), false);
+
+      // Missing log file
+      const missing = readBootLogs({ profile: profileDir });
+      assert.equal(missing.found, false);
+      assert.equal(missing.entries.length, 0);
+
+      // data/ fallback works
+      mkdirSync(join(profileDir, "data"), { recursive: true });
+      writeFileSync(
+        join(profileDir, "data", "y7nt-boot.log"),
+        "2026-12-31T08:00:00.000Z [INFO] from data fallback\n",
+        "utf8",
+      );
+      const fallback = readBootLogs({ profile: profileDir });
+      assert.equal(fallback.sourceLocation, "data");
+      assert.equal(fallback.entries[0].message, "from data fallback");
+
+      // logs/ wins over data/
+      mkdirSync(join(profileDir, "logs"), { recursive: true });
+      const logLines = [
+        `[2026-12-31T09:00:01.000Z] [INFO] boot ok Bearer ${s1}`,
+        `2026-12-31T09:00:02.000Z [WARN] payload {"token":"${s2}","ok":true}`,
+        `2026-12-31T09:00:03.000Z [ERROR] connect failed url=http://127.0.0.1/api?token=${s3}&v=1`,
+        `[2026-12-31T09:00:04.000Z] [ERROR] header authorization: ${s4}`,
+        `2026-12-31T09:00:05.000Z [INFO] ready`,
+        `2026-12-31T09:00:06.000Z [INFO] idle`,
+      ];
+      writeFileSync(join(profileDir, "logs", "y7nt-boot.log"), `${logLines.join("\n")}\n`, "utf8");
+
+      const out = [];
+      const err = [];
+      const io = { stdout: (l) => out.push(l), stderr: (l) => err.push(l) };
+
+      // Tail --lines 2
+      assert.equal(await runCli(["logs", "--profile", profileDir, "--lines", "2", "--json"], io), 0);
+      const tailJson = JSON.parse(out.join("\n"));
+      assert.equal(tailJson.sourceLocation, "logs");
+      assert.equal(tailJson.totalMatched, 6);
+      assert.equal(tailJson.entries.length, 2);
+      assert.equal(tailJson.entries[0].message, "ready");
+      assert.equal(tailJson.entries[1].message, "idle");
+
+      // Filter --level ERROR + tail --lines 10 returns both errors redacted
+      out.length = 0;
+      assert.equal(
+        await runCli(["logs", "--profile", profileDir, "--level", "ERROR", "--lines", "10", "--json"], io),
+        0,
+      );
+      const errJsonRaw = out.join("\n");
+      assert.equal(errJsonRaw.includes(s3), false);
+      assert.equal(errJsonRaw.includes(s4), false);
+      const errJson = JSON.parse(errJsonRaw);
+      assert.equal(errJson.entries.length, 2);
+      assert.equal(errJson.entries[0].level, "ERROR");
+      assert.ok(errJson.entries[0].message.includes("[REDACTED]"));
+
+      // Human-readable output never leaks any secret
+      out.length = 0;
+      assert.equal(await runCli(["logs", "--profile", profileDir], io), 0);
+      const textOut = out.join("\n");
+      for (const secret of [s1, s2, s3, s4]) {
+        assert.equal(textOut.includes(secret), false, `secret leaked in logs text output: ${secret}`);
+      }
+
+      // Lines cap works
+      const capped = readBootLogs({ profile: profileDir, lines: 999999 });
+      assert.equal(capped.limit, MAX_LOG_LINES);
+
+      // Invalid flags return exit 1
+      assert.equal(await runCli(["logs", "--profile", profileDir, "--level", "NOPE"], io), 1);
+      assert.equal(await runCli(["logs", "--profile", profileDir, "--lines", "0"], io), 1);
+      assert.equal(await runCli(["logs", "--profile", profileDir, "--lines"], io), 1);
+    } finally {
+      rmSync(profileDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("cli/plugin-audit", () => {
+  it("performs strictly read-only compatibility & perf-risk scan across manifests, slugs, deps, cycles, duplicates, thumbnail alias, native/wasm, and JS risk patterns", async () => {
+    const profileDir = mkdtempSync(join(tmpdir(), "y7nt-cli-audit-"));
+    const pluginsDir = join(profileDir, "plugins");
+    mkdirSync(join(profileDir, "data", "LiteLoader"), { recursive: true });
+    writeFileSync(
+      join(profileDir, "data", "LiteLoader", "config.json"),
+      JSON.stringify({ enable_plugins: true, disabled_plugins: ["dep-off"] }),
+      "utf8",
+    );
+
+    const mk = (dirName, manifest, files = {}) => {
+      const dir = join(pluginsDir, dirName);
+      mkdirSync(dir, { recursive: true });
+      if (manifest !== null) {
+        writeFileSync(
+          join(dir, "manifest.json"),
+          typeof manifest === "string" ? manifest : JSON.stringify(manifest),
+          "utf8",
+        );
+      }
+      for (const [rel, content] of Object.entries(files)) {
+        const target = join(dir, rel);
+        mkdirSync(join(target, ".."), { recursive: true });
+        writeFileSync(target, content, "utf8");
+      }
+    };
+
+    try {
+      // 1. Clean valid v4 plugin
+      mk("clean-v4", {
+        manifest_version: 4,
+        slug: "clean-v4",
+        name: "Clean V4",
+        version: "1.0.0",
+        type: "extension",
+      }, { "main.js": "export const ok = true;\n" });
+
+      // 2. Risky plugin with thumbnail alias, native/wasm, and all JS risk patterns
+      mk("risky-plugin", {
+        manifest_version: 4,
+        slug: "risky-plugin",
+        name: "Risky Plugin",
+        version: "2.1.0",
+        type: "extension",
+        thumbnail: "assets/thumb.png",
+        dependencies: ["missing-dep", "dep-off"],
+      }, {
+        "assets/thumb.png": "png",
+        "native/addon.node": "fake",
+        "wasm/engine.wasm": "fake",
+        "main.js": [
+          'const e = require.cache["electron"];',
+          "webContents._events.foo = [];",
+          "function onLogin(uid) { return uid; }",
+        ].join("\n"),
+        "renderer.js": [
+          "ipcRenderer.sendSync('sync-chan');",
+          "setInterval(() => {}, 1000);",
+          "const app = el.__vue_app__;",
+        ].join("\n"),
+      });
+
+      // 3. Disabled dependency
+      mk("dep-off", {
+        manifest_version: 4,
+        slug: "dep-off",
+        name: "Disabled Dep",
+        version: "0.1.0",
+      });
+
+      // 4. Cycle A <-> B
+      mk("cycle-a", {
+        manifest_version: 4,
+        slug: "cycle-a",
+        name: "Cycle A",
+        version: "1.0.0",
+        dependencies: ["cycle-b"],
+      });
+      mk("cycle-b", {
+        manifest_version: 4,
+        slug: "cycle-b",
+        name: "Cycle B",
+        version: "1.0.0",
+        dependencies: ["cycle-a"],
+      });
+
+      // 5. Duplicate slug across two dirs + invalid v4 / unsafe slug
+      mk("dup-dir-1", { manifest_version: 4, slug: "same-slug", name: "Dup 1", version: "1.0.0" });
+      mk("dup-dir-2", { manifest_version: 4, slug: "same-slug", name: "Dup 2", version: "1.0.0" });
+      mk("bad-slug-dir", { manifest_version: 3, slug: "../bad", name: "Bad", version: "0.0.1" });
+
+      const out = [];
+      const err = [];
+      const io = { stdout: (l) => out.push(l), stderr: (l) => err.push(l) };
+
+      const code = await runCli(["plugin", "audit", "--profile", profileDir, "--json"], io);
+      assert.equal(code, 0);
+      assert.equal(err.length, 0);
+      const report = JSON.parse(out.join("\n"));
+      assert.equal(report.readOnly, true);
+      assert.equal(report.summary.totalPlugins, 8);
+      assert.equal(report.summary.disabled, 1);
+      assert.equal(report.summary.nativeAddonPlugins, 1);
+      assert.equal(report.summary.wasmPlugins, 1);
+      assert.deepEqual(report.summary.duplicateSlugs, ["same-slug"]);
+      assert.equal(report.summary.dependencyCycles.length, 1);
+
+      const clean = report.plugins.find((p) => p.dirName === "clean-v4");
+      assert.equal(clean.status, "ok");
+      assert.equal(clean.manifestValid, true);
+
+      const risky = report.plugins.find((p) => p.dirName === "risky-plugin");
+      assert.equal(risky.risks.sendSync, 1);
+      assert.equal(risky.risks.setInterval, 1);
+      assert.equal(risky.risks.requireCacheElectron, 1);
+      assert.equal(risky.risks.webContentsEvents, 1);
+      assert.equal(risky.risks.onLogin, 1);
+      assert.equal(risky.risks.vueHooks, 1);
+      assert.ok(risky.findings.some((f) => f.code === "thumbnail-alias"));
+      assert.ok(risky.findings.some((f) => f.code === "dep-missing"));
+      assert.ok(risky.findings.some((f) => f.code === "dep-disabled"));
+      assert.ok(risky.findings.some((f) => f.code === "native-node-addon"));
+      assert.ok(risky.findings.some((f) => f.code === "wasm-module"));
+
+      const bad = report.plugins.find((p) => p.dirName === "bad-slug-dir");
+      assert.equal(bad.manifestValid, false);
+      assert.equal(bad.status, "error");
+      assert.ok(bad.findings.some((f) => f.code === "unsafe-slug"));
+      assert.ok(bad.findings.some((f) => f.code === "manifest-not-v4"));
+
+      // Human-readable table output works cleanly
+      out.length = 0;
+      assert.equal(await runCli(["plugin", "audit", "--profile", profileDir], io), 0);
+      const table = out.join("\n");
+      assert.ok(table.includes("Y7NT Plugin Audit (read-only)"));
+      assert.ok(table.includes("risky-plugin"));
+      assert.ok(table.includes("same-slug"));
+      assert.ok(table.includes("Cycles"));
+
+      // Direct API matches
+      const direct = auditPlugins({ profile: profileDir });
+      assert.equal(direct.summary.totalPlugins, 8);
+    } finally {
+      rmSync(profileDir, { recursive: true, force: true });
     }
   });
 });

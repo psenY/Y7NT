@@ -405,9 +405,10 @@ export function createUnifiedPreloadRegistry(
     };
     entriesById.set(id, record);
 
-    const targets = sessionPartition
-      ? [...(sessionsByPartition.get(sessionPartition) ?? [])]
-      : getAllSessionStates();
+    const targets =
+      sessionPartition !== undefined
+        ? [...(sessionsByPartition.get(sessionPartition) ?? [])]
+        : getAllSessionStates();
     for (const state of targets) {
       ensureFrameworkEntries(state);
     }
@@ -446,9 +447,10 @@ export function createUnifiedPreloadRegistry(
     }
     entriesById.delete(id);
 
-    const targets = existing.partition
-      ? [...(sessionsByPartition.get(existing.partition) ?? [])]
-      : getAllSessionStates();
+    const targets =
+      existing.partition !== undefined
+        ? [...(sessionsByPartition.get(existing.partition) ?? [])]
+        : getAllSessionStates();
     for (const state of targets) {
       removeFrameworkEntryFromSession(state, id, existing.normalizedPath);
     }
@@ -456,9 +458,10 @@ export function createUnifiedPreloadRegistry(
   };
 
   const sync = (sessionPartition?: string): void => {
-    const targets = sessionPartition
-      ? [...(sessionsByPartition.get(sessionPartition) ?? [])]
-      : getAllSessionStates();
+    const targets =
+      sessionPartition !== undefined
+        ? [...(sessionsByPartition.get(sessionPartition) ?? [])]
+        : getAllSessionStates();
     for (const state of targets) {
       ensureFrameworkEntries(state);
     }

@@ -22,7 +22,7 @@ import {
 const require = createRequire(import.meta.url);
 globalThis[Symbol.for("y7nt.launcher.testing")] = true;
 const launcherEntry = process.env.Y7NT_LAUNCHER_BUNDLE || "../dist/launcher.cjs";
-const { startLiveLauncher } = require(launcherEntry);
+const { buildLivePreloadBundleCode, startLiveLauncher } = require(launcherEntry);
 
 function makeTempDir(prefix = "y7nt-launcher-") {
   return mkdtempSync(join(tmpdir(), prefix));
@@ -589,7 +589,15 @@ describe("launcher/full-live-boot", () => {
         { peerId: 2 },
         { cmdName: "nodeIKernelSessionListener/onSessionInitComplete", payload: { uid: "u_999" } },
       );
-      await new Promise((r) => setTimeout(r, 20));
+      const deadline = Date.now() + 2000;
+      while (
+        Date.now() < deadline &&
+        (!events.some((e) => e.type === "lite-tools:onLogin" && e.uid === "u_999") ||
+          !events.some((e) => e.type === "lite-tools:ipc-login" && e.uid === "u_999"))
+      ) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      await new Promise((r) => setTimeout(r, 25));
       const loginEvents = events.filter((e) => e.type === "lite-tools:onLogin" && e.uid === "u_999");
       assert.equal(loginEvents.length, 1, "onLogin must be deduped per uid");
       assert.ok(events.some((e) => e.type === "lite-tools:ipc-login" && e.uid === "u_999"));
@@ -1551,5 +1559,125 @@ describe("launcher/v06-safe-mode-and-perf", () => {
       await handle.dispose();
       rmSync(profileDir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("launcher/preload-slimming", () => {
+  it("slims 0-plugin and 7-plugin preload bundles with lossless hydration and $-prefix round-tripping", () => {
+    const baseData = {
+      versions: { qqnt: "9.9.33-51728", liteloader: "4.0.0-y7nt-compat", y7nt: "0.8.0" },
+      os: { platform: "win32" },
+      package: {
+        liteloader: { name: "LiteLoaderQQNT", version: "4.0.0-y7nt-compat" },
+        qqnt: { version: "9.9.33-51728", buildVersion: "51728" },
+      },
+      path: {
+        root: "C:\\Users\\user\\Downloads\\LiteLoaderQQNT",
+        profile: "C:\\Users\\user\\Downloads\\LiteLoaderQQNT",
+        data: "C:\\Users\\user\\Downloads\\LiteLoaderQQNT\\data",
+        plugins: "C:\\Users\\user\\Downloads\\LiteLoaderQQNT\\plugins",
+      },
+      plugins: {},
+    };
+
+    const empty = buildLivePreloadBundleCode({
+      liteLoaderData: baseData,
+      mode: "gui",
+      plugins: [],
+      installVueHelper: false,
+      settingsUiUrl: "y7nt://internal/settings-ui.js",
+    });
+    const emptyBytes = Buffer.byteLength(empty, "utf8");
+    assert.ok(emptyBytes < 10_500, `expected empty lazy bundle < 10500 B, got ${emptyBytes} B`);
+
+    const plugins = [];
+    const llPlugins = {};
+    for (let i = 1; i <= 7; i++) {
+      const slug = `sample-plugin-${i}`;
+      const pPath = `${baseData.path.plugins}\\${slug}`;
+      llPlugins[slug] = {
+        disabled: false,
+        incompatible: false,
+        manifest: {
+          manifest_version: 4,
+          type: "extension",
+          name: i === 7 ? "$0|literal" : `Sample Plugin ${i}`,
+          slug,
+          description: `Sample description ${i}`,
+          version: `1.2.${i}`,
+          platform: ["win32", "linux", "darwin"],
+          injects: { main: "./dist/main.js", preload: "./dist/preload.js", renderer: "./dist/renderer.js" },
+        },
+        path: {
+          plugin: i === 7 ? "$0|raw-plugin" : pPath,
+          data: `${baseData.path.data}\\${slug}`,
+          injects: {
+            main: `${pPath}\\dist\\main.js`,
+            preload: `${pPath}\\dist\\preload.js`,
+            renderer: `${pPath}\\dist\\renderer.js`,
+          },
+        },
+      };
+      plugins.push({
+        slug,
+        name: i === 7 ? "$0|literal" : slug,
+        thumb: `local:///${pPath.replace(/\\/g, "/")}/icon.png`,
+        pluginPath: pPath,
+        filename: `${pPath}\\dist\\preload.js`,
+        dirname: `${pPath}\\dist`,
+        preloadSource: `globalThis.__p[${i - 1}] = __filename;`,
+        rendererUrl: `local:///${pPath.replace(/\\/g, "/")}/dist/renderer.js`,
+      });
+    }
+
+    const seven = buildLivePreloadBundleCode({
+      liteLoaderData: { ...baseData, plugins: llPlugins },
+      mode: "gui",
+      plugins,
+      installVueHelper: false,
+      settingsUiUrl: "y7nt://internal/settings-ui.js",
+    });
+    const sevenBytes = Buffer.byteLength(seven, "utf8");
+    // Un-slimmed baseline for this exact 7-plugin payload was ~22 KB+; assert meaningful slimming
+    assert.ok(sevenBytes < 20_000, `expected slimmed 7-plugin bundle < 20000 B, got ${sevenBytes} B`);
+    assert.doesNotThrow(() => new Function(seven));
+
+    // Hydrate in isolated VM and verify exact lossless restoration
+    const exposed = {};
+    const sb = {
+      console,
+      Symbol,
+      Object,
+      Array,
+      Set,
+      Map,
+      Promise,
+      Error,
+      JSON,
+      __p: [],
+      require: (id) =>
+        id === "electron"
+          ? {
+              contextBridge: { exposeInMainWorld: (k, v) => { exposed[k] = v; } },
+              ipcRenderer: { invoke: async () => true },
+            }
+          : {},
+      document: {
+        readyState: "complete",
+        head: { appendChild() {} },
+        createElement: (t) => ({ tag: t }),
+        addEventListener() {},
+      },
+    };
+    sb.globalThis = sb;
+    vm.runInNewContext(seven, sb);
+
+    assert.deepEqual(JSON.parse(JSON.stringify(exposed.LiteLoader.plugins)), llPlugins);
+    assert.equal(exposed.LiteLoader.plugins["sample-plugin-7"].path.plugin, "$0|raw-plugin");
+    const report = sb[Symbol.for("y7nt.preload.report")];
+    assert.equal(report.executedPreloads.length, 7);
+    assert.equal(report.rendererUrls.length, 7);
+    assert.equal(report.rendererUrls[0], plugins[0].rendererUrl);
+    assert.equal(sb.__p[0], plugins[0].filename);
   });
 });

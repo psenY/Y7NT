@@ -772,3 +772,600 @@ test("Milky v1.3.0 wave-2 hardening: event filtering/dedup, at_nt_uid, >2^53 msg
 
   await bundle.disposeAll();
 });
+
+test("Milky SSE /event fallback stream enforces auth, headers, formatting, keepalive ping, backpressure, and cleanup", async () => {
+  const createStreamingResponse = () => {
+    const listeners = new Map();
+    const res = {
+      statusCode: 200,
+      headers: {},
+      chunks: [],
+      headersFlushed: false,
+      writableLength: 0,
+      destroyed: false,
+      writableEnded: false,
+      sent: false,
+      status(code) {
+        this.statusCode = code;
+        return this;
+      },
+      header(name, value) {
+        this.headers[name.toLowerCase()] = value;
+        return this;
+      },
+      json(data) {
+        this.body = data;
+        this.sent = true;
+      },
+      text(content) {
+        this.body = content;
+        this.sent = true;
+      },
+      send(body) {
+        this.body = body;
+        this.sent = true;
+      },
+      empty(code = 204) {
+        this.statusCode = code;
+        this.sent = true;
+      },
+      flushHeaders() {
+        this.headersFlushed = true;
+      },
+      write(chunk) {
+        if (this.writableEnded || this.destroyed) return false;
+        this.chunks.push(chunk);
+        return true;
+      },
+      end() {
+        if (this.writableEnded) return;
+        this.writableEnded = true;
+        this.emit("close");
+      },
+      on(event, fn) {
+        if (!listeners.has(event)) listeners.set(event, new Set());
+        listeners.get(event).add(fn);
+      },
+      off(event, fn) {
+        listeners.get(event)?.delete(fn);
+      },
+      emit(event, ...args) {
+        for (const fn of [...(listeners.get(event) ?? [])]) fn(...args);
+      },
+    };
+    return res;
+  };
+
+  const bundle = createMockPluginContext({
+    manifest: { id: "bot-milky" },
+    account: { uin: "10001", nick: "SseBot" },
+  });
+  const inst = milky.attachMilkyPlugin(bundle.ctx, {
+    ssePingIntervalMs: 25,
+    sseMaxBufferedBytes: 1024,
+  });
+
+  const sseRoute = bundle.registeredRoutes.find(
+    (r) => r.method === "GET" && r.path === "/event",
+  );
+  assert.ok(sseRoute, "GET /event fallback route must be registered");
+  assert.equal(sseRoute.options?.auth, true);
+
+  // Unauthenticated request -> 401
+  const unauthRes = createMockResponse();
+  await sseRoute.handler(
+    { method: "GET", path: "/event", rawUrl: "/api/plugins/bot-milky/event", params: {}, query: {}, headers: {}, authenticated: false },
+    unauthRes,
+  );
+  assert.equal(unauthRes.statusCode, 401);
+  assert.equal(unauthRes.body.retcode, -401);
+
+  // Non-streaming RouterResponse -> 501
+  const plainRes = createMockResponse();
+  await sseRoute.handler(
+    { method: "GET", path: "/event", rawUrl: "/api/plugins/bot-milky/event", params: {}, query: {}, headers: {}, authenticated: true },
+    plainRes,
+  );
+  assert.equal(plainRes.statusCode, 501);
+  assert.equal(plainRes.body.retcode, -501);
+
+  // Streaming client 1 (healthy) & client 2 (slow backpressure)
+  const healthyRes = createStreamingResponse();
+  const slowRes = createStreamingResponse();
+  await sseRoute.handler(
+    { method: "GET", path: "/event", rawUrl: "/api/plugins/bot-milky/event", params: {}, query: {}, headers: {}, authenticated: true },
+    healthyRes,
+  );
+  await sseRoute.handler(
+    { method: "GET", path: "/event", rawUrl: "/api/plugins/bot-milky/event", params: {}, query: {}, headers: {}, authenticated: true },
+    slowRes,
+  );
+
+  assert.equal(healthyRes.statusCode, 200);
+  assert.equal(healthyRes.headers["content-type"], "text/event-stream; charset=utf-8");
+  assert.equal(healthyRes.headers["cache-control"], "no-cache");
+  assert.equal(healthyRes.headers["connection"], "keep-alive");
+  assert.equal(healthyRes.headers["x-accel-buffering"], "no");
+  assert.equal(healthyRes.headersFlushed, true);
+  assert.equal(inst.events.getSseClientCount(), 2);
+
+  // Slow client exceeds maxBufferedBytes -> dropped before write
+  slowRes.writableLength = 2048;
+  await inst.events.emit({
+    time: 1735601000,
+    self_id: 10001,
+    event_type: "bot_offline",
+    data: { reason: "test-sse" },
+  });
+
+  assert.equal(slowRes.writableEnded, true);
+  assert.equal(slowRes.chunks.length, 0);
+  assert.equal(inst.events.getSseClientCount(), 1);
+  assert.equal(healthyRes.chunks.length, 1);
+  assert.match(healthyRes.chunks[0], /^event: bot_offline\ndata: \{.*"reason":"test-sse".*\}\n\n$/);
+
+  // Wait for keepalive ping comment
+  await new Promise((r) => setTimeout(r, 45));
+  assert.ok(healthyRes.chunks.some((c) => c === ": ping\n\n"));
+
+  // Disconnect stops further pings and drops client count to 0
+  healthyRes.end();
+  assert.equal(inst.events.getSseClientCount(), 0);
+  const countAfterClose = healthyRes.chunks.length;
+  await new Promise((r) => setTimeout(r, 45));
+  assert.equal(healthyRes.chunks.length, countAfterClose);
+
+  // Dispose cleans up any remaining SSE clients
+  const res3 = createStreamingResponse();
+  await sseRoute.handler(
+    { method: "GET", path: "/event", rawUrl: "/api/plugins/bot-milky/event", params: {}, query: {}, headers: {}, authenticated: true },
+    res3,
+  );
+  assert.equal(inst.events.getSseClientCount(), 1);
+  await bundle.disposeAll();
+  assert.equal(inst.events.getSseClientCount(), 0);
+  assert.equal(res3.writableEnded, true);
+});
+
+test("Milky SSE wires into HostRouter ctx.router.sse() when available", async () => {
+  const bundle = createMockPluginContext({
+    manifest: { id: "bot-milky" },
+    account: { uin: "10001", nick: "SseHostBot" },
+  });
+  let sseRouteEntry;
+  bundle.ctx.router.sse = (path, handler, options) => {
+    sseRouteEntry = { path, handler, options };
+    return () => {
+      sseRouteEntry = undefined;
+    };
+  };
+
+  const inst = milky.attachMilkyPlugin(bundle.ctx, {
+    ssePingIntervalMs: 25,
+    sseMaxBufferedBytes: 512,
+  });
+
+  assert.ok(sseRouteEntry, "ctx.router.sse('/event') should be used when present");
+  assert.equal(sseRouteEntry.path, "/event");
+  assert.equal(sseRouteEntry.options?.auth, true);
+  assert.equal(
+    bundle.registeredRoutes.find((r) => r.method === "GET" && r.path === "/event"),
+    undefined,
+    "Should not register duplicate GET /event when ctx.router.sse is available",
+  );
+
+  const createHostSseConn = (id, authenticated = true) => {
+    const closeHandlers = new Set();
+    return {
+      id,
+      path: "/api/plugins/bot-milky/event",
+      authenticated,
+      closed: false,
+      bufferedAmount: 0,
+      events: [],
+      comments: [],
+      send(event, data) {
+        this.events.push({ event, data });
+        return true;
+      },
+      comment(text = "ping") {
+        this.comments.push(text);
+        return true;
+      },
+      close() {
+        if (this.closed) return;
+        this.closed = true;
+        for (const h of closeHandlers) h();
+      },
+      onClose(h) {
+        closeHandlers.add(h);
+        return () => closeHandlers.delete(h);
+      },
+    };
+  };
+
+  const unauthConn = createHostSseConn("sse-u", false);
+  await sseRouteEntry.handler(unauthConn);
+  assert.equal(unauthConn.closed, true);
+  assert.equal(inst.events.getSseClientCount(), 0);
+
+  const okConn = createHostSseConn("sse-ok", true);
+  await sseRouteEntry.handler(okConn);
+  assert.equal(inst.events.getSseClientCount(), 1);
+
+  await inst.events.emit({
+    time: 1735602000,
+    self_id: 10001,
+    event_type: "group_name_change",
+    data: { group_id: 30001, new_group_name: "Renamed", operator_id: 10002 },
+  });
+  assert.equal(okConn.events.length, 1);
+  assert.equal(okConn.events[0].event, "group_name_change");
+  assert.equal(okConn.events[0].data.data.new_group_name, "Renamed");
+
+  await new Promise((r) => setTimeout(r, 40));
+  assert.ok(okConn.comments.includes("ping"));
+
+  okConn.bufferedAmount = 9999;
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(okConn.closed, true);
+  assert.equal(inst.events.getSseClientCount(), 0);
+
+  await bundle.disposeAll();
+  assert.equal(sseRouteEntry, undefined);
+});
+
+test("Milky WS transport hardening: optional ping/pong keepalive, pong timeout, readyState & bufferedAmount guard", async () => {
+  const bundle = createMockPluginContext({
+    manifest: { id: "bot-milky" },
+    account: { uin: "10001", nick: "WsHardBot" },
+  });
+  const inst = milky.attachMilkyPlugin(bundle.ctx, {
+    wsPingIntervalMs: 25,
+    wsMaxBufferedBytes: 1024,
+  });
+
+  // 1. Minimal client without ping()/onPong() works safely
+  const legacyWs = createMockWsConnection("ws-legacy");
+  inst.events.addWsClient(legacyWs);
+
+  // 2. Client with ping()/onPong() receives ping and stays alive when pong replies
+  const makeHeartbeatWs = (id, autoPong) => {
+    const base = createMockWsConnection(id);
+    const pongHandlers = new Set();
+    const closes = [];
+    let pings = 0;
+    return {
+      ...base,
+      readyState: 1,
+      bufferedAmount: 0,
+      closes,
+      getPings: () => pings,
+      ping() {
+        pings += 1;
+        if (autoPong) {
+          for (const h of pongHandlers) h(new Uint8Array());
+        }
+      },
+      onPong(h) {
+        pongHandlers.add(h);
+        return () => pongHandlers.delete(h);
+      },
+      close(code, reason) {
+        closes.push({ code, reason });
+        base.close(code, reason);
+      },
+    };
+  };
+
+  const aliveWs = makeHeartbeatWs("ws-alive", true);
+  const deadWs = makeHeartbeatWs("ws-dead", false);
+  const slowWs = makeHeartbeatWs("ws-slow", true);
+  slowWs.bufferedAmount = 2048;
+  const connectingWs = makeHeartbeatWs("ws-connecting", true);
+  connectingWs.readyState = 0;
+  const closedWs = makeHeartbeatWs("ws-closed", true);
+  closedWs.readyState = 3;
+
+  inst.events.addWsClient(aliveWs);
+  inst.events.addWsClient(deadWs);
+  inst.events.addWsClient(slowWs);
+  inst.events.addWsClient(connectingWs);
+  inst.events.addWsClient(closedWs);
+
+  await inst.events.emit({
+    time: 1735603000,
+    self_id: 10001,
+    event_type: "bot_offline",
+    data: { reason: "ws-bp" },
+  });
+
+  assert.equal(legacyWs.sent.length, 1);
+  assert.equal(aliveWs.sent.length, 1);
+  assert.equal(slowWs.sent.length, 0);
+  assert.equal(slowWs.closes[0]?.code, 1008);
+  assert.equal(connectingWs.sent.length, 0);
+  assert.equal(connectingWs.isClosed(), false);
+  assert.equal(closedWs.sent.length, 0);
+
+  // Wait for 2 ping cycles so deadWs times out on missing pong while aliveWs stays open
+  await new Promise((r) => setTimeout(r, 75));
+  assert.ok(aliveWs.getPings() >= 1);
+  assert.equal(aliveWs.isClosed(), false);
+  assert.equal(deadWs.isClosed(), true);
+  assert.equal(deadWs.closes[0]?.code, 1001);
+  assert.equal(deadWs.closes[0]?.reason, "Pong timeout");
+
+  await bundle.disposeAll();
+  const pingsAtDispose = aliveWs.getPings();
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(aliveWs.getPings(), pingsAtDispose);
+});
+
+test("Milky v1.3.0 wave-4 actions: all 42 actions, -501/-400/-503 guards, happy paths, and nickname fallback", async () => {
+  const wrapperNode = new MockWrapperNode();
+  const bundle = createMockPluginContext({
+    manifest: { id: "bot-milky", version: "0.8.0", engines: { y7nt: ">=0.8.0", qqnt: "9.9.33" } },
+    wrapperNode,
+    account: { uin: "10001", uid: "u_10001" }, // nick intentionally omitted
+  });
+  const inst = milky.attachMilkyPlugin(bundle.ctx);
+  assert.equal(inst.actions.list().length, 42);
+
+  // get_login_info nickname fallback ""
+  const loginFallback = await inst.actions.execute("get_login_info");
+  assert.deepEqual(loginFallback, { uin: 10001, nickname: "" });
+
+  const newActionCases = [
+    ["get_user_profile", { user_id: 20001 }],
+    ["get_friend_requests", { limit: 10 }],
+    ["set_group_member_special_title", { group_id: 30001, user_id: 20001, special_title: "MVP" }],
+    ["get_group_announcements", { group_id: 30001 }],
+    ["send_group_announcement", { group_id: 30001, content: "Notice!" }],
+    ["rename_group_file_folder", { group_id: 30001, folder_id: "d1", new_folder_name: "Docs" }],
+    ["delete_group_file_folder", { group_id: 30001, folder_id: "d1" }],
+    ["move_group_file", { group_id: 30001, file_id: "f1", target_folder_id: "d2" }],
+    ["get_forwarded_messages", { forward_id: "fwd-1" }],
+    ["get_resource_temp_url", { resource_id: "res-1" }],
+  ];
+
+  // -501 when native methods are absent
+  for (const [action, params] of newActionCases) {
+    await assert.rejects(
+      () => inst.actions.execute(action, params),
+      (err) => err.retcode === -501 && err.statusCode === 501,
+      `Expected -501 for missing native method on ${action}`,
+    );
+  }
+
+  // -400 validation
+  const invalidCases = [
+    ["get_user_profile", {}],
+    ["get_friend_requests", { limit: "bad" }],
+    ["set_group_member_special_title", { group_id: 30001, user_id: 20001, special_title: 123 }],
+    ["get_group_announcements", {}],
+    ["send_group_announcement", { group_id: 30001, content: "" }],
+    ["rename_group_file_folder", { group_id: 30001, folder_id: "d1" }],
+    ["delete_group_file_folder", { group_id: 30001 }],
+    ["move_group_file", { group_id: 30001, file_id: "f1" }],
+    ["get_forwarded_messages", {}],
+    ["get_resource_temp_url", {}],
+  ];
+  for (const [action, params] of invalidCases) {
+    await assert.rejects(
+      () => inst.actions.execute(action, params),
+      (err) => err.retcode === -400 && err.statusCode === 400,
+      `Expected -400 for invalid params on ${action}`,
+    );
+  }
+
+  // -503 when logged out
+  bundle.setAccount(undefined);
+  for (const [action, params] of newActionCases) {
+    await assert.rejects(
+      () => inst.actions.execute(action, params),
+      (err) => err.retcode === -503 && err.statusCode === 503,
+      `Expected -503 when logged out on ${action}`,
+    );
+  }
+  bundle.setAccount({ uin: "10001", uid: "u_10001", nick: "Wave4Bot" });
+
+  // Wire mock native methods and verify happy paths
+  const buddySvc = wrapperNode.getService("Buddy");
+  const groupSvc = wrapperNode.getService("Group");
+  const msgSvc = wrapperNode.getService("Msg");
+  const richMedia = wrapperNode.getService("RichMedia");
+
+  buddySvc.getUidByUin = (uin) => (uin === "20001" ? "u_20001" : undefined);
+  buddySvc.getBuddyInfo = () => ({
+    nick: "Alice",
+    qid: "alice_id",
+    age: 22,
+    sex: 2,
+    remark: "Bestie",
+    longNick: "hello world",
+    qqLevel: 48,
+    country: "CN",
+    city: "Shanghai",
+    school: "SJTU",
+  });
+  buddySvc.getBuddyReqList = () => ({
+    buddyReqs: [
+      {
+        reqTime: 1735600000,
+        friendUin: 20009,
+        friendUid: "u_20009",
+        targetUin: 10001,
+        state: "pending",
+        extWords: "hi!",
+        reqSubType: "group",
+        doubt: false,
+      },
+    ],
+  });
+  const approvals = [];
+  buddySvc.approvalFriendRequest = (req) => {
+    approvals.push(req);
+    return { ok: true };
+  };
+
+  let specialTitleCall;
+  groupSvc.modifyMemberSpecialTitle = (gid, uid, title) => {
+    specialTitleCall = { gid, uid, title };
+  };
+  groupSvc.getGroupBulletinList = () => ({
+    feeds: [
+      { feedsId: "ann-1", senderUin: 10001, publishTime: 1735600010, text: "Welcome", picUrl: "https://example.com/a.png" },
+    ],
+  });
+  groupSvc.publishGroupBulletin = (_gid, info) => ({ feedsId: `ann-${info.content.length}` });
+
+  const fileOps = [];
+  richMedia.renameGroupFileFolder = (gid, fid, name) => fileOps.push(["rename", gid, fid, name]);
+  richMedia.deleteGroupFileFolder = (gid, fid) => fileOps.push(["delete", gid, fid]);
+  richMedia.moveGroupFile = (gid, fileId, src, dst) => fileOps.push(["move", gid, fileId, src, dst]);
+  richMedia.getResourceTempUrl = (rid) => ({ url: `https://cdn.example.com/${rid}` });
+
+  msgSvc.getMultiMsg = (fwdId) => ({
+    msgList: [
+      { chatType: 2, peerUin: 30001, msgSeq: 101, senderUin: 20001, msgTime: 1735600050, elements: [{ textElement: { content: `fwd:${fwdId}`, atType: 0 } }] },
+    ],
+  });
+
+  const profile = await inst.actions.execute("get_user_profile", { user_id: 20001 });
+  assert.equal(profile.nickname, "Alice");
+  assert.equal(profile.qid, "alice_id");
+  assert.equal(profile.bio, "hello world");
+  assert.equal(profile.level, 48);
+
+  const reqs = await inst.actions.execute("get_friend_requests", { limit: 10 });
+  assert.equal(reqs.requests.length, 1);
+  assert.equal(reqs.requests[0].initiator_uid, "u_20009");
+  assert.equal(reqs.requests[0].state, "pending");
+
+  await inst.actions.execute("accept_friend_request", { initiator_uid: "u_20009", is_filtered: true });
+  await inst.actions.execute("reject_friend_request", { initiator_uid: "u_20009", reason: "nope" });
+  assert.deepEqual(approvals, [
+    { friendUid: "u_20009", accept: true, isFiltered: true },
+    { friendUid: "u_20009", accept: false, reason: "nope" },
+  ]);
+
+  await inst.actions.execute("set_group_member_special_title", { group_id: 30001, user_id: 20001, special_title: "MVP" });
+  assert.deepEqual(specialTitleCall, { gid: "30001", uid: "u_20001", title: "MVP" });
+
+  const anns = await inst.actions.execute("get_group_announcements", { group_id: 30001 });
+  assert.equal(anns.announcements[0].announcement_id, "ann-1");
+  assert.equal(anns.announcements[0].image_url, "https://example.com/a.png");
+
+  const sentAnn = await inst.actions.execute("send_group_announcement", { group_id: 30001, content: "Hello" });
+  assert.equal(sentAnn.announcement_id, "ann-5");
+
+  await inst.actions.execute("rename_group_file_folder", { group_id: 30001, folder_id: "d1", new_folder_name: "Docs" });
+  await inst.actions.execute("delete_group_file_folder", { group_id: 30001, folder_id: "d1" });
+  await inst.actions.execute("move_group_file", { group_id: 30001, file_id: "f1", target_folder_id: "d2" });
+  assert.deepEqual(fileOps, [
+    ["rename", "30001", "d1", "Docs"],
+    ["delete", "30001", "d1"],
+    ["move", "30001", "f1", "/", "d2"],
+  ]);
+
+  const fwd = await inst.actions.execute("get_forwarded_messages", { forward_id: "fwd-42" });
+  assert.equal(fwd.messages.length, 1);
+  assert.equal(fwd.messages[0].segments[0].data.text, "fwd:fwd-42");
+
+  const tempUrl = await inst.actions.execute("get_resource_temp_url", { resource_id: "res-9" });
+  assert.equal(tempUrl.url, "https://cdn.example.com/res-9");
+
+  await bundle.disposeAll();
+});
+
+test("Milky v1.3.0 wave-4 event mappers: bot_offline, group_admin_change, group_mute, group_whole_mute, group_name_change + dedup", async () => {
+  // Pure mapper checks
+  const offStr = milky.ntqqEventToMilkyEvents("Session", "onKickedOffLine", ["logged in elsewhere"], 10001);
+  assert.equal(offStr[0].event_type, "bot_offline");
+  assert.equal(offStr[0].data.reason, "logged in elsewhere");
+
+  const offObj = milky.ntqqEventToMilkyEvents("Msg", "onBotOffline", [{ tipsDesc: "kicked" }], 10001);
+  assert.equal(offObj[0].event_type, "bot_offline");
+  assert.equal(offObj[0].data.reason, "kicked");
+
+  const adminUp = milky.ntqqEventToMilkyEvents(
+    "Group",
+    "onGroupAdminChange",
+    [{ groupCode: 30001, memberUin: 20001, isSet: true, operatorUin: 10001 }],
+    10001,
+  );
+  assert.deepEqual(adminUp[0].data, { group_id: 30001, user_id: 20001, is_set: true, operator_id: 10001 });
+
+  const adminInvalid = milky.ntqqEventToMilkyEvents("Group", "onGroupAdminChange", [{ groupCode: 0, memberUin: 20001 }], 10001);
+  assert.equal(adminInvalid.length, 0);
+
+  const memberMute = milky.ntqqEventToMilkyEvents(
+    "Group",
+    "onMemberShutUp",
+    [{ groupCode: 30001, memberUin: 20001, operatorUin: 10001, timeStamp: 600 }],
+    10001,
+  );
+  assert.equal(memberMute[0].event_type, "group_mute");
+  assert.deepEqual(memberMute[0].data, { group_id: 30001, user_id: 20001, operator_id: 10001, duration: 600 });
+
+  const wholeMuteViaAll = milky.ntqqEventToMilkyEvents(
+    "Group",
+    "onGroupWholeMute",
+    [{ groupCode: 30001, operatorUin: 10001, is_mute: true }],
+    10001,
+  );
+  assert.equal(wholeMuteViaAll[0].event_type, "group_whole_mute");
+  assert.deepEqual(wholeMuteViaAll[0].data, { group_id: 30001, operator_id: 10001, is_mute: true });
+
+  const wholeMuteViaZeroUser = milky.ntqqEventToMilkyEvents(
+    "Group",
+    "onShutUp",
+    [{ groupCode: 30001, user_id: 0, operatorUin: 10001, allShutUp: false }],
+    10001,
+  );
+  assert.equal(wholeMuteViaZeroUser[0].event_type, "group_whole_mute");
+  assert.equal(wholeMuteViaZeroUser[0].data.is_mute, false);
+
+  const nameChange = milky.ntqqEventToMilkyEvents(
+    "Group",
+    "onGroupNameChange",
+    [{ groupCode: 30001, groupName: "New Name", operatorUin: 10001 }],
+    10001,
+  );
+  assert.equal(nameChange[0].event_type, "group_name_change");
+  assert.deepEqual(nameChange[0].data, { group_id: 30001, new_group_name: "New Name", operator_id: 10001 });
+
+  // Unrelated onGroupDetailInfoChange without explicit newGroupName must NOT emit group_name_change
+  const unrelatedDetail = milky.ntqqEventToMilkyEvents(
+    "Group",
+    "onGroupDetailInfoChange",
+    [{ groupCode: 30001, groupName: "Old Name", memberCount: 55 }],
+    10001,
+  );
+  assert.equal(unrelatedDetail.length, 0);
+
+  // Dispatcher integration + dedup across services
+  const bundle = createMockPluginContext({
+    manifest: { id: "bot-milky" },
+    account: { uin: "10001", nick: "EvBot" },
+  });
+  const inst = milky.attachMilkyPlugin(bundle.ctx);
+  const ws = createMockWsConnection("ws-new-events");
+  inst.events.addWsClient(ws);
+
+  bundle.ctx.native.hub.dispatch("Session", "onKickedOffLine", [{ reason: "dup-kick" }]);
+  bundle.ctx.native.hub.dispatch("Msg", "onKickedOffLine", [{ reason: "dup-kick" }]);
+  bundle.ctx.native.hub.dispatch("Group", "onGroupAdminChange", [{ groupCode: 30001, memberUin: 20001, isSet: false, operatorUin: 10001 }]);
+  bundle.ctx.native.hub.dispatch("Group", "onMemberShutUp", [{ groupCode: 30001, memberUin: 20002, operatorUin: 10001, timeStamp: 120 }]);
+  bundle.ctx.native.hub.dispatch("Group", "onGroupWholeMute", [{ groupCode: 30001, operatorUin: 10001, is_mute: true }]);
+  bundle.ctx.native.hub.dispatch("Group", "onGroupNameChange", [{ groupCode: 30001, newGroupName: "Updated", operatorUin: 10001 }]);
+
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(
+    ws.sent.map((e) => e.event_type),
+    ["bot_offline", "group_admin_change", "group_mute", "group_whole_mute", "group_name_change"],
+  );
+
+  await bundle.disposeAll();
+});

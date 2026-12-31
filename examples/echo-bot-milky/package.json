@@ -1,0 +1,14 @@
+{
+  "name": "y7nt-example-echo-bot-milky",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Zero-dependency Node 22+ Milky v1.3.0 echo bot example for Y7NT",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "start": "node bot.mjs"
+  }
+}

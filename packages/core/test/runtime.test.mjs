@@ -28,6 +28,7 @@ const {
   encodeWsFrame,
   resolveDependencyGraph,
   satisfiesSemver,
+  timingSafeEqualToken,
   validateManifest,
 } = await import(runtimeBundlePath);
 
@@ -237,6 +238,28 @@ describe("runtime/manifest-validator", () => {
     assert.deepEqual(cyclic.cycle, ["cyc-1", "cyc-2"]);
     assert.match(cyclic.errors[0], /Circular/);
   });
+
+  it("rejects prototype-pollution keys and excessive nesting in configSchema", () => {
+    const protoManifest = makeManifest({
+      configSchema: JSON.parse(
+        '{"__proto__":{"type":"boolean"},"constructor":{"type":"string"},"nested":{"type":"object","properties":{"prototype":{"type":"number"}}}}',
+      ),
+    });
+    const protoRes = validateManifest(protoManifest);
+    assert.equal(protoRes.valid, false);
+    assert.ok(protoRes.errors.some((e) => e.field === "configSchema.__proto__"));
+    assert.ok(protoRes.errors.some((e) => e.field === "configSchema.constructor"));
+    assert.ok(protoRes.errors.some((e) => e.field === "configSchema.nested.properties.prototype"));
+
+    // Deeply nested configSchema beyond MAX_CONFIG_SCHEMA_DEPTH (16)
+    let schema = { type: "boolean" };
+    for (let i = 0; i < 20; i++) {
+      schema = { type: "array", items: schema };
+    }
+    const deepRes = validateManifest(makeManifest({ configSchema: { deep: schema } }));
+    assert.equal(deepRes.valid, false);
+    assert.ok(deepRes.errors.some((e) => /maximum depth/i.test(e.message)));
+  });
 });
 
 describe("runtime/fiber-scope & logger", () => {
@@ -283,6 +306,38 @@ describe("runtime/fiber-scope & logger", () => {
     const hits = store.query({ minLevel: "warn", search: "error" });
     assert.equal(hits.length, 1);
     assert.equal(hits[0].message, "fourth error");
+  });
+
+  it("supports idempotent concurrent dispose, child detach, and error-safe late effect registration", async () => {
+    const errors = [];
+    const root = new FiberScope({ name: "root", onError: (e) => errors.push(e) });
+    const child = root.fork("child");
+    let childCleaned = 0;
+    child.effect(() => {
+      childCleaned += 1;
+    });
+
+    // Disposing child detaches it from parent
+    await child.dispose();
+    assert.equal(childCleaned, 1);
+    assert.equal(root.size, 0);
+
+    // Concurrent dispose calls share completion and only run once
+    let rootCleaned = 0;
+    root.effect(async () => {
+      await new Promise((r) => setTimeout(r, 10));
+      rootCleaned += 1;
+    });
+    const [e1, e2] = await Promise.all([root.dispose(), root.dispose()]);
+    assert.equal(e1.length, 0);
+    assert.equal(e2.length, 0);
+    assert.equal(rootCleaned, 1);
+
+    // Effect added after dispose runs immediately and isolates throws
+    root.effect(() => {
+      throw new Error("late-boom");
+    });
+    assert.equal(errors.length, 1);
   });
 });
 
@@ -558,6 +613,171 @@ describe("runtime/router & hmr-bridge", () => {
     } finally {
       await host.stop();
       rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("supports WS ping/pong/onPong/readyState/bufferedAmount, timingSafeEqual, 413 body limit, and SSE streams", async () => {
+    assert.equal(timingSafeEqualToken("secret-token", "secret-token"), true);
+    assert.equal(timingSafeEqualToken("secret-token", "short"), false);
+    assert.equal(timingSafeEqualToken("secret-token", "secret-tokeN"), false);
+    assert.equal(timingSafeEqualToken("", "x"), false);
+
+    const router = new HostRouter({ host: "127.0.0.1", port: 0, maxBodyBytes: 64 });
+    const pr = router.createPluginRouter("w4");
+
+    pr.post("/echo-body", (req, res) => {
+      res.json({ bytes: req.rawBody?.length ?? 0 });
+    });
+
+      let serverConn;
+      let resolveServerClosed;
+      const serverClosed = new Promise((r) => {
+        resolveServerClosed = r;
+      });
+      const pongPayloads = [];
+      let pongErrors = 0;
+      pr.ws("/hb", (conn) => {
+        serverConn = conn;
+        conn.onClose(() => {
+          resolveServerClosed();
+        });
+        assert.equal(conn.readyState, 1);
+      assert.equal(typeof conn.bufferedAmount, "number");
+      assert.ok(conn.bufferedAmount >= 0);
+      conn.onError(() => {
+        pongErrors += 1;
+      });
+      conn.onPong(() => {
+        throw new Error("isolated pong listener fault");
+      });
+      conn.onPong((buf) => {
+        pongPayloads.push(Buffer.from(buf).toString("utf8"));
+      });
+      assert.throws(() => conn.ping("x".repeat(126)), RangeError);
+      conn.ping("srv-ping");
+      conn.pong("srv-pong");
+    });
+
+    let sseClosed = false;
+    let activeSse;
+    pr.sse("/events", (conn) => {
+      activeSse = conn;
+      conn.onClose(() => {
+        sseClosed = true;
+      });
+      conn.comment("hello");
+      conn.send("msg\r\ninjected", { line: "a\nb" }, "evt-1");
+    });
+
+    const info = await router.listen();
+    try {
+      // 1. Body size limit (413) with declared Content-Length
+      const tooBig = await fetch(`${info.url}/api/plugins/w4/echo-body`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${info.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ pad: "a".repeat(200) }),
+      });
+      assert.equal(tooBig.status, 413);
+
+      // Small body succeeds (200)
+      const okBody = await fetch(`${info.url}/api/plugins/w4/echo-body`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${info.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ ok: true }),
+      });
+      assert.equal(okBody.status, 200);
+
+      // 2. Streaming chunked body without Content-Length exceeding maxBodyBytes -> 413
+      const chunkedStatus = await new Promise((resolve, reject) => {
+        const req = http.request({
+          host: "127.0.0.1",
+          port: info.port,
+          path: "/api/plugins/w4/echo-body",
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${info.token}`,
+            "Content-Type": "application/octet-stream",
+            "Transfer-Encoding": "chunked",
+          },
+        });
+        req.on("response", (res) => {
+          res.resume();
+          resolve(res.statusCode);
+        });
+        req.on("error", reject);
+        req.write(Buffer.alloc(40, 0x41));
+        req.write(Buffer.alloc(40, 0x42));
+        req.end();
+      });
+      assert.equal(chunkedStatus, 413);
+
+      // 3. WS ping/pong/onPong/readyState/bufferedAmount
+      const ws = await openRawWs({
+        port: info.port,
+        path: "/ws/plugins/w4/hb",
+        headers: { Authorization: `Bearer ${info.token}` },
+      });
+      const f1 = await ws.nextFrame();
+      const f2 = await ws.nextFrame();
+      assert.equal(f1.opcode, WS_OPCODE.PING);
+      assert.equal(f1.payload.toString("utf8"), "srv-ping");
+      assert.equal(f2.opcode, WS_OPCODE.PONG);
+      assert.equal(f2.payload.toString("utf8"), "srv-pong");
+
+      ws.socket.write(encodeClientWsFrame("cli-pong", WS_OPCODE.PONG));
+      await new Promise((r) => setTimeout(r, 30));
+      assert.deepEqual(pongPayloads, ["cli-pong"]);
+      assert.equal(pongErrors, 1);
+
+      ws.socket.write(encodeClientWsFrame(Buffer.from([0x03, 0xe8]), WS_OPCODE.CLOSE));
+      await Promise.race([
+        serverClosed,
+        new Promise((_, rej) => setTimeout(() => rej(new Error("WS close timeout")), 1000)),
+      ]);
+      ws.close();
+      assert.equal(serverConn.readyState, 3);
+
+      // 4. SSE auth (401 without token) and streaming (200 with ?token=)
+      const sseUnauth = await fetch(`${info.url}/api/plugins/w4/events`);
+      assert.equal(sseUnauth.status, 401);
+
+      const sseBody = await new Promise((resolve, reject) => {
+        const req = http.request({
+          host: "127.0.0.1",
+          port: info.port,
+          path: `/api/plugins/w4/events?token=${encodeURIComponent(info.token)}`,
+          method: "GET",
+        });
+        req.on("response", (res) => {
+          assert.equal(res.statusCode, 200);
+          assert.match(String(res.headers["content-type"]), /text\/event-stream/);
+          assert.equal(res.headers["x-accel-buffering"], "no");
+          let acc = "";
+          res.on("data", (chunk) => {
+            acc += chunk.toString("utf8");
+            if (acc.includes("data: {\"line\":\"a\\nb\"}")) {
+              res.destroy();
+              resolve(acc);
+            }
+          });
+        });
+        req.on("error", reject);
+        req.end();
+      });
+      assert.match(sseBody, /: hello\n\n/);
+      assert.match(sseBody, /event: msg injected\n/);
+      assert.match(sseBody, /id: evt-1\n/);
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(sseClosed, true);
+      assert.equal(activeSse.closed, true);
+    } finally {
+      await router.close();
     }
   });
 });

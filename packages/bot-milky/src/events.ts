@@ -5,6 +5,7 @@
  * registers automatic unsubscribe disposers on `ctx.effect`, and delivers
  * mapped Milky v1.3.0 event envelopes to:
  * - Connected WebSocket subscribers (`/ws/plugins/bot-milky/event`)
+ * - Connected SSE subscribers (`/api/plugins/bot-milky/event`)
  * - Optional HTTP Webhook endpoints with `AbortSignal` timeout & bounded retry
  *
  * Clean-room MIT implementation.
@@ -13,6 +14,25 @@
 import type { EffectDisposer, PluginContext, WsConnection } from "@y7nt/sdk";
 import { ntqqEventToMilkyEvents } from "./mapper";
 import type { MilkyEventEnvelope, MilkyPluginConfig } from "./types";
+
+/** Minimal structural contract for an SSE subscriber (supports HostRouter SseConnection & raw streams). */
+export interface MilkySseClient {
+  readonly id: string;
+  /** Sends a Milky event envelope formatted as SSE. */
+  sendEvent(event: MilkyEventEnvelope, payloadJson: string): boolean | void;
+  /** Sends an SSE keepalive comment (`: ping\n\n`). */
+  sendPing?(): boolean | void;
+  /** Closes/ends the SSE stream. */
+  close(): void;
+  /** Registers a close/disconnect listener. */
+  onClose?(handler: () => void): EffectDisposer | void;
+  /** Registers a stream error listener. */
+  onError?(handler: (err: Error) => void): EffectDisposer | void;
+  /** Queued bytes waiting to flush (`res.writableLength` or `conn.bufferedAmount`). */
+  readonly writableLength?: number;
+  /** True once the underlying stream has ended or been destroyed. */
+  readonly closed?: boolean;
+}
 
 export interface MilkyEventDispatcherOptions {
   /** Override `fetch` implementation (for deterministic webhook tests). */
@@ -25,18 +45,30 @@ export interface MilkyEventDispatcherOptions {
   webhookRetryDelayMs?: number;
   /** Explicit webhook URLs (merged with `ctx.config.get().webhookUrls`). */
   webhookUrls?: readonly string[];
+  /** SSE keepalive comment interval in ms (`0` disables; default: 15000). */
+  ssePingIntervalMs?: number;
+  /** Max buffered bytes allowed for an SSE client before dropping (default: 1 MiB). */
+  sseMaxBufferedBytes?: number;
+  /** Optional WS ping interval in ms when transport supports `ping()` (`0` disables; default: 30000). */
+  wsPingIntervalMs?: number;
+  /** Max buffered bytes allowed for a WS client before dropping (default: 4 MiB). */
+  wsMaxBufferedBytes?: number;
 }
 
 export interface MilkyEventDispatcher {
   /** Registers a WebSocket subscriber and removes it on close/error. */
   addWsClient(conn: WsConnection): EffectDisposer;
-  /** Fans out a Milky event envelope to all WS clients and configured webhooks. */
+  /** Registers an SSE subscriber with keepalive ping & backpressure guard. */
+  addSseClient(client: MilkySseClient): EffectDisposer;
+  /** Fans out a Milky event envelope to all WS/SSE clients and configured webhooks. */
   emit(event: MilkyEventEnvelope): Promise<void>;
   /** Returns active WebSocket client count. */
   getWsClientCount(): number;
+  /** Returns active SSE client count. */
+  getSseClientCount(): number;
   /** Returns active kernel hub subscription count created by this dispatcher. */
   getSubscriptionCount(): number;
-  /** Unsubscribes all kernel listeners and closes active WS connections. */
+  /** Unsubscribes all kernel listeners and closes active WS/SSE connections. */
   dispose(): void;
 }
 
@@ -45,16 +77,34 @@ const SUBSCRIBED_EVENTS: ReadonlyArray<{ service: string; event: string }> = [
   { service: "Msg", event: "onMsgInfoListUpdate" },
   { service: "Msg", event: "onRecvSysMsg" },
   { service: "Msg", event: "onGroupNudge" },
+  { service: "Msg", event: "onKickedOffLine" },
+  { service: "Msg", event: "onBotOffline" },
+  { service: "Session", event: "onKickedOffLine" },
+  { service: "Session", event: "onBotOffline" },
+  { service: "Login", event: "onKickedOffLine" },
   { service: "Buddy", event: "onBuddyReqChange" },
   { service: "Group", event: "onGroupNotifiesUpdated" },
   { service: "Group", event: "onGroupMemberIncrease" },
   { service: "Group", event: "onGroupMemberDecrease" },
   { service: "Group", event: "onGroupNudge" },
+  { service: "Group", event: "onGroupAdminChange" },
+  { service: "Group", event: "onGroupMute" },
+  { service: "Group", event: "onMemberShutUp" },
+  { service: "Group", event: "onShutUp" },
+  { service: "Group", event: "onGroupWholeMute" },
+  { service: "Group", event: "onGroupAllShutUp" },
+  { service: "Group", event: "onGroupShutUp" },
+  { service: "Group", event: "onGroupNameChange" },
+  { service: "Group", event: "onGroupDetailInfoChange" },
 ];
 
 const DEFAULT_WEBHOOK_MAX_CONCURRENCY = 8;
 const DEFAULT_WEBHOOK_MAX_QUEUE = 128;
 const DEFAULT_WEBHOOK_MAX_BACKOFF_MS = 30_000;
+const DEFAULT_SSE_PING_INTERVAL_MS = 15_000;
+const DEFAULT_SSE_MAX_BUFFERED_BYTES = 1024 * 1024; // 1 MiB
+const DEFAULT_WS_PING_INTERVAL_MS = 30_000;
+const DEFAULT_WS_MAX_BUFFERED_BYTES = 4 * 1024 * 1024; // 4 MiB
 const DEDUP_TTL_MS = 5_000;
 const DEDUP_MAX_ENTRIES = 1_024;
 
@@ -112,9 +162,36 @@ function makeDedupKey(envelope: MilkyEventEnvelope): string | undefined {
       const d = envelope.data as { initiator_uid: string; initiator_id: number; comment: string };
       return `freq:${d.initiator_uid || d.initiator_id}:${d.comment}`;
     }
+    case "bot_offline": {
+      const d = envelope.data as { reason: string };
+      return `offline:${d.reason}:${envelope.time}`;
+    }
+    case "group_admin_change": {
+      const d = envelope.data as { group_id: number; user_id: number; is_set: boolean };
+      return `gadmin:${d.group_id}:${d.user_id}:${d.is_set}:${envelope.time}`;
+    }
+    case "group_mute": {
+      const d = envelope.data as { group_id: number; user_id: number; duration: number };
+      return `gmute:${d.group_id}:${d.user_id}:${d.duration}:${envelope.time}`;
+    }
+    case "group_whole_mute": {
+      const d = envelope.data as { group_id: number; is_mute: boolean };
+      return `gwmute:${d.group_id}:${d.is_mute}:${envelope.time}`;
+    }
+    case "group_name_change": {
+      const d = envelope.data as { group_id: number; new_group_name: string };
+      return `gname:${d.group_id}:${d.new_group_name}:${envelope.time}`;
+    }
     default:
       return undefined;
   }
+}
+
+/**
+ * Formats a Milky event envelope according to the standard SSE wire format.
+ */
+export function formatMilkySseEvent(eventType: string, payloadJson: string): string {
+  return `event: ${eventType}\ndata: ${payloadJson}\n\n`;
 }
 
 /**
@@ -125,13 +202,120 @@ export function createMilkyEventDispatcher(
   options?: MilkyEventDispatcherOptions,
 ): MilkyEventDispatcher {
   const fetchFn = options?.fetchImpl ?? globalThis.fetch;
-  const wsClients = new Set<WsConnection>();
+  const wsClients = new Map<WsConnection, () => void>();
+  const sseClients = new Map<MilkySseClient, () => void>();
   const subDisposers: EffectDisposer[] = [];
   const activeControllers = new Set<AbortController>();
   const dedupCache = new Map<string, number>();
   const webhookQueue: Array<() => Promise<void>> = [];
+  let ssePingTimer: ReturnType<typeof setInterval> | undefined;
   let activeWebhooks = 0;
   let disposed = false;
+
+  const getSsePingIntervalMs = (): number => {
+    const cfg = ctx.config.get();
+    const raw = cfg.ssePingIntervalMs ?? options?.ssePingIntervalMs ?? DEFAULT_SSE_PING_INTERVAL_MS;
+    return Number.isFinite(raw) && raw > 0 ? raw : 0;
+  };
+
+  const getSseMaxBufferedBytes = (): number => {
+    const cfg = ctx.config.get();
+    const raw =
+      cfg.sseMaxBufferedBytes ?? options?.sseMaxBufferedBytes ?? DEFAULT_SSE_MAX_BUFFERED_BYTES;
+    return Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_SSE_MAX_BUFFERED_BYTES;
+  };
+
+  const getWsPingIntervalMs = (): number => {
+    const cfg = ctx.config.get();
+    const raw = cfg.wsPingIntervalMs ?? options?.wsPingIntervalMs ?? DEFAULT_WS_PING_INTERVAL_MS;
+    return Number.isFinite(raw) && raw > 0 ? raw : 0;
+  };
+
+  const getWsMaxBufferedBytes = (): number => {
+    const cfg = ctx.config.get();
+    const raw =
+      cfg.wsMaxBufferedBytes ?? options?.wsMaxBufferedBytes ?? DEFAULT_WS_MAX_BUFFERED_BYTES;
+    return Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_WS_MAX_BUFFERED_BYTES;
+  };
+
+  const dropWsClient = (client: WsConnection, closeCode?: number, reason?: string): void => {
+    const cleanup = wsClients.get(client);
+    if (cleanup) {
+      wsClients.delete(client);
+      cleanup();
+    }
+    if (closeCode !== undefined) {
+      try {
+        client.close(closeCode, reason ?? "");
+      } catch {
+        // Ignore close errors
+      }
+    }
+  };
+
+  const stopSsePingTimerIfIdle = (): void => {
+    if (sseClients.size === 0 && ssePingTimer !== undefined) {
+      clearInterval(ssePingTimer);
+      ssePingTimer = undefined;
+    }
+  };
+
+  const dropSseClient = (client: MilkySseClient, shouldClose = false): void => {
+    const cleanup = sseClients.get(client);
+    if (cleanup) {
+      sseClients.delete(client);
+      cleanup();
+    }
+    stopSsePingTimerIfIdle();
+    if (shouldClose) {
+      try {
+        client.close();
+      } catch {
+        // Ignore close errors
+      }
+    }
+  };
+
+  const ensureSsePingTimer = (): void => {
+    if (disposed || ssePingTimer !== undefined || sseClients.size === 0) return;
+    const intervalMs = getSsePingIntervalMs();
+    if (intervalMs <= 0) return;
+    ssePingTimer = setInterval(() => {
+      if (disposed || sseClients.size === 0) {
+        stopSsePingTimerIfIdle();
+        return;
+      }
+      const maxBuffered = getSseMaxBufferedBytes();
+      for (const client of [...sseClients.keys()]) {
+        if (client.closed) {
+          dropSseClient(client, false);
+          continue;
+        }
+        if (
+          typeof client.writableLength === "number" &&
+          client.writableLength > maxBuffered
+        ) {
+          ctx.logger.warn("Dropped slow Milky SSE client during keepalive", {
+            id: client.id,
+            writableLength: client.writableLength,
+            maxBuffered,
+          });
+          dropSseClient(client, true);
+          continue;
+        }
+        try {
+          client.sendPing?.();
+        } catch (err) {
+          ctx.logger.warn("Dropped failing Milky SSE client during keepalive", {
+            id: client.id,
+            error: err instanceof Error ? err.message : String(err),
+          });
+          dropSseClient(client, true);
+        }
+      }
+    }, intervalMs);
+    if (typeof ssePingTimer.unref === "function") ssePingTimer.unref();
+  };
 
   const isDuplicate = (envelope: MilkyEventEnvelope): boolean => {
     const key = makeDedupKey(envelope);
@@ -275,15 +459,64 @@ export function createMilkyEventDispatcher(
     if (isDuplicate(event)) return;
     const payload = JSON.stringify(event);
 
-    for (const client of [...wsClients]) {
+    const wsMaxBuffered = getWsMaxBufferedBytes();
+    for (const client of [...wsClients.keys()]) {
+      if (client.readyState !== undefined && client.readyState >= 2) {
+        dropWsClient(client);
+        continue;
+      }
+      if (client.readyState === 0) {
+        continue;
+      }
+      if (
+        typeof client.bufferedAmount === "number" &&
+        client.bufferedAmount > wsMaxBuffered
+      ) {
+        ctx.logger.warn("Dropped slow Milky WS client due to backpressure", {
+          id: client.id,
+          bufferedAmount: client.bufferedAmount,
+          maxBuffered: wsMaxBuffered,
+        });
+        dropWsClient(client, 1008, "Slow consumer");
+        continue;
+      }
       try {
         client.send(payload);
       } catch (err) {
-        wsClients.delete(client);
         ctx.logger.warn("Dropped failing Milky WS client", {
           id: client.id,
           error: err instanceof Error ? err.message : String(err),
         });
+        dropWsClient(client);
+      }
+    }
+
+    const sseMaxBuffered = getSseMaxBufferedBytes();
+    for (const client of [...sseClients.keys()]) {
+      if (client.closed) {
+        dropSseClient(client, false);
+        continue;
+      }
+      if (
+        typeof client.writableLength === "number" &&
+        client.writableLength > sseMaxBuffered
+      ) {
+        ctx.logger.warn("Dropped slow Milky SSE client due to backpressure", {
+          id: client.id,
+          writableLength: client.writableLength,
+          maxBuffered: sseMaxBuffered,
+        });
+        dropSseClient(client, true);
+        continue;
+      }
+      try {
+        client.sendEvent(event, payload);
+      } catch (err) {
+        ctx.logger.warn("Dropped failing Milky SSE client", {
+          id: client.id,
+          error: err instanceof Error ? err.message : String(err),
+        });
+        dropSseClient(client, true);
       }
     }
 
@@ -328,25 +561,127 @@ export function createMilkyEventDispatcher(
 
   const dispatcher: MilkyEventDispatcher = {
     addWsClient(conn) {
-      wsClients.add(conn);
-      const offClose = conn.onClose(() => {
-        wsClients.delete(conn);
-      });
-      const offErr = conn.onError(() => {
-        wsClients.delete(conn);
-      });
-      return () => {
-        wsClients.delete(conn);
+      if (disposed) {
+        try {
+          conn.close(1001, "Plugin unloaded");
+        } catch {
+          // Ignore close error
+        }
+        return () => {};
+      }
+
+      let alive = true;
+      let pingTimer: ReturnType<typeof setInterval> | undefined;
+      let offPong: EffectDisposer | undefined;
+      const supportsPing = typeof conn.ping === "function";
+      const supportsOnPong = typeof conn.onPong === "function";
+      const pingIntervalMs = getWsPingIntervalMs();
+
+      const cleanup = (): void => {
+        if (pingTimer !== undefined) {
+          clearInterval(pingTimer);
+          pingTimer = undefined;
+        }
+        if (offPong) {
+          void offPong();
+          offPong = undefined;
+        }
         void offClose();
         void offErr();
+      };
+
+      const offClose = conn.onClose(() => {
+        dropWsClient(conn);
+      });
+      const offErr = conn.onError(() => {
+        dropWsClient(conn);
+      });
+
+      if (supportsPing && pingIntervalMs > 0) {
+        if (supportsOnPong) {
+          offPong = conn.onPong!(() => {
+            alive = true;
+          });
+        }
+        pingTimer = setInterval(() => {
+          if (disposed || !wsClients.has(conn)) {
+            if (pingTimer !== undefined) {
+              clearInterval(pingTimer);
+              pingTimer = undefined;
+            }
+            return;
+          }
+          if (conn.readyState !== undefined && conn.readyState >= 2) {
+            dropWsClient(conn);
+            return;
+          }
+          if (supportsOnPong && !alive) {
+            ctx.logger.warn("Dropped Milky WS client after pong timeout", { id: conn.id });
+            dropWsClient(conn, 1001, "Pong timeout");
+            return;
+          }
+          alive = false;
+          try {
+            conn.ping!();
+          } catch (err) {
+            ctx.logger.warn("Dropped failing Milky WS client during ping", {
+              id: conn.id,
+              error: err instanceof Error ? err.message : String(err),
+            });
+            dropWsClient(conn, 1001, "Ping failed");
+          }
+        }, pingIntervalMs);
+        if (typeof pingTimer.unref === "function") pingTimer.unref();
+      }
+
+      wsClients.set(conn, cleanup);
+      return () => {
+        dropWsClient(conn);
+      };
+    },
+    addSseClient(client) {
+      if (disposed || client.closed) {
+        try {
+          client.close();
+        } catch {
+          // Ignore close error
+        }
+        return () => {};
+      }
+
+      let offClose: EffectDisposer | void;
+      let offErr: EffectDisposer | void;
+      const cleanup = (): void => {
+        if (typeof offClose === "function") void offClose();
+        if (typeof offErr === "function") void offErr();
+        offClose = undefined;
+        offErr = undefined;
+      };
+
+      sseClients.set(client, cleanup);
+      offClose = client.onClose?.(() => {
+        dropSseClient(client, false);
+      });
+      offErr = client.onError?.(() => {
+        dropSseClient(client, true);
+      });
+      ensureSsePingTimer();
+
+      return () => {
+        dropSseClient(client, false);
       };
     },
     emit,
     getWsClientCount: () => wsClients.size,
+    getSseClientCount: () => sseClients.size,
     getSubscriptionCount: () => subDisposers.length,
     dispose() {
       if (disposed) return;
       disposed = true;
+      if (ssePingTimer !== undefined) {
+        clearInterval(ssePingTimer);
+        ssePingTimer = undefined;
+      }
       while (subDisposers.length > 0) {
         const off = subDisposers.pop();
         if (off) void off();
@@ -361,7 +696,8 @@ export function createMilkyEventDispatcher(
       }
       activeControllers.clear();
       dedupCache.clear();
-      for (const client of [...wsClients]) {
+      for (const [client, cleanup] of [...wsClients]) {
+        cleanup();
         try {
           client.close(1001, "Plugin unloaded");
         } catch {
@@ -369,6 +705,15 @@ export function createMilkyEventDispatcher(
         }
       }
       wsClients.clear();
+      for (const [client, cleanup] of [...sseClients]) {
+        cleanup();
+        try {
+          client.close();
+        } catch {
+          // Ignore close errors during teardown
+        }
+      }
+      sseClients.clear();
     },
   };
 

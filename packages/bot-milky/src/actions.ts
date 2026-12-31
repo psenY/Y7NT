@@ -14,11 +14,14 @@ import {
   messageSceneToChatType,
   milkySegmentsToNtqqElements,
   ntqqFriendToMilky,
+  ntqqFriendRequestToMilky,
+  ntqqGroupAnnouncementToMilky,
   ntqqGroupFileToMilky,
   ntqqGroupFolderToMilky,
   ntqqGroupMemberToMilky,
   ntqqGroupToMilky,
   ntqqMessageToMilkyMessage,
+  ntqqUserProfileToMilky,
   parseMessageScene,
   type NtqqRawMessage,
 } from "./mapper";
@@ -416,7 +419,7 @@ function buildActionDefinitions(): MilkyActionDefinition[] {
         const uin = parseSafeUin(account.uin);
         return {
           uin,
-          nickname: account.nick ?? "",
+          nickname: typeof account.nick === "string" ? account.nick : "",
         };
       },
     },
@@ -546,6 +549,90 @@ function buildActionDefinitions(): MilkyActionDefinition[] {
       },
     },
     {
+      name: "get_user_profile",
+      category: "friend",
+      description: "Gets extended user profile details.",
+      handler: async (params, ctx) => {
+        requireLoggedIn(ctx);
+        const userId = requireNumber(params, "user_id");
+        const uid = await resolvePeerUid("friend", userId, ctx);
+        const profileSvc = ctx.native.getService("Profile");
+        let raw: Record<string, unknown> | undefined;
+        let called = false;
+        if (profileSvc && typeof profileSvc.raw.getUserDetailInfo === "function") {
+          called = true;
+          raw = await callNativeMethod<Record<string, unknown> | undefined>(
+            profileSvc,
+            "getUserDetailInfo",
+            [uid],
+          );
+        } else if (profileSvc && typeof profileSvc.raw.getProfileSimpleInfo === "function") {
+          called = true;
+          raw = await callNativeMethod<Record<string, unknown> | undefined>(
+            profileSvc,
+            "getProfileSimpleInfo",
+            [uid],
+          );
+        } else {
+          const buddySvc = ctx.native.getService("Buddy");
+          if (buddySvc && typeof buddySvc.raw.getBuddyInfo === "function") {
+            called = true;
+            raw = await callNativeMethod<Record<string, unknown> | undefined>(
+              buddySvc,
+              "getBuddyInfo",
+              [userId, false],
+            );
+          }
+        }
+        if (!called) {
+          throw new MilkyError(
+            'Native method "Profile.getUserDetailInfo" is unavailable',
+            -501,
+            501,
+          );
+        }
+        if (!raw) {
+          throw new MilkyError(`User ${userId} profile not found`, -404, 404);
+        }
+        return ntqqUserProfileToMilky(raw);
+      },
+    },
+    {
+      name: "get_friend_requests",
+      category: "friend",
+      description: "Lists incoming friend requests.",
+      handler: async (params, ctx) => {
+        requireLoggedIn(ctx);
+        const limit =
+          params.limit !== undefined
+            ? Math.max(1, Math.min(100, requireNumber(params, "limit")))
+            : 20;
+        const isFiltered = Boolean(params.is_filtered);
+        const buddySvc = requireService(ctx, "Buddy");
+        const method =
+          typeof buddySvc.raw.getBuddyReqList === "function"
+            ? "getBuddyReqList"
+            : typeof buddySvc.raw.getBuddyRequests === "function"
+              ? "getBuddyRequests"
+              : "getBuddyReqList";
+        const raw = await callNativeMethod<unknown>(buddySvc, method, [
+          limit,
+          isFiltered,
+        ]);
+        const list = extractWrappedList(raw, [
+          "buddyReqs",
+          "requests",
+          "list",
+          "data",
+        ]);
+        return {
+          requests: list.map((item) =>
+            ntqqFriendRequestToMilky((item ?? {}) as Record<string, unknown>),
+          ),
+        };
+      },
+    },
+    {
       name: "accept_friend_request",
       category: "friend",
       description: "Accepts an incoming friend request.",
@@ -554,7 +641,13 @@ function buildActionDefinitions(): MilkyActionDefinition[] {
         const initiatorUid = requireString(params, "initiator_uid");
         const buddySvc = requireService(ctx, "Buddy");
         await callNativeMethod(buddySvc, "approvalFriendRequest", [
-          { friendUid: initiatorUid, accept: true },
+          {
+            friendUid: initiatorUid,
+            accept: true,
+            ...(params.is_filtered !== undefined
+              ? { isFiltered: Boolean(params.is_filtered) }
+              : {}),
+          },
         ]);
         return {};
       },
@@ -816,6 +909,102 @@ function buildActionDefinitions(): MilkyActionDefinition[] {
       },
     },
     {
+      name: "set_group_member_special_title",
+      category: "group",
+      description: "Sets a group member's special title.",
+      handler: async (params, ctx) => {
+        requireLoggedIn(ctx);
+        const groupId = requireNumber(params, "group_id");
+        const userId = requireNumber(params, "user_id");
+        if (params.special_title !== undefined && typeof params.special_title !== "string") {
+          throw new MilkyError('Parameter "special_title" must be a string', -400, 400);
+        }
+        const specialTitle = params.special_title ?? "";
+        const uid = await resolvePeerUid("friend", userId, ctx);
+        const groupSvc = requireService(ctx, "Group");
+        const method =
+          typeof groupSvc.raw.modifyMemberSpecialTitle === "function"
+            ? "modifyMemberSpecialTitle"
+            : typeof groupSvc.raw.setMemberSpecialTitle === "function"
+              ? "setMemberSpecialTitle"
+              : "modifyMemberSpecialTitle";
+        await callNativeMethod(groupSvc, method, [
+          String(groupId),
+          uid,
+          specialTitle,
+        ]);
+        return {};
+      },
+    },
+    {
+      name: "get_group_announcements",
+      category: "group",
+      description: "Lists announcements (bulletins) in a group.",
+      handler: async (params, ctx) => {
+        requireLoggedIn(ctx);
+        const groupId = requireNumber(params, "group_id");
+        const groupSvc = requireService(ctx, "Group");
+        const method =
+          typeof groupSvc.raw.getGroupBulletinList === "function"
+            ? "getGroupBulletinList"
+            : typeof groupSvc.raw.getGroupAnnouncements === "function"
+              ? "getGroupAnnouncements"
+              : "getGroupBulletinList";
+        const raw = await callNativeMethod<unknown>(groupSvc, method, [
+          String(groupId),
+        ]);
+        const list = extractWrappedList(raw, [
+          "feeds",
+          "announcements",
+          "list",
+          "data",
+        ]);
+        return {
+          announcements: list.map((item) =>
+            ntqqGroupAnnouncementToMilky(
+              (item ?? {}) as Record<string, unknown>,
+              groupId,
+            ),
+          ),
+        };
+      },
+    },
+    {
+      name: "send_group_announcement",
+      category: "group",
+      description: "Publishes a new announcement (bulletin) in a group.",
+      handler: async (params, ctx) => {
+        requireLoggedIn(ctx);
+        const groupId = requireNumber(params, "group_id");
+        const content = requireString(params, "content");
+        const imageUri =
+          typeof params.image_uri === "string" ? params.image_uri : undefined;
+        const groupSvc = requireService(ctx, "Group");
+        const method =
+          typeof groupSvc.raw.publishGroupBulletin === "function"
+            ? "publishGroupBulletin"
+            : typeof groupSvc.raw.sendGroupAnnouncement === "function"
+              ? "sendGroupAnnouncement"
+              : "publishGroupBulletin";
+        const res = await callNativeMethod<Record<string, unknown>>(
+          groupSvc,
+          method,
+          [
+            String(groupId),
+            {
+              content,
+              ...(imageUri ? { imageUri } : {}),
+            },
+          ],
+        );
+        return {
+          announcement_id: String(
+            res?.feedsId ?? res?.announcement_id ?? res?.id ?? "",
+          ),
+        };
+      },
+    },
+    {
       name: "send_group_nudge",
       category: "group",
       description: "Sends a nudge (poke) inside a group.",
@@ -940,6 +1129,61 @@ function buildActionDefinitions(): MilkyActionDefinition[] {
         };
         await callNativeMethod(msgSvc, "setMsgRead", [peer]);
         return {};
+      },
+    },
+    {
+      name: "get_forwarded_messages",
+      category: "message",
+      description: "Fetches expanded messages inside a merged forward.",
+      handler: async (params, ctx) => {
+        requireLoggedIn(ctx);
+        const forwardId = requireString(params, "forward_id");
+        const msgSvc = requireService(ctx, "Msg");
+        const method =
+          typeof msgSvc.raw.getMultiMsg === "function"
+            ? "getMultiMsg"
+            : typeof msgSvc.raw.getForwardedMessages === "function"
+              ? "getForwardedMessages"
+              : "getMultiMsg";
+        const raw = await callNativeMethod<unknown>(msgSvc, method, [forwardId]);
+        const list = extractWrappedList(raw, [
+          "msgList",
+          "messages",
+          "list",
+          "data",
+        ]);
+        const messages = list.map((item) =>
+          ntqqMessageToMilkyMessage((item ?? {}) as NtqqRawMessage),
+        );
+        return { messages };
+      },
+    },
+    {
+      name: "get_resource_temp_url",
+      category: "message",
+      description: "Resolves a temporary download URL for a media resource ID.",
+      handler: async (params, ctx) => {
+        requireLoggedIn(ctx);
+        const resourceId = requireString(params, "resource_id");
+        const richMedia = requireService(ctx, "RichMedia");
+        const method =
+          typeof richMedia.raw.getResourceTempUrl === "function"
+            ? "getResourceTempUrl"
+            : typeof richMedia.raw.getMediaTempUrl === "function"
+              ? "getMediaTempUrl"
+              : "getResourceTempUrl";
+        const res = await callNativeMethod<unknown>(richMedia, method, [
+          resourceId,
+        ]);
+        const url =
+          typeof res === "string"
+            ? res
+            : String(
+                (res as Record<string, unknown> | undefined)?.url ??
+                  (res as Record<string, unknown> | undefined)?.temp_url ??
+                  "",
+              );
+        return { url };
       },
     },
     {
@@ -1077,6 +1321,63 @@ function buildActionDefinitions(): MilkyActionDefinition[] {
           [String(groupId), folderName],
         );
         return { folder_id: String(res?.folderId ?? res?.folder_id ?? "") };
+      },
+    },
+    {
+      name: "rename_group_file_folder",
+      category: "file",
+      description: "Renames a folder in group files.",
+      handler: async (params, ctx) => {
+        requireLoggedIn(ctx);
+        const groupId = requireNumber(params, "group_id");
+        const folderId = requireString(params, "folder_id");
+        const newFolderName = requireString(params, "new_folder_name");
+        const richMedia = requireService(ctx, "RichMedia");
+        await callNativeMethod(richMedia, "renameGroupFileFolder", [
+          String(groupId),
+          folderId,
+          newFolderName,
+        ]);
+        return {};
+      },
+    },
+    {
+      name: "delete_group_file_folder",
+      category: "file",
+      description: "Deletes a folder from group files.",
+      handler: async (params, ctx) => {
+        requireLoggedIn(ctx);
+        const groupId = requireNumber(params, "group_id");
+        const folderId = requireString(params, "folder_id");
+        const richMedia = requireService(ctx, "RichMedia");
+        await callNativeMethod(richMedia, "deleteGroupFileFolder", [
+          String(groupId),
+          folderId,
+        ]);
+        return {};
+      },
+    },
+    {
+      name: "move_group_file",
+      category: "file",
+      description: "Moves a group file to another folder.",
+      handler: async (params, ctx) => {
+        requireLoggedIn(ctx);
+        const groupId = requireNumber(params, "group_id");
+        const fileId = requireString(params, "file_id");
+        const parentFolderId =
+          typeof params.parent_folder_id === "string"
+            ? params.parent_folder_id
+            : "/";
+        const targetFolderId = requireString(params, "target_folder_id");
+        const richMedia = requireService(ctx, "RichMedia");
+        await callNativeMethod(richMedia, "moveGroupFile", [
+          String(groupId),
+          fileId,
+          parentFolderId,
+          targetFolderId,
+        ]);
+        return {};
       },
     },
   ];

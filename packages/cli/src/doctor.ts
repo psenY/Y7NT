@@ -20,6 +20,7 @@ import {
   type VersionsConfigSnapshot,
 } from "@y7nt/core/boot";
 import { BACKUP_SUFFIX } from "./link";
+import { resolveProfileConfigFile, resolveProfileLogFile } from "./paths";
 
 export interface DoctorOptions {
   /** Optional explicit QQNT install root or `versions/<ver>/resources/app` dir. */
@@ -47,6 +48,14 @@ export interface DoctorReport {
   versionAppDir?: string;
   launcherStatus: BootstrapStatus;
   backupPresent: boolean;
+  paths: {
+    configPath: string;
+    configSource: "configs" | "data" | "none";
+    runtimePath: string;
+    runtimeSource: "configs" | "data" | "none";
+    bootLogPath: string;
+    bootLogSource: "logs" | "data" | "none";
+  };
   qqexIsolationNote: string;
   warnings: string[];
 }
@@ -168,6 +177,10 @@ export function runDoctor(options: DoctorOptions = {}): DoctorReport {
     );
   }
 
+  const configFile = resolveProfileConfigFile(profile, "y7nt-config.json");
+  const runtimeFile = resolveProfileConfigFile(profile, "y7nt-runtime.json");
+  const bootLogFile = resolveProfileLogFile(profile, "y7nt-boot.log");
+
   const qqexIsolationNote =
     "QQEX.exe and --loadapp=exApp* auxiliary processes are automatically skipped by Y7NT Layer 0 process-guard (QQEX is never hooked).";
 
@@ -184,6 +197,23 @@ export function runDoctor(options: DoctorOptions = {}): DoctorReport {
     versionAppDir: detected.versionAppDir,
     launcherStatus,
     backupPresent,
+    paths: {
+      configPath: configFile.path,
+      configSource:
+        configFile.source === "configs" || configFile.source === "data"
+          ? configFile.source
+          : "none",
+      runtimePath: runtimeFile.path,
+      runtimeSource:
+        runtimeFile.source === "configs" || runtimeFile.source === "data"
+          ? runtimeFile.source
+          : "none",
+      bootLogPath: bootLogFile.path,
+      bootLogSource:
+        bootLogFile.source === "logs" || bootLogFile.source === "data"
+          ? bootLogFile.source
+          : "none",
+    },
     qqexIsolationNote,
     warnings,
   };
@@ -216,6 +246,22 @@ export function formatDoctorReport(report: DoctorReport): string {
     lines.push(`Entry Path   : ${report.launcherStatus.entryPath}`);
   }
   lines.push(`Backup       : ${report.backupPresent ? `present (${BACKUP_SUFFIX})` : "none"}`);
+  lines.push(
+    `Config Path  : ${report.paths.configPath}` +
+      (report.paths.configSource === "data"
+        ? " (legacy data/ fallback)"
+        : report.paths.configSource === "none"
+          ? " (defaults)"
+          : ""),
+  );
+  lines.push(
+    `Boot Log     : ${report.paths.bootLogPath}` +
+      (report.paths.bootLogSource === "data"
+        ? " (legacy data/ fallback)"
+        : report.paths.bootLogSource === "none"
+          ? " (not present)"
+          : ""),
+  );
   lines.push(`QQEX Policy  : ${report.qqexIsolationNote}`);
 
   if (report.warnings.length > 0) {

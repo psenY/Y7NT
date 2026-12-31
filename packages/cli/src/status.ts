@@ -11,11 +11,15 @@ import { Y7NT_VERSION } from "@y7nt/core";
 import { isPidAlive } from "@y7nt/daemon";
 import { getDaemonStatus } from "./daemon";
 import { runDoctor, type DoctorReport } from "./doctor";
+import { resolveProfileConfigFile } from "./paths";
 import { listPlugins } from "./plugin";
 
 export interface RuntimeSnapshotCheck {
   present: boolean;
   path: string;
+  source?: "configs" | "data" | "none";
+  configPath?: string;
+  configSource?: "configs" | "data" | "none";
   pid?: number;
   alive?: boolean;
   stale?: boolean;
@@ -80,8 +84,10 @@ export interface StatusReport {
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
 
 export function readRuntimeSnapshot(report: DoctorReport): RuntimeSnapshotCheck {
-  const cfgPath = join(report.profile.configs, "y7nt-config.json");
-  const rtPath = join(report.profile.configs, "y7nt-runtime.json");
+  const cfgFile = resolveProfileConfigFile(report.profile, "y7nt-config.json");
+  const rtFile = resolveProfileConfigFile(report.profile, "y7nt-runtime.json");
+  const cfgPath = cfgFile.path;
+  const rtPath = rtFile.path;
   const bundlePath = join(report.profile.root, ".cache", "y7nt-preload-bundle.js");
   const settingsUiPath = join(report.profile.root, ".cache", "y7nt-settings-ui.js");
 
@@ -143,10 +149,22 @@ export function readRuntimeSnapshot(report: DoctorReport): RuntimeSnapshotCheck 
       if (typeof parsed.settingsUiLazy === "boolean") {
         runtimeLazy = parsed.settingsUiLazy;
       }
-      if (typeof parsed.routerUrl === "string" && parsed.routerUrl.trim()) {
+      // Support both nested `router: { url, port, token }` (live runtime-state.ts)
+      // and legacy flat `routerUrl` / `routerToken` fields.
+      const nestedRouter =
+        parsed.router && typeof parsed.router === "object" && !Array.isArray(parsed.router)
+          ? (parsed.router as Record<string, unknown>)
+          : undefined;
+      const rawRouterUrl =
+        typeof parsed.routerUrl === "string" && parsed.routerUrl.trim()
+          ? parsed.routerUrl.trim()
+          : typeof nestedRouter?.url === "string" && nestedRouter.url.trim()
+            ? nestedRouter.url.trim()
+            : undefined;
+      if (rawRouterUrl) {
         // Strip any accidental credentials/query params from displayed URL
         try {
-          const u = new URL(parsed.routerUrl.trim());
+          const u = new URL(rawRouterUrl);
           if (LOOPBACK_HOSTS.has(u.hostname.toLowerCase())) {
             routerUrl = `${u.protocol}//${u.host}`;
           }
@@ -156,7 +174,8 @@ export function readRuntimeSnapshot(report: DoctorReport): RuntimeSnapshotCheck 
       }
       hasRouterToken = Boolean(
         parsed.hasRouterToken === true ||
-          (typeof parsed.routerToken === "string" && parsed.routerToken.length > 0),
+          (typeof parsed.routerToken === "string" && parsed.routerToken.length > 0) ||
+          (typeof nestedRouter?.token === "string" && nestedRouter.token.length > 0),
       );
     }
   } catch {
@@ -178,9 +197,17 @@ export function readRuntimeSnapshot(report: DoctorReport): RuntimeSnapshotCheck 
     // Ignore stat error
   }
 
+  const rtSource: "configs" | "data" | "none" =
+    rtFile.source === "configs" || rtFile.source === "data" ? rtFile.source : "none";
+  const cfgSource: "configs" | "data" | "none" =
+    cfgFile.source === "configs" || cfgFile.source === "data" ? cfgFile.source : "none";
+
   return {
     present,
     path: rtPath,
+    source: rtSource,
+    configPath: cfgPath,
+    configSource: cfgSource,
     ...(pid !== undefined ? { pid, alive, stale } : {}),
     ...(mode ? { mode } : {}),
     securityProfile: runtimeProfile ?? savedProfile ?? "safe",

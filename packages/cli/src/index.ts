@@ -1,9 +1,17 @@
 #!/usr/bin/env node
 /**
- * `@y7nt/cli` dispatcher (`y7nt init|doctor|link|unlink|migrate|launch|help`).
+ * `@y7nt/cli` dispatcher (`y7nt init|doctor|status|config|logs|plugin|link|unlink|migrate|launch|daemon|help`).
  */
 
 import { Y7NT_VERSION } from "@y7nt/core";
+import { auditPlugins, formatPluginAuditReport } from "./audit";
+import {
+  formatConfigList,
+  getConfigValue,
+  listConfig,
+  resetConfig,
+  setConfigValue,
+} from "./config";
 import {
   formatDaemonStatus,
   getDaemonStatus,
@@ -14,6 +22,7 @@ import { formatDoctorReport, runDoctor } from "./doctor";
 import { scaffoldPlugin, type PluginTemplate } from "./init";
 import { formatLaunchPlan, runZeroDiskLaunch, type LaunchMode } from "./launch";
 import { linkLauncher, unlinkLauncher } from "./link";
+import { formatLogsReport, readBootLogs } from "./logs";
 import { formatMigrateResult, migrateProfile } from "./migrate";
 import {
   formatPluginList,
@@ -114,6 +123,59 @@ export {
   type DaemonStoppedStatus,
 } from "./daemon";
 
+export {
+  resolveProfileConfigFile,
+  resolveProfileLogFile,
+  type ResolvedProfileFile,
+} from "./paths";
+
+export {
+  Y7NT_CONFIG_FILENAME,
+  Y7NT_CONFIG_DEFAULTS,
+  Y7NT_CONFIG_KEYS,
+  isAllowedConfigKey,
+  validateConfigValue,
+  listConfig,
+  getConfigValue,
+  setConfigValue,
+  resetConfig,
+  formatConfigList,
+  type Y7NTConfigKey,
+  type Y7NTConfigValues,
+  type ConfigEntryInfo,
+  type ConfigListResult,
+  type ConfigGetResult,
+  type ConfigSetResult,
+  type ConfigResetResult,
+} from "./config";
+
+export {
+  Y7NT_BOOT_LOG_FILENAME,
+  DEFAULT_LOG_LINES,
+  MAX_LOG_LINES,
+  redactLogLine,
+  parseLogLevelFilter,
+  parseLogLineLimit,
+  parseLogLine,
+  readBootLogs,
+  formatLogsReport,
+  type BootLogLevel,
+  type ParsedLogEntry,
+  type ReadLogsOptions,
+  type ReadLogsResult,
+} from "./logs";
+
+export {
+  auditPlugins,
+  formatPluginAuditReport,
+  type AuditSeverity,
+  type AuditStatus,
+  type AuditFinding,
+  type PluginAuditEntry,
+  type PluginAuditSummary,
+  type PluginAuditReport,
+} from "./audit";
+
 export interface CliIO {
   stdout(line: string): void;
   stderr(line: string): void;
@@ -130,6 +192,8 @@ const COMMAND_BOOLEAN_FLAGS: Readonly<Record<string, ReadonlySet<string>>> = {
   init: new Set(["bot", "ui", "force"]),
   doctor: new Set(["json"]),
   status: new Set(["json"]),
+  config: new Set(["json"]),
+  logs: new Set(["json"]),
   migrate: new Set(["skip-redirect-pic", "dry-run"]),
   launch: new Set(["zero-disk", "dry-run"]),
   daemon: new Set(["standalone", "foreground", "hmr", "json"]),
@@ -211,7 +275,13 @@ function getHelpText(): string {
     "  y7nt init [dir] [--bot | --ui] [--id <id>] [--name <name>] [--force]",
     "  y7nt doctor [--qq-dir <dir>] [--profile <dir>] [--json]",
     "  y7nt status [--qq-dir <dir>] [--profile <dir>] [--json]",
+    "  y7nt config list [--profile <dir>] [--json]",
+    "  y7nt config get <key> [--profile <dir>] [--json]",
+    "  y7nt config set <key> <value> [--profile <dir>] [--json]",
+    "  y7nt config reset [key] [--profile <dir>] [--json]",
+    "  y7nt logs [--profile <dir>] [--lines <N>] [--level INFO|WARN|ERROR] [--json]",
     "  y7nt plugin list [--profile <dir>] [--json]",
+    "  y7nt plugin audit [--profile <dir>] [--json]",
     "  y7nt plugin enable <slug> [--profile <dir>] [--json]",
     "  y7nt plugin disable <slug> [--profile <dir>] [--json]",
     "  y7nt plugin install <path.zip|manifest.json|dir> [--profile <dir>] [--json]",
@@ -224,7 +294,9 @@ function getHelpText(): string {
     "  y7nt help",
     "",
     "Notes:",
-    "  - `doctor` and `status` are strictly read-only and never print tokens.",
+    "  - `doctor`, `status`, `logs`, and `plugin audit` are strictly read-only and never print tokens.",
+    "  - `config` manages configs/y7nt-config.json (reads data/ fallback, writes atomically to configs/).",
+    "  - `logs` reads logs/y7nt-boot.log (data/ fallback) and redacts Bearer/token/authorization secrets.",
     "  - `migrate` never modifies or deletes `--from` (skips .cache/, logs/, ll-perf-probe/perf.log*).",
     "  - `launch --zero-disk` is EXPERIMENTAL: sets child-scoped NODE_OPTIONS only (never modifies global env or app_launcher/index.js).",
     "  - `link`/`unlink` only manage app_launcher/index.js with atomic .bak-y7nt backup.",
@@ -382,7 +454,7 @@ export async function runCli(
             `Security Prof: ${securityProfile}${securityProfile === "safe" ? " (zero wrapper.node hook, zero local TCP port)" : " (native hook + local Bearer router enabled)"}`,
             `Preload Size : ${preloadBundleBytes !== null ? `${(preloadBundleBytes / 1024).toFixed(1)} KB (${preloadBundleBytes} B)` : "not generated yet"}`,
             `Settings UI  : ${settingsUiLazy ? `lazy (y7nt://internal/settings-ui.js${settingsUiBytes !== null ? `, ${(settingsUiBytes / 1024).toFixed(1)} KB` : ""})` : "inline / not generated"}`,
-            `Runtime File : ${runtime.present ? (runtime.stale ? `stale (pid ${runtime.pid} not running)` : `fresh${runtime.pid ? ` (pid ${runtime.pid})` : ""}`) : "not present"}`,
+            `Runtime File : ${runtime.present ? (runtime.stale ? `stale (pid ${runtime.pid} not running)` : `fresh${runtime.pid ? ` (pid ${runtime.pid})` : ""}`) : "not present"}${runtime.source === "data" ? " (legacy data/ fallback)" : ""}`,
             `Daemon       : ${daemonStatus.running ? `running (pid=${daemonStatus.pid}, ${daemonStatus.instances.length} instances)` : `stopped (${"reason" in daemonStatus ? daemonStatus.reason : "inactive"})`}`,
             `Plugins Dir  : ${pluginHealth.total} total (${pluginHealth.enabled} enabled, ${pluginHealth.disabled} disabled, ${pluginHealth.invalid} invalid)`,
             `Router Probe : ${routerProbe.configured ? `${routerProbe.url} (${routerProbe.reachable ? `HTTP ${routerProbe.statusCode} in ${routerProbe.latencyMs}ms` : `unreachable: ${routerProbe.error ?? "error"}`}, token: ${routerProbe.hasToken ? "redacted" : "none"})` : "disabled"}`,
@@ -417,6 +489,103 @@ export async function runCli(
         return 0;
       }
 
+      case "config": {
+        const sub = positionals[0] ?? "list";
+        const profileDir =
+          typeof flags.get("profile") === "string"
+            ? (flags.get("profile") as string)
+            : undefined;
+        if (sub === "list") {
+          const res = listConfig({ profile: profileDir });
+          if (flags.get("json")) {
+            io.stdout(JSON.stringify(res, null, 2));
+          } else {
+            io.stdout(formatConfigList(res));
+          }
+          return 0;
+        }
+        if (sub === "get") {
+          const key = positionals[1];
+          if (!key) {
+            io.stderr("Usage: y7nt config get <key> [--profile <dir>] [--json]");
+            return 1;
+          }
+          const res = getConfigValue(key, { profile: profileDir });
+          if (flags.get("json")) {
+            io.stdout(JSON.stringify(res, null, 2));
+          } else {
+            io.stdout(String(res.value));
+          }
+          return 0;
+        }
+        if (sub === "set") {
+          const key = positionals[1];
+          const val = positionals[2];
+          if (!key || val === undefined) {
+            io.stderr("Usage: y7nt config set <key> <value> [--profile <dir>] [--json]");
+            return 1;
+          }
+          const res = setConfigValue(key, val, { profile: profileDir });
+          for (const w of res.warnings) {
+            io.stderr(w);
+          }
+          if (flags.get("json")) {
+            io.stdout(JSON.stringify(res, null, 2));
+          } else {
+            io.stdout(
+              res.changed
+                ? `[set] ${res.key} = ${String(res.value)} (was ${String(res.previousValue)}, saved ${res.configPath})`
+                : `[unchanged] ${res.key} = ${String(res.value)} (${res.configPath})`,
+            );
+          }
+          return 0;
+        }
+        if (sub === "reset") {
+          const key = positionals[1];
+          const res = resetConfig(key, { profile: profileDir });
+          if (flags.get("json")) {
+            io.stdout(JSON.stringify(res, null, 2));
+          } else {
+            io.stdout(
+              `[reset] ${res.resetKeys.join(", ")} -> defaults (saved ${res.configPath})`,
+            );
+          }
+          return 0;
+        }
+        io.stderr(
+          `Unknown config subcommand: "${sub}". Expected list, get, set, or reset.`,
+        );
+        return 1;
+      }
+
+      case "logs": {
+        const profileDir =
+          typeof flags.get("profile") === "string"
+            ? (flags.get("profile") as string)
+            : undefined;
+        const rawLines = flags.get("lines");
+        const rawLevel = flags.get("level");
+        if (rawLines === true) {
+          io.stderr("Missing value for --lines (expected positive integer).");
+          return 1;
+        }
+        if (rawLevel === true) {
+          io.stderr("Missing value for --level (expected INFO, WARN, or ERROR).");
+          return 1;
+        }
+        const res = readBootLogs({
+          profile: profileDir,
+          lines: typeof rawLines === "string" ? Number(rawLines) : undefined,
+          level: typeof rawLevel === "string" ? rawLevel : undefined,
+        });
+        if (flags.get("json")) {
+          io.stdout(JSON.stringify(res, null, 2));
+        } else {
+          io.stdout(formatLogsReport(res));
+        }
+        return 0;
+      }
+
       case "plugin": {
         const sub = positionals[0] ?? "list";
         const profileDir =
@@ -429,6 +598,15 @@ export async function runCli(
             io.stdout(JSON.stringify(res, null, 2));
           } else {
             io.stdout(formatPluginList(res));
+          }
+          return 0;
+        }
+        if (sub === "audit") {
+          const res = auditPlugins({ profile: profileDir });
+          if (flags.get("json")) {
+            io.stdout(JSON.stringify(res, null, 2));
+          } else {
+            io.stdout(formatPluginAuditReport(res));
           }
           return 0;
         }
@@ -491,7 +669,7 @@ export async function runCli(
           return 0;
         }
         io.stderr(
-          `Unknown plugin subcommand: "${sub}". Expected list, enable, disable, install, or remove.`,
+          `Unknown plugin subcommand: "${sub}". Expected list, audit, enable, disable, install, or remove.`,
         );
         return 1;
       }

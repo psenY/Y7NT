@@ -411,6 +411,9 @@ function getCachedRealpath(
   } catch {
     return undefined;
   }
+  if (maxEntries <= 0) {
+    return resolved;
+  }
   if (realpathCache.size >= maxEntries) {
     const oldestKey = realpathCache.keys().next().value;
     if (oldestKey !== undefined) {

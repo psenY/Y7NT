@@ -1,0 +1,33 @@
+{
+  "manifestVersion": 2,
+  "id": "native-event-plugin",
+  "name": "Native Event Stats Plugin",
+  "version": "0.1.0",
+  "description": "Demonstrates ctx.native.hub.subscribeService, AccountIsolateStore, and authenticated ctx.router HTTP routes. Requires securityProfile: \"bot\" for native kernel & router access; degrades safely in \"safe\" mode.",
+  "license": "MIT",
+  "engines": {
+    "y7nt": ">=0.8.0",
+    "node": ">=22.0.0"
+  },
+  "mode": ["headless", "gui"],
+  "platforms": ["win32", "linux", "darwin"],
+  "entry": {
+    "main": "./main.mjs"
+  },
+  "permissions": [
+    "native:read",
+    "native:listener",
+    "router:http",
+    "storage:account"
+  ],
+  "configSchema": {
+    "maxRecentEvents": {
+      "type": "integer",
+      "title": "Max Recent Events",
+      "description": "Maximum number of sanitized event summaries stored per account isolate.",
+      "default": 20,
+      "minimum": 1,
+      "maximum": 200
+    }
+  }
+}

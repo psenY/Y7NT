@@ -70,6 +70,8 @@ export function resolvePathForFile(
     : undefined;
 }
 
+const UNSAFE_OBJECT_KEYS = new Set<string>(["__proto__", "constructor", "prototype"]);
+
 /**
  * Lightweight runtime validator for declarative `SettingsSchemaField` entries.
  */
@@ -99,7 +101,15 @@ export function validateSettingsFieldValue(
         };
       }
       if (field.pattern !== undefined) {
-        const re = new RegExp(field.pattern);
+        let re: RegExp;
+        try {
+          re = new RegExp(field.pattern);
+        } catch {
+          return {
+            valid: false,
+            error: `Field "${field.key}" has invalid pattern ${field.pattern}`,
+          };
+        }
         if (!re.test(value)) {
           return {
             valid: false,
@@ -146,10 +156,20 @@ export function validateSettingsFieldValue(
       return Array.isArray(value)
         ? { valid: true }
         : { valid: false, error: `Field "${field.key}" must be an array` };
-    case "object":
-      return value !== null && typeof value === "object" && !Array.isArray(value)
-        ? { valid: true }
-        : { valid: false, error: `Field "${field.key}" must be an object` };
+    case "object": {
+      if (value === null || typeof value !== "object" || Array.isArray(value)) {
+        return { valid: false, error: `Field "${field.key}" must be an object` };
+      }
+      for (const k of Object.keys(value)) {
+        if (UNSAFE_OBJECT_KEYS.has(k)) {
+          return {
+            valid: false,
+            error: `Field "${field.key}" contains forbidden key "${k}"`,
+          };
+        }
+      }
+      return { valid: true };
+    }
   }
 }
 
@@ -237,10 +257,18 @@ export function createSettingsRegistry(): SettingsRegistry {
         disposers.push(maybeDispose);
       }
     }
+    let disposed = false;
     return async () => {
-      for (const dispose of disposers.reverse()) {
-        await dispose();
+      if (disposed) return;
+      disposed = true;
+      for (let i = disposers.length - 1; i >= 0; i--) {
+        try {
+          await disposers[i]!();
+        } catch {
+          // Ensure remaining slot disposers still run.
+        }
       }
+      disposers.length = 0;
     };
   };
 

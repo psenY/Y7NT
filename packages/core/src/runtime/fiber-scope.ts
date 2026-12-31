@@ -22,7 +22,7 @@ interface ScopeEntry {
 
 export class FiberScope {
   public readonly name: string;
-  private readonly parent?: FiberScope;
+  private parent?: FiberScope;
   private readonly onError?: (err: unknown) => void;
   private readonly entries: ScopeEntry[] = [];
   private disposedFlag = false;
@@ -119,6 +119,7 @@ export class FiberScope {
     if (this.disposingPromise) return this.disposingPromise;
     this.disposedFlag = true;
     this.parent?.detachChild(this);
+    this.parent = undefined;
 
     this.disposingPromise = this.runTeardown();
     return this.disposingPromise;
