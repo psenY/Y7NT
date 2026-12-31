@@ -38,7 +38,7 @@ import {
 } from "./settings-ui-styles";
 import { compactSettingsUiSource } from "./settings-ui-compact";
 
-export const Y7NT_UI_VERSION = "1.1.3";
+export const Y7NT_UI_VERSION = "1.1.4";
 
 export const SETTING_ELEMENT_TAGS = [
   "setting-section",
@@ -63,7 +63,7 @@ let _cachedSettingsUiSource: string | null = null;
  * Returns a self-contained ES2020 IIFE script safe for execution in the
  * Electron renderer main world. Registers all 12 `setting-*` custom elements,
  * installs `globalThis.__y7ntRendererRegistry` + the leak-free Vue component
- * hook proxy, and mounts the 3-page Y7NT v1.1.3 Settings UI (`Y7NT 信息`,
+ * hook proxy, and mounts the 3-page Y7NT v1.1.4 Settings UI (`Y7NT 信息`,
  * `插件管理`, and `插件商店`) on both `#/setting` and `/setting/settings/*` routes.
  */
 export function serializeSettingsUiSource(): string {
@@ -888,7 +888,7 @@ export function serializeSettingsUiSource(): string {
   }
 
   // -------------------------------------------------------------------------
-  // 3. Y7NT v1.1.3 Settings UI (3-page: Y7NT 信息 + 插件管理 + 插件商店)
+  // 3. Y7NT v1.1.4 Settings UI (3-page: Y7NT 信息 + 插件管理 + 插件商店)
   // -------------------------------------------------------------------------
 
   var PERM_INFO = {
@@ -3360,10 +3360,16 @@ export function serializeSettingsUiSource(): string {
             }
           }
           if (isA(p.replaces) && p.replaces.length > 0) {
-            ap(head, el("span", BG + "brand", "替代: " + p.replaces.join(",")));
+            var repTxt = "替代: " + p.replaces.join(",");
+            var repEl = el("span", BG + "brand y7nt-badge-t", repTxt);
+            sa(repEl, "title", repTxt);
+            ap(head, repEl);
           }
           if (isA(p.conflicts) && p.conflicts.length > 0) {
-            ap(head, el("span", BG + "danger", "冲突: " + p.conflicts.join(",")));
+            var cflTxt = "冲突: " + p.conflicts.join(",");
+            var cflEl = el("span", BG + "danger y7nt-badge-t", cflTxt);
+            sa(cflEl, "title", cflTxt);
+            ap(head, cflEl);
           }
           var lat = latMap[p.slug];
           if (lat) {

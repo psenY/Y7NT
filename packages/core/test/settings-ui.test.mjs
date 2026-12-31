@@ -846,8 +846,8 @@ describe("settings-ui/injector-and-hooks", () => {
     });
   }
 
-  it("uses Y7NT_UI_VERSION = 1.1.3 and reads dynamic bootMeta.version", async () => {
-    assert.equal(Y7NT_UI_VERSION, "1.1.3");
+  it("uses Y7NT_UI_VERSION = 1.1.4 and reads dynamic bootMeta.version", async () => {
+    assert.equal(Y7NT_UI_VERSION, "1.1.4");
 
     const env = createMockDomEnv({
       hash: "",

@@ -287,6 +287,12 @@ describe("w3-ui/security-copy-and-budget", () => {
     // Opaque select option & var(--dg) error color
     assert.match(src, /\.y7nt-cfg-select option\{background:var\(--t-bg,#fff\)/);
     assert.match(src, /\.y7nt-cfg-err\{color:var\(--dg\)/);
+    // Responsive overflow guards for narrow (~800px) QQNT Settings panes
+    assert.match(src, /min-width:0/);
+    assert.match(src, /overflow-x:hidden/);
+    assert.match(src, /container-type:inline-size/);
+    assert.match(src, /@container \(max-width:620px\)/);
+    assert.match(src, /\.y7nt-badge\{[^}]*max-width:100%[^}]*text-overflow:ellipsis/);
   });
 });
 
@@ -752,7 +758,7 @@ describe("w3-ui/features-and-a11y", () => {
   it("refreshState handles { ok: false, error: 'forbidden-sender' } without overwriting store.state", async () => {
     const env = createDom();
     const goodState = {
-      y7ntVersion: "1.1.3",
+      y7ntVersion: "1.1.4",
       mode: "gui",
       securityProfile: "safe",
       versions: { electron: "40.0.0", chrome: "132.0.0", node: "22.0.0" },
@@ -815,7 +821,7 @@ describe("w3-ui/features-and-a11y", () => {
     };
     let livePlugins = [elevatedApproved, pendingRestartPlugin];
     env.setState({
-      y7ntVersion: "1.1.3",
+      y7ntVersion: "1.1.4",
       mode: "gui",
       securityProfile: "safe",
       versions: { electron: "40.0.0", chrome: "132.0.0", node: "22.0.0" },
@@ -848,7 +854,7 @@ describe("w3-ui/features-and-a11y", () => {
         if (args[0] === "elev-up") {
           livePlugins = [{ ...elevatedApproved, version: "1.1.0", pendingRestart: false }, pendingRestartPlugin];
           env.setState({
-            y7ntVersion: "1.1.3",
+            y7ntVersion: "1.1.4",
             mode: "gui",
             securityProfile: "safe",
             versions: { electron: "40.0.0", chrome: "132.0.0", node: "22.0.0" },
@@ -882,7 +888,7 @@ describe("w3-ui/features-and-a11y", () => {
           { ...pendingRestartPlugin, permissionStatus: "approved", missingPermissions: [], pendingRestart: false },
         ];
         env.setState({
-          y7ntVersion: "1.1.3",
+          y7ntVersion: "1.1.4",
           mode: "gui",
           securityProfile: "safe",
           versions: { electron: "40.0.0", chrome: "132.0.0", node: "22.0.0" },
@@ -893,7 +899,7 @@ describe("w3-ui/features-and-a11y", () => {
       if (ch === "y7nt:settings:reloadPlugin") {
         livePlugins = livePlugins.map((p) => (p.slug === args[0] ? { ...p, pendingRestart: false } : p));
         env.setState({
-          y7ntVersion: "1.1.3",
+          y7ntVersion: "1.1.4",
           mode: "gui",
           securityProfile: "safe",
           versions: { electron: "40.0.0", chrome: "132.0.0", node: "22.0.0" },
@@ -947,7 +953,7 @@ describe("w3-ui/features-and-a11y", () => {
       if (ch === "y7nt:settings:reloadPlugin") {
         livePlugins = livePlugins.map((p) => (p.slug === args[0] ? { ...p, pendingRestart: true, restartReason: "tier2_first_activation" } : p));
         env.setState({
-          y7ntVersion: "1.1.3",
+          y7ntVersion: "1.1.4",
           mode: "gui",
           securityProfile: "safe",
           versions: { electron: "40.0.0", chrome: "132.0.0", node: "22.0.0" },
@@ -999,7 +1005,7 @@ describe("w3-ui/features-and-a11y", () => {
   it("v1.1.3 UX: ERR_REPLACES_CONFLICT opens Chinese modal with one-click disable-and-install, and fmtErr translates raw English errors", async () => {
     const env = createDom();
     env.setState({
-      y7ntVersion: "1.1.3",
+      y7ntVersion: "1.1.4",
       mode: "gui",
       securityProfile: "safe",
       versions: { electron: "40.0.0", chrome: "132.0.0", node: "22.0.0" },

@@ -6,6 +6,18 @@
 
 ## [Unreleased]
 
+## [1.1.4] - 2027-01-01
+
+界面排版修复版：修复约 800px 窄窗口 QQNT 设置页中的横向溢出与右侧裁切问题，并改用容器查询（`@container`）实现窄屏自适应布局。
+
+### Fixed
+- **窄窗口防溢出约束（`packages/core/src/electron/settings-ui-styles.ts`）：** 为 `.y7nt-setting-view`、`.tab-view` 与 `.y7nt-panel` 增加 `min-width: 0`、`max-width: 100%` 与 `overflow-x: hidden`，并将 `overflow-wrap: anywhere` 与 `flex-wrap: wrap` 应用到卡片、横幅、插件行、配置行、输入控件及统计键值等容器，消除约 800px QQNT 窗口下的横向滚动条与右侧按钮裁切。
+- **徽章省略号与悬停提示（`packages/core/src/electron/settings-ui-styles.ts`, `packages/core/src/electron/settings-ui.ts`）：** 为 `.y7nt-badge` 增加 `max-width: 100%`、`overflow: hidden` 与 `text-overflow: ellipsis`（配 `.y7nt-badge-t{display:block}`），并为「替代: …」「冲突: …」徽章补充 `title` 属性以在悬停时查看完整列表。
+- **容器查询响应式布局（`packages/core/src/electron/settings-ui-styles.ts`）：** 为 `.y7nt-panel` 启用 `container-type: inline-size`，将 `@media (max-width: 600px)` 迁移为 `@container (max-width: 620px)`，在 QQNT 右侧设置栏变窄时自动切换为单列布局并左对齐操作控件。
+
+### Verified
+- 新增 `w3-ui.test.mjs` CSS 断言（`min-width:0`、`overflow-x:hidden`、`container-type:inline-size`、`@container (max-width:620px)` 及 `.y7nt-badge` 省略号），并通过 Chromium `800×760` 实测零横向溢出。
+
 ## [1.1.3] - 2027-01-01
 
 交互体验与错误处理增强版：支持同功能旧插件冲突一键停用并安装，已停用旧插件不再误报冲突，并将全量用户可见错误提示统一翻译为直白中文。
