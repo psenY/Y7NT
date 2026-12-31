@@ -19,18 +19,32 @@
  *   - Layer 3 `HostRouter` (127.0.0.1 + Bearer auth) hosting `@y7nt/bot-milky`.
  */
 
+import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import Module from "node:module";
 import {
   appendFileSync,
+  cpSync,
   existsSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
+  rmSync,
+  statSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import {
+  basename,
+  dirname,
+  isAbsolute,
+  join,
+  relative,
+  resolve,
+  sep,
+} from "node:path";
 import { pathToFileURL } from "node:url";
 
 import type {
@@ -43,11 +57,13 @@ import type {
 
 import {
   FRAMEWORK_BUNDLE_PRELOAD_ID,
+  Y7NT_UI_VERSION,
   classifyDetailedWindowRole,
   createSafeAssetHandler,
   createY7NTHost,
   getCachedElectronProxy,
   getCachedWindowProxy,
+  serializeSettingsUiSource,
   type DlopenBinding,
   type Electron40SessionLike,
   type ElectronAppReadyLike,
@@ -64,6 +80,9 @@ import {
 // ---------------------------------------------------------------------------
 // Constants & global symbols
 // ---------------------------------------------------------------------------
+
+const Y7NT_VERSION = Y7NT_UI_VERSION;
+const SAFE_SLUG_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
 
 const AUTO_BOOT_SYMBOL = Symbol.for("y7nt.launcher.booted");
 const TESTING_SYMBOL = Symbol.for("y7nt.launcher.testing");
@@ -182,6 +201,7 @@ export interface CompatPluginRecord {
     description?: string;
     version: string;
     platform: string[];
+    thumb?: string;
     dependencies?: string[];
     injects?: { main?: string; preload?: string; renderer?: string };
   };
@@ -514,6 +534,154 @@ function escapeScriptJson(value: unknown): string {
   return JSON.stringify(value)
     .replace(/\u2028/g, "\\u2028")
     .replace(/\u2029/g, "\\u2029");
+}
+
+function isSafePluginSlug(slug: string): boolean {
+  if (!slug || !SAFE_SLUG_RE.test(slug)) return false;
+  if (slug === "." || slug === ".." || slug.includes("..") || slug.includes("/") || slug.includes("\\")) {
+    return false;
+  }
+  return true;
+}
+
+function isPathWithinRoots(
+  candidatePath: string,
+  allowedRoots: readonly string[],
+): boolean {
+  if (!candidatePath || typeof candidatePath !== "string") return false;
+  const resolvedCandidate = resolve(candidatePath);
+  const realCandidate = existsSync(resolvedCandidate)
+    ? realpathSync(resolvedCandidate)
+    : resolvedCandidate;
+
+  for (const root of allowedRoots) {
+    if (!root) continue;
+    const resolvedRoot = resolve(root);
+    const realRoot = existsSync(resolvedRoot) ? realpathSync(resolvedRoot) : resolvedRoot;
+    const checkPairs: Array<[string, string]> = [[realRoot, realCandidate]];
+    if (realRoot !== resolvedRoot || realCandidate !== resolvedCandidate) {
+      checkPairs.push([resolvedRoot, resolvedCandidate]);
+    }
+    for (const [r, c] of checkPairs) {
+      const cmpRoot = process.platform === "win32" ? r.toLowerCase() : r;
+      const cmpTarget = process.platform === "win32" ? c.toLowerCase() : c;
+      if (cmpTarget === cmpRoot) return true;
+      const rel = relative(cmpRoot, cmpTarget);
+      if (rel && !rel.startsWith("..") && !isAbsolute(rel)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function findManifestRootDir(extractedRoot: string): string | undefined {
+  const direct = join(extractedRoot, "manifest.json");
+  if (existsSync(direct)) return extractedRoot;
+  let entries: string[];
+  try {
+    entries = readdirSync(extractedRoot);
+  } catch {
+    return undefined;
+  }
+  for (const name of entries) {
+    const child = join(extractedRoot, name);
+    try {
+      if (statSync(child).isDirectory() && existsSync(join(child, "manifest.json"))) {
+        return child;
+      }
+    } catch {
+      // Ignore unreadable entry
+    }
+  }
+  return undefined;
+}
+
+function safeExtractZipToDir(
+  zipPath: string,
+  destDir: string,
+  reqFn?: NodeRequire,
+): void {
+  mkdirSync(destDir, { recursive: true });
+  const normalizedDest = resolve(destDir);
+
+  // Attempt QQNT's built-in internal_admzip from major.node if present in runtime.
+  if (reqFn) {
+    try {
+      const mod = reqFn("major.node") as {
+        internal_admzip?: new (file: string) => {
+          getEntries(): Array<{ entryName: string }>;
+          extractAllTo(target: string, overwrite: boolean): void;
+        };
+      };
+      if (typeof mod?.internal_admzip === "function") {
+        const zip = new mod.internal_admzip(zipPath);
+        for (const entry of zip.getEntries()) {
+          const entryName = String(entry.entryName ?? "").replace(/\\/g, "/");
+          if (
+            entryName.startsWith("/") ||
+            /^[a-zA-Z]:/.test(entryName) ||
+            entryName.split("/").some((seg) => seg === "..")
+          ) {
+            throw new Error(`Unsafe zip entry path rejected: ${entryName}`);
+          }
+          const target = resolve(normalizedDest, entryName);
+          if (target !== normalizedDest && !target.startsWith(normalizedDest + sep)) {
+            throw new Error(`Zip entry escapes destination: ${entryName}`);
+          }
+        }
+        zip.extractAllTo(normalizedDest, true);
+        return;
+      }
+    } catch (err) {
+      if (err instanceof Error && /Unsafe zip entry|escapes destination/i.test(err.message)) {
+        throw err;
+      }
+      // Fallback to PowerShell .NET ZipFile extraction below
+    }
+  }
+
+  if (process.platform === "win32") {
+    const psScript = [
+      "$ErrorActionPreference = 'Stop'",
+      "Add-Type -AssemblyName System.IO.Compression.FileSystem",
+      "$src = $env:Y7NT_ZIP_SRC",
+      "$dest = [System.IO.Path]::GetFullPath($env:Y7NT_ZIP_DEST)",
+      "$zip = [System.IO.Compression.ZipFile]::OpenRead($src)",
+      "try {",
+      "  foreach ($entry in $zip.Entries) {",
+      "    $name = $entry.FullName.Replace('\\', '/')",
+      "    if ($name.StartsWith('/') -or $name -match '^[a-zA-Z]:' -or ($name.Split('/') -contains '..')) {",
+      "      throw \"Unsafe zip entry path rejected: $name\"",
+      "    }",
+      "    $target = [System.IO.Path]::GetFullPath((Join-Path $dest $entry.FullName))",
+      "    $prefix = if ($dest.EndsWith([System.IO.Path]::DirectorySeparatorChar)) { $dest } else { $dest + [System.IO.Path]::DirectorySeparatorChar }",
+      "    if ($target -ne $dest -and -not $target.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)) {",
+      "      throw \"Zip entry escapes destination: $name\"",
+      "    }",
+      "    if ([string]::IsNullOrEmpty($entry.Name)) {",
+      "      New-Item -ItemType Directory -Force -Path $target | Out-Null",
+      "    } else {",
+      "      $parent = Split-Path -Parent $target",
+      "      if ($parent) { New-Item -ItemType Directory -Force -Path $parent | Out-Null }",
+      "      [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $target, $true)",
+      "    }",
+      "  }",
+      "} finally { $zip.Dispose() }",
+    ].join("; ");
+    execFileSync(
+      "powershell.exe",
+      ["-NoProfile", "-NonInteractive", "-Command", psScript],
+      {
+        env: { ...process.env, Y7NT_ZIP_SRC: zipPath, Y7NT_ZIP_DEST: normalizedDest },
+        stdio: "pipe",
+        windowsHide: true,
+      },
+    );
+    return;
+  }
+
+  throw new Error("ZIP extraction is unavailable in this environment");
 }
 
 function isSkippedCompatPlugin(rec: CompatPluginRecord): boolean {
@@ -1019,6 +1187,9 @@ function createLiveIpcInterceptor(
 
 interface BundlePluginEntry {
   slug: string;
+  name?: string;
+  thumb?: string;
+  pluginPath?: string;
   preloadSource?: string;
   rendererUrl?: string;
 }
@@ -1035,11 +1206,18 @@ export function buildLivePreloadBundleCode(options: {
     plugins: Record<string, unknown>;
   };
   mode: RuntimeMode;
+  y7ntVersion?: string;
   plugins: BundlePluginEntry[];
   installVueHelper: boolean;
+  settingsUiSource?: string;
   channelPrefix?: string;
 }): string {
   const prefix = options.channelPrefix ?? "y7nt:ll:";
+  const y7ntVersion = options.y7ntVersion ?? Y7NT_VERSION;
+  const settingsUiSnippet =
+    options.settingsUiSource !== undefined
+      ? options.settingsUiSource
+      : serializeSettingsUiSource();
   const preloadEntries = options.plugins
     .filter((p) => typeof p.preloadSource === "string" && p.preloadSource.length > 0)
     .map(
@@ -1052,9 +1230,16 @@ ${p.preloadSource}
     )
     .join(",\n");
 
-  const rendererUrls = options.plugins
+  const rendererEntries = options.plugins
     .filter((p) => typeof p.rendererUrl === "string" && p.rendererUrl.length > 0)
-    .map((p) => p.rendererUrl as string);
+    .map((p) => ({
+      slug: p.slug,
+      name: p.name ?? p.slug,
+      thumb: p.thumb ?? "",
+      pluginPath: p.pluginPath ?? "",
+      rendererUrl: p.rendererUrl as string,
+    }));
+  const rendererUrls = rendererEntries.map((p) => p.rendererUrl);
 
   const vueHelperSnippet = options.installVueHelper
     ? `(function () {
@@ -1202,21 +1387,51 @@ ${p.preloadSource}
       openPath: function (targetPath) {
         return __invoke(__prefix + "shell:openPath", targetPath);
       },
-    },
-  });
-
-  var __y7ntBridge = __deepFreeze({
-    mode: ${escapeScriptJson(options.mode)},
-    versions: __data.versions,
-    invoke: function (channel) {
-      return __invoke.apply(null, arguments);
-    },
-    webUtils: {
       getPathForFile: function (file) {
         if (__webUtils && typeof __webUtils.getPathForFile === "function") {
           return __webUtils.getPathForFile(file);
         }
         return "";
+      },
+    },
+  });
+
+  function __getPathForFile(file) {
+    if (__webUtils && typeof __webUtils.getPathForFile === "function") {
+      return __webUtils.getPathForFile(file);
+    }
+    return "";
+  }
+
+  var __y7ntBridge = __deepFreeze({
+    version: ${escapeScriptJson(y7ntVersion)},
+    mode: ${escapeScriptJson(options.mode)},
+    versions: __data.versions,
+    invoke: function (channel) {
+      return __invoke.apply(null, arguments);
+    },
+    getPathForFile: __getPathForFile,
+    webUtils: {
+      getPathForFile: __getPathForFile,
+    },
+    settings: {
+      getState: function () {
+        return __invoke("y7nt:settings:getState");
+      },
+      getRouterToken: function () {
+        return __invoke("y7nt:settings:getRouterToken");
+      },
+      togglePlugin: function (slug, enabled) {
+        return __invoke("y7nt:settings:togglePlugin", slug, Boolean(enabled));
+      },
+      openPath: function (kindOrPath) {
+        return __invoke("y7nt:settings:openPath", kindOrPath);
+      },
+      installPlugin: function (filePath) {
+        return __invoke("y7nt:settings:installPlugin", filePath);
+      },
+      deletePlugin: function (slug, deleteData) {
+        return __invoke("y7nt:settings:deletePlugin", slug, Boolean(deleteData));
       },
     },
   });
@@ -1265,7 +1480,9 @@ ${preloadEntries}
   }
 
   var __rendererUrls = ${escapeScriptJson(rendererUrls)};
+  var __rendererEntries = ${escapeScriptJson(rendererEntries)};
   var __vueHelperCode = ${escapeScriptJson(vueHelperSnippet)};
+  var __settingsUiCode = ${escapeScriptJson(settingsUiSnippet)};
 
   function __runInMainWorld(code) {
     if (__webFrame && typeof __webFrame.executeJavaScript === "function") {
@@ -1287,10 +1504,27 @@ ${preloadEntries}
     if (__vueHelperCode) {
       void __runInMainWorld(__vueHelperCode);
     }
-    for (var j = 0; j < __rendererUrls.length; j++) {
-      var __url = __rendererUrls[j];
+    if (__settingsUiCode) {
+      void __runInMainWorld(__settingsUiCode);
+    }
+    for (var j = 0; j < __rendererEntries.length; j++) {
+      var __entry = __rendererEntries[j];
+      var __url = __entry.rendererUrl;
       if (__webFrame && typeof __webFrame.executeJavaScript === "function") {
-        void __runInMainWorld("import(" + JSON.stringify(__url) + ").catch(function(e){console.error('[Y7NT renderer]'," + JSON.stringify(__url) + ",e);});");
+        var __metaJson = JSON.stringify({
+          slug: __entry.slug,
+          name: __entry.name,
+          thumb: __entry.thumb,
+          pluginPath: __entry.pluginPath,
+        });
+        var __importSnippet =
+          "import(" + JSON.stringify(__url) + ").then(function(mod){" +
+          "var reg=globalThis.__y7ntRendererRegistry;" +
+          "if(reg&&typeof reg.register==='function'){" +
+          "var meta=" + __metaJson + ";meta.module=mod;reg.register(meta);" +
+          "}" +
+          "}).catch(function(e){console.error('[Y7NT renderer]'," + JSON.stringify(__url) + ",e);});";
+        void __runInMainWorld(__importSnippet);
       } else if (typeof document === "object" && document && document.head) {
         var __script = document.createElement("script");
         __script.type = "module";
@@ -1403,6 +1637,7 @@ export function startLiveLauncher(
 
   let wrapperHooked = false;
   let lastRuntimeSnapshot: RuntimeMetadataSnapshot | undefined;
+  const milkyStatus = { loaded: false, version: "1.3.0", actionsCount: 0 };
   const loadedCompatPlugins: string[] = [];
   const skippedPlugins: string[] = [];
   const compatHooks = new Map<string, CompatPluginHooks>();
@@ -1569,7 +1804,7 @@ export function startLiveLauncher(
       node: process.versions.node ?? "0.0.0",
       chrome: process.versions.chrome ?? "0.0.0",
       electron: process.versions.electron ?? "0.0.0",
-      y7nt: "0.1.0",
+      y7nt: Y7NT_VERSION,
     },
     os: { platform: process.platform },
     package: {
@@ -1621,12 +1856,15 @@ export function startLiveLauncher(
   };
 
   const setPluginDisabled = (slug: string, disabled: boolean): boolean => {
+    if (!isSafePluginSlug(slug)) return false;
     const cfg = readJsonFile<LiteLoaderConfigFile>(llConfigPath, {
       enable_plugins: true,
       disabled_plugins: [],
       deleting_plugins: {},
     });
-    const list = new Set<string>(cfg.disabled_plugins ?? []);
+    const list = new Set<string>(
+      Array.isArray(cfg.disabled_plugins) ? cfg.disabled_plugins : [],
+    );
     if (disabled) list.add(slug);
     else list.delete(slug);
     cfg.disabled_plugins = [...list];
@@ -1635,6 +1873,207 @@ export function startLiveLauncher(
       return true;
     } catch {
       return false;
+    }
+  };
+
+  const queueDeletePlugin = (
+    slug: string,
+    deleteData: boolean,
+  ): { ok: boolean; slug?: string; deleteData?: boolean; restartRequired?: boolean; error?: string } => {
+    if (!isSafePluginSlug(slug)) {
+      return { ok: false, error: "Invalid plugin slug" };
+    }
+    const cfg = readJsonFile<LiteLoaderConfigFile>(llConfigPath, {
+      enable_plugins: true,
+      disabled_plugins: [],
+      deleting_plugins: {},
+    });
+    const existingDeleting =
+      cfg.deleting_plugins && typeof cfg.deleting_plugins === "object"
+        ? { ...cfg.deleting_plugins }
+        : {};
+    const found = discovery.plugins.find((p) => p.manifest.slug === slug);
+    const pluginPath = found?.path.plugin ?? join(host.profile.plugins, slug);
+    const dataPath = deleteData ? (found?.path.data ?? join(host.profile.data, slug)) : null;
+    existingDeleting[slug] = {
+      plugin_path: pluginPath,
+      data_path: dataPath,
+    };
+    cfg.deleting_plugins = existingDeleting;
+    const disabledList = new Set<string>(
+      Array.isArray(cfg.disabled_plugins) ? cfg.disabled_plugins : [],
+    );
+    disabledList.add(slug);
+    cfg.disabled_plugins = [...disabledList];
+    try {
+      atomicWriteFile(llConfigPath, JSON.stringify(cfg, null, 2));
+      return { ok: true, slug, deleteData: Boolean(deleteData), restartRequired: true };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  };
+
+  const allowedOpenRoots = [
+    host.profile.root,
+    host.profile.plugins,
+    host.profile.data,
+    host.profile.logs,
+    host.profile.cache,
+    ...(options.extraLocalRoots ?? []),
+  ];
+
+  const resolveSettingsOpenPath = (kindOrPath: string): string | undefined => {
+    switch (kindOrPath) {
+      case "profile":
+        return host.profile.root;
+      case "plugins":
+        return host.profile.plugins;
+      case "data":
+        return host.profile.data;
+      case "logs":
+        return host.profile.logs;
+      case "bootLog":
+        return bootLogPath;
+      default:
+        break;
+    }
+    if (!kindOrPath || typeof kindOrPath !== "string") return undefined;
+    const resolvedTarget = resolve(kindOrPath);
+    if (!isPathWithinRoots(resolvedTarget, allowedOpenRoots)) {
+      return undefined;
+    }
+    return resolvedTarget;
+  };
+
+  const buildSettingsPluginList = () => {
+    const liveCfg = readJsonFile<LiteLoaderConfigFile>(llConfigPath, {
+      enable_plugins: true,
+      disabled_plugins: [],
+      deleting_plugins: {},
+    });
+    const liveDisabled = new Set<string>(
+      Array.isArray(liveCfg.disabled_plugins) ? liveCfg.disabled_plugins : [],
+    );
+    const liveDeleting =
+      liveCfg.deleting_plugins && typeof liveCfg.deleting_plugins === "object"
+        ? liveCfg.deleting_plugins
+        : {};
+    const list: Array<Record<string, unknown>> = [];
+    let hasIpcShimEntry = false;
+
+    for (const rec of discovery.plugins) {
+      const skipped = isSkippedCompatPlugin(rec);
+      if (rec.manifest.slug === "ipc_interceptor") hasIpcShimEntry = true;
+      list.push({
+        slug: rec.manifest.slug,
+        name: rec.manifest.name,
+        version: rec.manifest.version,
+        type: rec.manifest.type,
+        description: rec.manifest.description ?? "",
+        disabled: skipped ? false : liveDisabled.has(rec.manifest.slug),
+        incompatible: rec.incompatible,
+        replacedByShim: skipped,
+        virtual: false,
+        pendingDelete: Object.prototype.hasOwnProperty.call(
+          liveDeleting,
+          rec.manifest.slug,
+        ),
+        pluginPath: rec.path.plugin,
+      });
+    }
+
+    if (!hasIpcShimEntry) {
+      list.unshift({
+        slug: "ipc_interceptor",
+        name: "Y7NT Clean-Room IPC Interceptor",
+        version: "1.0.0-y7nt",
+        type: "framework",
+        description: "内置 Clean-Room MIT 同步 IPC 拦截层（替代 legacy ipc_interceptor）",
+        disabled: false,
+        incompatible: false,
+        replacedByShim: true,
+        virtual: true,
+        pendingDelete: false,
+        pluginPath: host.profile.root,
+      });
+    }
+
+    return {
+      enablePlugins: liveCfg.enable_plugins !== false,
+      plugins: list,
+    };
+  };
+
+  const installPluginFromFile = (
+    rawFilePath: string,
+  ): { ok: boolean; slug?: string; name?: string; version?: string; restartRequired?: boolean; error?: string } => {
+    if (!rawFilePath || typeof rawFilePath !== "string") {
+      return { ok: false, error: "Empty plugin path" };
+    }
+    const sourcePath = resolve(rawFilePath);
+    if (!existsSync(sourcePath)) {
+      return { ok: false, error: `File not found: ${sourcePath}` };
+    }
+
+    let tempExtractDir: string | undefined;
+    try {
+      let sourceRoot: string;
+      const lower = sourcePath.toLowerCase();
+      if (statSync(sourcePath).isDirectory()) {
+        sourceRoot = sourcePath;
+      } else if (lower.endsWith(".zip")) {
+        tempExtractDir = join(
+          host.profile.cache,
+          `plugin-install-${process.pid}-${randomBytes(6).toString("hex")}`,
+        );
+        safeExtractZipToDir(sourcePath, tempExtractDir, reqFn);
+        const foundRoot = findManifestRootDir(tempExtractDir);
+        if (!foundRoot) {
+          return { ok: false, error: "manifest.json not found inside zip archive" };
+        }
+        sourceRoot = foundRoot;
+      } else if (basename(lower) === "manifest.json") {
+        sourceRoot = dirname(sourcePath);
+      } else {
+        return { ok: false, error: "Only .zip archives or manifest.json are supported" };
+      }
+
+      const manifestPath = join(sourceRoot, "manifest.json");
+      if (!existsSync(manifestPath)) {
+        return { ok: false, error: "manifest.json not found" };
+      }
+      const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as {
+        slug?: unknown;
+        name?: unknown;
+        version?: unknown;
+      };
+      const slug = typeof manifest.slug === "string" ? manifest.slug.trim() : "";
+      if (!isSafePluginSlug(slug)) {
+        return { ok: false, error: "Invalid or unsafe plugin slug in manifest.json" };
+      }
+      const destDir = resolve(host.profile.plugins, slug);
+      if (!isPathWithinRoots(destDir, [host.profile.plugins])) {
+        return { ok: false, error: "Target plugin directory escapes plugins root" };
+      }
+      mkdirSync(host.profile.plugins, { recursive: true });
+      cpSync(sourceRoot, destDir, { recursive: true, force: true });
+      return {
+        ok: true,
+        slug,
+        name: typeof manifest.name === "string" ? manifest.name : slug,
+        version: typeof manifest.version === "string" ? manifest.version : "0.0.0",
+        restartRequired: true,
+      };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    } finally {
+      if (tempExtractDir) {
+        try {
+          rmSync(tempExtractDir, { recursive: true, force: true });
+        } catch {
+          // Ignore temp cleanup error
+        }
+      }
     }
   };
 
@@ -1796,8 +2235,74 @@ export function startLiveLauncher(
     addHandle("y7nt:ll:shell:openExternal", (_ev, url) =>
       rawElectron?.shell?.openExternal?.(String(url ?? "")),
     );
-    addHandle("y7nt:ll:shell:openPath", (_ev, target) =>
-      rawElectron?.shell?.openPath?.(String(target ?? "")),
+    addHandle("y7nt:ll:shell:openPath", (_ev, target) => {
+      const resolved = resolveSettingsOpenPath(String(target ?? ""));
+      if (!resolved) return "";
+      return rawElectron?.shell?.openPath?.(resolved);
+    });
+
+    // Y7NT Settings & Plugin Manager IPC endpoints
+    // NOTE: `y7nt:settings:getState` MUST NEVER include the raw Bearer token.
+    addHandle("y7nt:settings:getState", () => {
+      const { enablePlugins: liveEnable, plugins } = buildSettingsPluginList();
+      return {
+        y7ntVersion: Y7NT_VERSION,
+        mode: host.mode,
+        versions: {
+          y7nt: Y7NT_VERSION,
+          qqnt: qqVersion,
+          electron: process.versions.electron ?? "0.0.0",
+          chrome: process.versions.chrome ?? "0.0.0",
+          node: process.versions.node ?? "0.0.0",
+          liteloader: "4.0.0-y7nt-compat",
+        },
+        profile: host.profile.root,
+        paths: {
+          profile: host.profile.root,
+          plugins: host.profile.plugins,
+          data: host.profile.data,
+          logs: host.profile.logs,
+          bootLog: bootLogPath,
+        },
+        wrapperHooked,
+        routerUrl: lastRuntimeSnapshot?.router.url ?? "",
+        routerPort: lastRuntimeSnapshot?.router.port ?? 0,
+        hasRouterToken: Boolean(currentRouterToken),
+        milkyLoaded: milkyStatus.loaded,
+        milkyVersion: milkyStatus.version,
+        milkyActionsCount: milkyStatus.actionsCount,
+        enablePlugins: liveEnable,
+        plugins,
+      };
+    });
+    addHandle("y7nt:settings:getRouterToken", () => currentRouterToken ?? "");
+    addHandle("y7nt:settings:togglePlugin", (_ev, slug, enabled) => {
+      const safeSlug = String(slug ?? "");
+      if (!isSafePluginSlug(safeSlug)) {
+        return { ok: false, error: "Invalid plugin slug" };
+      }
+      const nextEnabled = Boolean(enabled);
+      const ok = setPluginDisabled(safeSlug, !nextEnabled);
+      return ok
+        ? { ok: true, slug: safeSlug, enabled: nextEnabled, restartRequired: true }
+        : { ok: false, error: "Failed to persist plugin state" };
+    });
+    addHandle("y7nt:settings:openPath", async (_ev, kindOrPath) => {
+      const resolved = resolveSettingsOpenPath(String(kindOrPath ?? ""));
+      if (!resolved) {
+        return { ok: false, error: "Path outside allowed Y7NT directories" };
+      }
+      const openErr = await rawElectron?.shell?.openPath?.(resolved);
+      if (typeof openErr === "string" && openErr.length > 0) {
+        return { ok: false, path: resolved, error: openErr };
+      }
+      return { ok: true, path: resolved };
+    });
+    addHandle("y7nt:settings:installPlugin", (_ev, filePath) =>
+      installPluginFromFile(String(filePath ?? "")),
+    );
+    addHandle("y7nt:settings:deletePlugin", (_ev, slug, deleteData) =>
+      queueDeletePlugin(String(slug ?? ""), Boolean(deleteData)),
     );
   }
   cleanupCallbacks.push(() => {
@@ -1835,8 +2340,18 @@ export function startLiveLauncher(
       }
     }
     if (preloadSource !== undefined || rendererUrl !== undefined) {
+      let thumbUrl: string | undefined;
+      if (rec.manifest.thumb && typeof rec.manifest.thumb === "string") {
+        const candidateThumb = resolve(rec.path.plugin, rec.manifest.thumb);
+        if (existsSync(candidateThumb) && isPathWithinRoots(candidateThumb, [rec.path.plugin])) {
+          thumbUrl = pathToLocalUrl(candidateThumb);
+        }
+      }
       bundlePluginEntries.push({
         slug: rec.manifest.slug,
+        name: rec.manifest.name,
+        thumb: thumbUrl,
+        pluginPath: rec.path.plugin,
         preloadSource,
         rendererUrl,
       });
@@ -1847,8 +2362,10 @@ export function startLiveLauncher(
     const bundleCode = buildLivePreloadBundleCode({
       liteLoaderData,
       mode: host.mode,
+      y7ntVersion: Y7NT_VERSION,
       plugins: bundlePluginEntries,
       installVueHelper,
+      settingsUiSource: serializeSettingsUiSource(),
     });
     bundlePath = join(host.profile.root, ".cache", "y7nt-preload-bundle.js");
     atomicWriteFile(bundlePath, bundleCode);
@@ -2223,7 +2740,32 @@ export function startLiveLauncher(
           );
           const loadRes = await host.runtime.plugins.loadAll();
           milkyLoaded = loadRes.loaded.includes("bot-milky");
-          logBoot("INFO", `Mounted @y7nt/bot-milky (loaded=${milkyLoaded})`);
+          milkyStatus.loaded = milkyLoaded;
+          if (typeof (milkyMod as { MILKY_PROTOCOL_VERSION?: unknown }).MILKY_PROTOCOL_VERSION === "string") {
+            milkyStatus.version = (milkyMod as { MILKY_PROTOCOL_VERSION: string }).MILKY_PROTOCOL_VERSION;
+          }
+          if (milkyLoaded && startResult.router?.url && startResult.router?.token) {
+            try {
+              const actionsRes = await fetch(
+                `${startResult.router.url}/api/plugins/bot-milky/actions`,
+                { headers: { Authorization: `Bearer ${startResult.router.token}` } },
+              );
+              if (actionsRes.ok) {
+                const payload = (await actionsRes.json()) as {
+                  data?: { milky_version?: string; actions?: unknown[] };
+                };
+                if (typeof payload.data?.milky_version === "string") {
+                  milkyStatus.version = payload.data.milky_version;
+                }
+                if (Array.isArray(payload.data?.actions)) {
+                  milkyStatus.actionsCount = payload.data.actions.length;
+                }
+              }
+            } catch {
+              // Non-fatal: router stats stay at defaults
+            }
+          }
+          logBoot("INFO", `Mounted @y7nt/bot-milky (loaded=${milkyLoaded}, version=${milkyStatus.version}, actions=${milkyStatus.actionsCount})`);
         } catch (err) {
           logBoot(
             "ERROR",

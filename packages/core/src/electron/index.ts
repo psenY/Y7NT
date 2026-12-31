@@ -132,6 +132,13 @@ export {
   type SettingsRegistry,
 } from "./settings-registry";
 
+export {
+  Y7NT_UI_VERSION,
+  SETTING_ELEMENT_TAGS,
+  serializeSettingsUiSource,
+  type SettingElementTag,
+} from "./settings-ui";
+
 export interface ElectronHostOptions {
   logger?: PreloadRegistryLogger & SchemeRegistryLogger & IpcBusLogger;
   ipc?: Omit<IpcBusOptions, "logger">;

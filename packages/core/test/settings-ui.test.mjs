@@ -1,0 +1,783 @@
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import { createRequire } from "node:module";
+import vm from "node:vm";
+
+const require = createRequire(import.meta.url);
+const {
+  Y7NT_UI_VERSION,
+  SETTING_ELEMENT_TAGS,
+  serializeSettingsUiSource,
+} = require("../dist/electron/index.cjs");
+
+function createMockDomEnv({ hash = "", pathname = "/index.html" } = {}) {
+  const registry = new Map();
+  const events = new Map();
+  const observerInstances = [];
+  const openExternalCalls = [];
+  const openPathCalls = [];
+  const clipboardWrites = [];
+  let tokenRequestedCount = 0;
+  let toggledCalls = [];
+  let installCalls = [];
+  let deleteCalls = [];
+
+  class MockClassList {
+    constructor(el) {
+      this._el = el;
+      this._set = new Set();
+    }
+    _syncFromAttr(val) {
+      this._set = new Set(String(val || "").split(/\s+/).filter(Boolean));
+    }
+    _syncToAttr() {
+      this._el._attrs.set("class", [...this._set].join(" "));
+    }
+    add(...names) {
+      for (const n of names) if (n) this._set.add(n);
+      this._syncToAttr();
+    }
+    remove(...names) {
+      for (const n of names) this._set.delete(n);
+      this._syncToAttr();
+    }
+    toggle(name, force) {
+      const next = force === undefined ? !this._set.has(name) : Boolean(force);
+      if (next) this._set.add(name);
+      else this._set.delete(name);
+      this._syncToAttr();
+      return next;
+    }
+    contains(name) {
+      return this._set.has(name);
+    }
+  }
+
+  class MockEventTarget {
+    constructor() {
+      this._listeners = new Map();
+    }
+    addEventListener(type, fn, opts) {
+      if (!this._listeners.has(type)) this._listeners.set(type, []);
+      this._listeners.get(type).push({ fn, once: Boolean(opts && opts.once) });
+    }
+    removeEventListener(type, fn) {
+      const list = this._listeners.get(type);
+      if (!list) return;
+      this._listeners.set(type, list.filter((e) => e.fn !== fn));
+    }
+    dispatchEvent(event) {
+      const ev = event || {};
+      if (!ev.target) ev.target = this;
+      ev.currentTarget = this;
+      if (typeof ev.stopPropagation !== "function") ev.stopPropagation = () => {};
+      const list = [...(this._listeners.get(ev.type) || [])];
+      for (const entry of list) {
+        if (entry.once) this.removeEventListener(ev.type, entry.fn);
+        entry.fn.call(this, ev);
+      }
+      if (ev.bubbles && this.parentElement && typeof this.parentElement.dispatchEvent === "function") {
+        this.parentElement.dispatchEvent(ev);
+      }
+      return true;
+    }
+    click() {
+      this.dispatchEvent({ type: "click", bubbles: true, target: this });
+    }
+  }
+
+  function matchesSimpleSelector(el, selector) {
+    if (!el || el.nodeType !== 1) return false;
+    const parts = selector.trim().split(/\s+/);
+    if (parts.length > 1) {
+      const last = parts[parts.length - 1];
+      if (!matchesSimpleSelector(el, last)) return false;
+      const rest = parts.slice(0, -1).join(" ");
+      let p = el.parentElement;
+      while (p) {
+        if (matchesSimpleSelector(p, rest)) return true;
+        p = p.parentElement;
+      }
+      return false;
+    }
+    let s = parts[0];
+    let notSel = null;
+    const notIdx = s.indexOf(":not(");
+    if (notIdx >= 0 && s.endsWith(")")) {
+      notSel = s.slice(notIdx + 5, -1);
+      s = s.slice(0, notIdx);
+    }
+    if (notSel && matchesSimpleSelector(el, notSel)) return false;
+
+    const attrMatches = [];
+    s = s.replace(/\[([^\]=]+)(?:="([^"]*)")?\]/g, (_, k, v) => {
+      attrMatches.push([k, v]);
+      return "";
+    });
+    const classMatches = [];
+    s = s.replace(/\.([a-zA-Z0-9_-]+)/g, (_, c) => {
+      classMatches.push(c);
+      return "";
+    });
+    const idMatch = s.match(/#([a-zA-Z0-9_-]+)/);
+    const idVal = idMatch ? idMatch[1] : null;
+    s = s.replace(/#[a-zA-Z0-9_-]+/g, "");
+    const tag = s.trim();
+
+    if (tag && el.tagName.toLowerCase() !== tag.toLowerCase()) return false;
+    if (idVal && el.id !== idVal) return false;
+    for (const c of classMatches) {
+      if (!el.classList.contains(c)) return false;
+    }
+    for (const [k, v] of attrMatches) {
+      if (!el.hasAttribute(k)) return false;
+      if (v !== undefined && el.getAttribute(k) !== v) return false;
+    }
+    return true;
+  }
+
+  class MockElement extends MockEventTarget {
+    constructor(tagName = "div") {
+      super();
+      this.nodeType = 1;
+      this.tagName = tagName.toUpperCase();
+      this._attrs = new Map();
+      this.classList = new MockClassList(this);
+      this.children = [];
+      this.childNodes = [];
+      this.parentElement = null;
+      this.parentNode = null;
+      this.style = {};
+      this.shadowRoot = null;
+      this._textContent = "";
+      this._innerHTML = "";
+      this.isConnected = true;
+      this.value = "";
+      this.files = [];
+    }
+    get id() {
+      return this.getAttribute("id") || "";
+    }
+    set id(v) {
+      this.setAttribute("id", String(v));
+    }
+    get className() {
+      return this.getAttribute("class") || "";
+    }
+    set className(v) {
+      this.setAttribute("class", String(v));
+      this.classList._syncFromAttr(v);
+    }
+    get textContent() {
+      if (this.children.length === 0) return this._textContent;
+      return this._textContent + this.children.map((c) => c.textContent).join("");
+    }
+    set textContent(v) {
+      this._textContent = v == null ? "" : String(v);
+      if (v === "") {
+        this.children = [];
+        this.childNodes = [];
+      }
+    }
+    get innerHTML() {
+      return this._innerHTML;
+    }
+    set innerHTML(v) {
+      this._innerHTML = String(v || "");
+      // Minimal parser for shadowRoot templates in unit tests
+      this.children = [];
+      this.childNodes = [];
+      const tagRe = /<(h1|h2|input|ul|div|button|span|slot|setting-item|svg)([^>]*)>/gi;
+      let m;
+      while ((m = tagRe.exec(this._innerHTML)) !== null) {
+        const child = createEl(m[1]);
+        const attrStr = m[2] || "";
+        const classMatch = attrStr.match(/class="([^"]+)"/);
+        if (classMatch) child.className = classMatch[1];
+        this.appendChild(child);
+      }
+    }
+    attachShadow() {
+      if (!this.shadowRoot) {
+        this.shadowRoot = new MockElement("#shadow-root");
+        this.shadowRoot.adoptedStyleSheets = [];
+      }
+      return this.shadowRoot;
+    }
+    setAttribute(k, v) {
+      const prev = this._attrs.get(k);
+      this._attrs.set(k, String(v));
+      if (k === "class") this.classList._syncFromAttr(v);
+      if (typeof this.attributeChangedCallback === "function" && prev !== String(v)) {
+        this.attributeChangedCallback(k, prev, String(v));
+      }
+    }
+    getAttribute(k) {
+      return this._attrs.has(k) ? this._attrs.get(k) : null;
+    }
+    hasAttribute(k) {
+      return this._attrs.has(k);
+    }
+    removeAttribute(k) {
+      const prev = this._attrs.get(k);
+      this._attrs.delete(k);
+      if (k === "class") this.classList._syncFromAttr("");
+      if (typeof this.attributeChangedCallback === "function" && prev !== undefined) {
+        this.attributeChangedCallback(k, prev, null);
+      }
+    }
+    toggleAttribute(k, force) {
+      const next = force === undefined ? !this.hasAttribute(k) : Boolean(force);
+      if (next) this.setAttribute(k, "");
+      else this.removeAttribute(k);
+      return next;
+    }
+    appendChild(child) {
+      if (!child) return child;
+      child.parentElement = this;
+      child.parentNode = this;
+      this.children.push(child);
+      this.childNodes.push(child);
+      if (typeof child.connectedCallback === "function") child.connectedCallback();
+      return child;
+    }
+    remove() {
+      if (this.parentElement) {
+        const idx = this.parentElement.children.indexOf(this);
+        if (idx >= 0) this.parentElement.children.splice(idx, 1);
+        const idx2 = this.parentElement.childNodes.indexOf(this);
+        if (idx2 >= 0) this.parentElement.childNodes.splice(idx2, 1);
+      }
+      if (typeof this.disconnectedCallback === "function") this.disconnectedCallback();
+    }
+    contains(target) {
+      let cur = target;
+      while (cur) {
+        if (cur === this) return true;
+        cur = cur.parentElement;
+      }
+      return false;
+    }
+    closest(selector) {
+      let cur = this;
+      while (cur) {
+        if (matchesSimpleSelector(cur, selector)) return cur;
+        cur = cur.parentElement;
+      }
+      return null;
+    }
+    querySelector(selector) {
+      const all = this.querySelectorAll(selector);
+      return all.length > 0 ? all[0] : null;
+    }
+    querySelectorAll(selector) {
+      const out = [];
+      const walk = (node) => {
+        for (const ch of node.children) {
+          if (matchesSimpleSelector(ch, selector)) out.push(ch);
+          walk(ch);
+        }
+      };
+      walk(this);
+      return out;
+    }
+    cloneNode(deep = false) {
+      const copy = createEl(this.tagName.toLowerCase());
+      for (const [k, v] of this._attrs.entries()) copy.setAttribute(k, v);
+      copy._textContent = this._textContent;
+      if (deep) {
+        for (const ch of this.children) copy.appendChild(ch.cloneNode(true));
+      }
+      return copy;
+    }
+  }
+
+  function createEl(tagName) {
+    const key = tagName.toLowerCase();
+    const Ctor = registry.get(key);
+    if (Ctor) {
+      const inst = new Ctor();
+      inst.tagName = key.toUpperCase();
+      return inst;
+    }
+    return new MockElement(key);
+  }
+
+  class MockCustomEvent {
+    constructor(type, init = {}) {
+      this.type = type;
+      this.bubbles = Boolean(init.bubbles);
+      this.composed = Boolean(init.composed);
+      this.detail = init.detail;
+    }
+  }
+
+  class MockCSSStyleSheet {
+    replaceSync(text) {
+      this.cssText = text;
+    }
+  }
+
+  class MockMutationObserver {
+    constructor(cb) {
+      this.cb = cb;
+      this.active = false;
+      this.disconnected = false;
+      observerInstances.push(this);
+    }
+    observe(target) {
+      this.target = target;
+      this.active = true;
+      this.disconnected = false;
+    }
+    disconnect() {
+      this.active = false;
+      this.disconnected = true;
+    }
+    trigger() {
+      if (this.active) this.cb([], this);
+    }
+  }
+
+  const head = createEl("head");
+  const body = createEl("body");
+  const docEl = createEl("html");
+  docEl.appendChild(head);
+  docEl.appendChild(body);
+
+  const document = {
+    readyState: "complete",
+    documentElement: docEl,
+    head,
+    body,
+    createElement: (tag) => createEl(tag),
+    getElementById: (id) => docEl.querySelector(`#${id}`),
+    querySelector: (sel) => docEl.querySelector(sel),
+    querySelectorAll: (sel) => docEl.querySelectorAll(sel),
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  };
+
+  const sandbox = {
+    console,
+    Symbol,
+    Object,
+    Array,
+    Set,
+    Map,
+    Promise,
+    Error,
+    JSON,
+    URL,
+    Reflect,
+    Proxy,
+    setTimeout: (fn) => {
+      void fn;
+      return 1;
+    },
+    clearTimeout: () => {},
+    HTMLElement: MockElement,
+    CustomEvent: MockCustomEvent,
+    CSSStyleSheet: MockCSSStyleSheet,
+    MutationObserver: MockMutationObserver,
+    customElements: {
+      get: (tag) => registry.get(tag.toLowerCase()),
+      define: (tag, ctor) => registry.set(tag.toLowerCase(), ctor),
+    },
+    document,
+    location: { hash, pathname },
+    navigator: {
+      clipboard: {
+        writeText: async (text) => {
+          clipboardWrites.push(text);
+        },
+      },
+    },
+    addEventListener: (type, fn) => {
+      if (!events.has(type)) events.set(type, []);
+      events.get(type).push(fn);
+    },
+    removeEventListener: (type, fn) => {
+      const list = events.get(type);
+      if (list) events.set(type, list.filter((f) => f !== fn));
+    },
+    navigation: {
+      addEventListener: (type, fn) => {
+        if (!events.has(`nav:${type}`)) events.set(`nav:${type}`, []);
+        events.get(`nav:${type}`).push(fn);
+      },
+    },
+    LiteLoader: {
+      api: {
+        openExternal: (u) => openExternalCalls.push(u),
+        openPath: (p) => openPathCalls.push(p),
+      },
+    },
+    y7nt: {
+      version: Y7NT_UI_VERSION,
+      getPathForFile: (file) => `resolved:${file?.name ?? ""}`,
+      settings: {
+        getState: async () => ({
+          y7ntVersion: Y7NT_UI_VERSION,
+          mode: "gui",
+          versions: { electron: "40.2.0", chrome: "144.0.0", node: "24.0.0" },
+          profile: "C:\\mock\\profile",
+          wrapperHooked: true,
+          routerUrl: "http://127.0.0.1:45678",
+          hasRouterToken: true,
+          milkyLoaded: true,
+          milkyVersion: "1.3.0",
+          milkyActionsCount: 42,
+          plugins: [
+            {
+              slug: "ipc_interceptor",
+              name: "Y7NT Clean-Room IPC Interceptor",
+              version: "1.0.0-y7nt",
+              type: "framework",
+              description: "Shim",
+              disabled: false,
+              replacedByShim: true,
+              virtual: true,
+            },
+            {
+              slug: "lite-tools",
+              name: "Lite Tools",
+              version: "4.0.6",
+              type: "extension",
+              description: "Enhancements",
+              disabled: false,
+              replacedByShim: false,
+              virtual: false,
+            },
+            {
+              slug: "disabled-demo",
+              name: "Disabled Demo",
+              version: "0.2.0",
+              type: "theme",
+              description: "Off plugin",
+              disabled: true,
+              replacedByShim: false,
+              virtual: false,
+            },
+          ],
+        }),
+        getRouterToken: async () => {
+          tokenRequestedCount += 1;
+          return "SECRET_MOCK_TOKEN_123";
+        },
+        togglePlugin: async (slug, enabled) => {
+          toggledCalls.push({ slug, enabled });
+          return { ok: true, slug, enabled, restartRequired: true };
+        },
+        openPath: async (kind) => {
+          openPathCalls.push(kind);
+          return { ok: true, path: kind };
+        },
+        installPlugin: async (filePath) => {
+          installCalls.push(filePath);
+          return { ok: true, slug: "demo-zip", name: "Demo Zip", restartRequired: true };
+        },
+        deletePlugin: async (slug, deleteData) => {
+          deleteCalls.push({ slug, deleteData });
+          return { ok: true, slug, deleteData, restartRequired: true };
+        },
+      },
+    },
+  };
+  sandbox.globalThis = sandbox;
+  sandbox.window = sandbox;
+
+  function buildSettingsDom() {
+    const settingTab = createEl("div");
+    settingTab.classList.add("setting-tab");
+    const navBar = createEl("div");
+    navBar.classList.add("nav-bar");
+    const nativeItem = createEl("div");
+    nativeItem.classList.add("nav-item", "nav-item-active");
+    const nativeIcon = createEl("div");
+    nativeIcon.classList.add("q-icon");
+    const nativeName = createEl("div");
+    nativeName.classList.add("name");
+    nativeName.textContent = "通用设置";
+    nativeItem.appendChild(nativeIcon);
+    nativeItem.appendChild(nativeName);
+    navBar.appendChild(nativeItem);
+    settingTab.appendChild(navBar);
+
+    const settingMain = createEl("div");
+    settingMain.classList.add("setting-main");
+    const settingTitle = createEl("div");
+    settingTitle.classList.add("setting-title");
+    settingTitle.appendChild(createEl("span"));
+    const titleText = { nodeType: 3, textContent: "通用设置" };
+    settingTitle.childNodes.push(titleText);
+    const mainContent = createEl("div");
+    mainContent.classList.add("setting-main__content");
+    const nativeView = createEl("div");
+    nativeView.classList.add("q-scroll-view");
+    mainContent.appendChild(nativeView);
+    settingMain.appendChild(settingTitle);
+    settingMain.appendChild(mainContent);
+
+    body.appendChild(settingTab);
+    body.appendChild(settingMain);
+    return { settingTab, nativeItem, nativeView, settingTitle, mainContent, titleText };
+  }
+
+  function emitWindow(type) {
+    for (const fn of events.get(type) || []) fn({});
+  }
+
+  return {
+    sandbox,
+    document,
+    registry,
+    observerInstances,
+    openExternalCalls,
+    openPathCalls,
+    clipboardWrites,
+    toggledCalls,
+    installCalls,
+    deleteCalls,
+    getTokenRequestedCount: () => tokenRequestedCount,
+    buildSettingsDom,
+    emitWindow,
+  };
+}
+
+describe("settings-ui/source-and-elements", () => {
+  it("produces valid ES2020 JS with 0 sync XHR, 0 sendSync, 0 setInterval, 0 hitokoto", () => {
+    const src = serializeSettingsUiSource();
+    assert.doesNotThrow(() => new Function(src));
+    assert.equal(/XMLHttpRequest/i.test(src), false);
+    assert.equal(/\.sendSync\s*\(/.test(src), false);
+    assert.equal(/\bsetInterval\s*\(/.test(src), false);
+    assert.equal(/hitokoto/i.test(src), false);
+  });
+
+  it("registers all 12 setting-* custom elements with functional parity", () => {
+    const env = createMockDomEnv({ hash: "", pathname: "/main" });
+    vm.runInNewContext(serializeSettingsUiSource(), env.sandbox);
+
+    assert.equal(SETTING_ELEMENT_TAGS.length, 12);
+    for (const tag of SETTING_ELEMENT_TAGS) {
+      assert.ok(env.registry.has(tag), `custom element "${tag}" must be registered`);
+    }
+
+    // setting-section
+    const section = env.document.createElement("setting-section");
+    section.setTitle("基础设置");
+    assert.equal(section.shadowRoot.querySelector("h1").textContent, "基础设置");
+
+    // setting-switch
+    const sw = env.document.createElement("setting-switch");
+    sw.setActive(true);
+    assert.equal(sw.getActive(), true);
+    assert.equal(sw.hasAttribute("is-active"), true);
+    sw.setActive(false);
+    assert.equal(sw.getActive(), false);
+
+    // setting-select / setting-option -> custom event "selected"
+    const select = env.document.createElement("setting-select");
+    const optA = env.document.createElement("setting-option");
+    optA.setValue("a");
+    optA.textContent = "选项A";
+    optA.setSelected(true);
+    const optB = env.document.createElement("setting-option");
+    optB.setValue("b");
+    optB.textContent = "选项B";
+    select.appendChild(optA);
+    select.appendChild(optB);
+    select.connectedCallback();
+    let selectedDetail = null;
+    select.addEventListener("selected", (e) => {
+      selectedDetail = e.detail;
+    });
+    const ul = select.shadowRoot.querySelector("ul");
+    ul.dispatchEvent({ type: "click", target: optB, bubbles: false });
+    assert.equal(optA.getSelected(), false);
+    assert.equal(optB.getSelected(), true);
+    assert.deepEqual({ ...selectedDetail }, { name: "选项B", value: "b" });
+
+    // setting-list collapsible
+    const list = env.document.createElement("setting-list");
+    list.setTitle("折叠组");
+    list.setCollapsible(true);
+    list.connectedCallback();
+    const headItem = list.shadowRoot.querySelector("setting-item");
+    headItem.click();
+    assert.equal(list.getActive(), true);
+    list.disconnectedCallback();
+
+    // setting-modal
+    const modal = env.document.createElement("setting-modal");
+    modal.setTitle("确认");
+    modal.setActive(true);
+    modal.connectedCallback();
+    modal.shadowRoot.querySelector(".close").click();
+    assert.equal(modal.getActive(), false);
+
+    // setting-link
+    const link = env.document.createElement("setting-link");
+    link.setValue("https://example.com");
+    link.connectedCallback();
+    link.click();
+    assert.deepEqual(env.openExternalCalls, ["https://example.com"]);
+  });
+});
+
+describe("settings-ui/injector-and-hooks", () => {
+  for (const route of [
+    { label: "legacy #/setting", hash: "#/setting", pathname: "/index.html" },
+    { label: "QQNT 9.9.33 /setting/settings/common", hash: "", pathname: "/setting/settings/common" },
+  ]) {
+    it(`mounts Y7NT + plugin tabs, switches cleanly, prevents duplicates, and disconnects MutationObserver on ${route.label}`, async () => {
+      const env = createMockDomEnv({ hash: route.hash, pathname: route.pathname });
+      vm.runInNewContext(serializeSettingsUiSource(), env.sandbox);
+
+      // Before DOM exists, MutationObserver should be waiting
+      assert.equal(env.observerInstances.length, 1);
+      assert.equal(env.observerInstances[0].active, true);
+
+      // Register lite-tools before DOM finishes mounting
+      let liteToolsView = null;
+      env.sandbox.__y7ntRendererRegistry.register({
+        slug: "lite-tools",
+        name: "Lite Tools",
+        thumb: "",
+        pluginPath: "C:\\plugins\\lite-tools",
+        module: {
+          onSettingWindowCreated(view) {
+            liteToolsView = view;
+          },
+        },
+      });
+
+      // Now mount QQ settings DOM and fire observer
+      const dom = env.buildSettingsDom();
+      env.observerInstances[0].trigger();
+      await new Promise((r) => setImmediate(r));
+
+      // Observer MUST disconnect immediately after mount
+      assert.equal(env.observerInstances[0].disconnected, true);
+      assert.equal(env.sandbox.__y7ntRendererRegistry.getSettingsMountState().observerActive, false);
+      assert.equal(env.sandbox.__y7ntRendererRegistry.getSettingsMountState().mounted, true);
+
+      // Y7NT tab MUST be first, lite-tools second
+      const navItems = dom.settingTab.querySelectorAll(".y7nt-nav-bar .nav-item");
+      assert.equal(navItems.length, 2);
+      assert.equal(navItems[0].getAttribute("data-slug"), "y7nt");
+      assert.equal(navItems[1].getAttribute("data-slug"), "lite-tools");
+      assert.ok(liteToolsView && liteToolsView.classList.contains("lite-tools"));
+
+      // Re-entry across route changes must NOT duplicate nav bars or tabs
+      env.emitWindow("hashchange");
+      env.emitWindow("popstate");
+      env.emitWindow("nav:navigatesuccess");
+      env.sandbox.__y7ntRendererRegistry.mountSettingsNow();
+      assert.equal(dom.settingTab.querySelectorAll(".y7nt-nav-bar").length, 1);
+      assert.equal(dom.settingTab.querySelectorAll(".y7nt-nav-bar .nav-item").length, 2);
+
+      // Click Y7NT tab -> hides native, shows y7nt view, updates title & active class
+      navItems[0].click();
+      const y7ntView = dom.mainContent.querySelector(".y7nt-setting-view");
+      assert.equal(dom.nativeView.style.display, "none");
+      assert.equal(y7ntView.style.display, "block");
+      assert.equal(dom.titleText.textContent, "Y7NT");
+      assert.equal(navItems[0].classList.contains("nav-item-active"), true);
+      assert.equal(dom.nativeItem.classList.contains("nav-item-active"), false);
+
+      // Token is NOT fetched until explicit Copy Token click
+      assert.equal(env.getTokenRequestedCount(), 0);
+      const copyBtn = [...y7ntView.querySelectorAll("setting-button")].find((b) =>
+        b.textContent.includes("复制 Token"),
+      );
+      assert.ok(copyBtn, "Copy Token button must exist");
+      copyBtn.click();
+      await new Promise((r) => setImmediate(r));
+      assert.equal(env.getTokenRequestedCount(), 1);
+      assert.deepEqual(env.clipboardWrites, ["SECRET_MOCK_TOKEN_123"]);
+
+      // Toggle lite-tools switch -> persists + shows restart banner
+      const switches = y7ntView.querySelectorAll("setting-switch");
+      assert.ok(switches.length >= 3, "must render switch for all plugins (enabled + disabled)");
+      switches[1].click(); // lite-tools
+      await new Promise((r) => setImmediate(r));
+      assert.deepEqual(env.toggledCalls, [{ slug: "lite-tools", enabled: false }]);
+      const banner = y7ntView.querySelector(".y7nt-banner");
+      assert.equal(banner.classList.contains("is-visible"), true);
+
+      // File install uses window.y7nt.getPathForFile(file)
+      const fileInput = y7ntView.querySelector("input");
+      assert.ok(fileInput);
+      fileInput.files = [{ name: "demo.zip" }];
+      fileInput.dispatchEvent({ type: "change", target: fileInput });
+      await new Promise((r) => setImmediate(r));
+      assert.deepEqual(env.installCalls, ["resolved:demo.zip"]);
+
+      // Switch to lite-tools tab
+      navItems[1].click();
+      assert.equal(dom.titleText.textContent, "Lite Tools");
+      assert.equal(navItems[1].classList.contains("nav-item-active"), true);
+
+      // Switch back to native QQ tab
+      dom.nativeItem.click();
+      assert.equal(dom.nativeView.style.display, "block");
+      assert.equal(y7ntView.style.display, "none");
+      assert.equal(dom.titleText.textContent, "通用设置");
+      assert.equal(dom.nativeItem.classList.contains("nav-item-active"), true);
+
+      // Late-loaded plugin AFTER mount gets immediate onSettingWindowCreated invocation
+      let lateView = null;
+      env.sandbox.__y7ntRendererRegistry.register({
+        slug: "late-plugin",
+        name: "Late Plugin",
+        thumb: "",
+        pluginPath: "C:\\plugins\\late",
+        module: {
+          onSettingWindowCreated(view) {
+            lateView = view;
+          },
+        },
+      });
+      assert.ok(lateView, "late-loaded plugin must receive onSettingWindowCreated immediately");
+      assert.equal(dom.settingTab.querySelectorAll(".y7nt-nav-bar .nav-item").length, 3);
+    });
+  }
+
+  it("dispatches onVueComponentMount/Unmount via Proxy hook, guards null.parentElement, and splices el.__VUE__", () => {
+    const env = createMockDomEnv({ hash: "", pathname: "/main" });
+    vm.runInNewContext(serializeSettingsUiSource(), env.sandbox);
+
+    const mounted = [];
+    const unmounted = [];
+    env.sandbox.__y7ntRendererRegistry.register({
+      slug: "vue-listener",
+      name: "Vue Listener",
+      thumb: "",
+      pluginPath: "",
+      module: {
+        onVueComponentMount: (c) => mounted.push(c.uid),
+        onVueComponentUnmount: (c) => unmounted.push(c.uid),
+      },
+    });
+
+    // Normal component mount & unmount splices from el.__VUE__
+    const hostEl = env.document.createElement("div");
+    const comp = { uid: 7, vnode: { el: hostEl }, isUnmounted: false };
+    new env.sandbox.Proxy({ _: comp }, {});
+    assert.deepEqual(mounted, [7]);
+    assert.equal(hostEl.__VUE__.length, 1);
+    assert.equal(hostEl.__VUE__[0], comp);
+
+    comp.isUnmounted = true;
+    assert.deepEqual(unmounted, [7]);
+    assert.equal(hostEl.__VUE__.length, 0, "unmounted component must be spliced out of el.__VUE__");
+
+    // Detached non-HTMLElement node with null.parentElement must NOT throw
+    const orphanNode = { nodeType: 3, parentElement: null, parentNode: null };
+    const orphanComp = { uid: 8, vnode: { el: orphanNode }, isUnmounted: false };
+    assert.doesNotThrow(() => new env.sandbox.Proxy({ _: orphanComp }, {}));
+    orphanComp.isUnmounted = true;
+  });
+});

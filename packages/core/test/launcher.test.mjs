@@ -864,3 +864,160 @@ describe("launcher/500-windows-o1", () => {
     }
   });
 });
+
+describe("launcher/settings-ipc-and-bundle", () => {
+  it("exposes y7nt:settings:* IPC safely (no token leak in getState), validates openPath/slug, installs/deletes plugins, and writes valid preload bundle", async () => {
+    const profileDir = makeTempDir("y7nt-settings-ipc-");
+    const pluginsDir = join(profileDir, "plugins");
+    const llConfigDir = join(profileDir, "data", "LiteLoader");
+    mkdirSync(llConfigDir, { recursive: true });
+    writeFileSync(
+      join(llConfigDir, "config.json"),
+      JSON.stringify({
+        enable_plugins: true,
+        disabled_plugins: ["disabled-one"],
+        deleting_plugins: {},
+      }),
+      "utf8",
+    );
+
+    writeCompatPlugin(
+      pluginsDir,
+      "lite-tools",
+      {
+        manifest_version: 4,
+        type: "extension",
+        name: "Lite Tools",
+        slug: "lite-tools",
+        version: "4.0.6",
+        platform: ["win32", "linux", "darwin"],
+        injects: { renderer: "./renderer.js" },
+      },
+      { "renderer.js": "export const onSettingWindowCreated = () => {};" },
+    );
+
+    writeCompatPlugin(
+      pluginsDir,
+      "disabled-one",
+      {
+        manifest_version: 4,
+        type: "theme",
+        name: "Disabled One",
+        slug: "disabled-one",
+        version: "1.0.0",
+        platform: ["win32", "linux", "darwin"],
+      },
+    );
+
+    const mock = createMockElectron();
+    const openedPaths = [];
+    mock.electronModule.shell.openPath = async (p) => {
+      openedPaths.push(p);
+      return "";
+    };
+    const fakeCache = { electron: { exports: mock.electronModule } };
+    const fakeRequire = (id) => (id === "electron" ? fakeCache.electron.exports : require(id));
+    fakeRequire.resolve = (id) => (id === "electron" ? "electron" : require.resolve(id));
+    fakeRequire.cache = fakeCache;
+
+    const handle = startLiveLauncher({
+      process: {
+        execPath: "C:\\Program Files\\Tencent\\QQNT\\QQ.exe",
+        argv: ["QQ.exe"],
+        processType: "browser",
+      },
+      profileOverride: profileDir,
+      resourcesPath: profileDir,
+      chainToQQ: false,
+      enableMilky: true,
+      requireFn: fakeRequire,
+      dlopenTarget: { dlopen() {} },
+    });
+
+    try {
+      const readyState = await handle.ready;
+      assert.ok(readyState?.router?.token);
+
+      // 1. Preload bundle syntax check + 0 XHR / 0 sendSync / 0 setInterval + settings UI included
+      const bundleCode = readFileSync(handle.bundlePath, "utf8");
+      assert.doesNotThrow(() => new Function(bundleCode));
+      assert.equal(/XMLHttpRequest/i.test(bundleCode), false);
+      assert.equal(/\.sendSync\s*\(/.test(bundleCode), false);
+      assert.equal(/\bsetInterval\s*\(/.test(bundleCode), false);
+      assert.equal(bundleCode.includes("__y7ntRendererRegistry"), true);
+      assert.equal(bundleCode.includes("y7nt:settings:getState"), true);
+
+      // 2. y7nt:settings:getState MUST NOT contain raw Bearer token
+      const getState = mock.ipcHandlers.get("y7nt:settings:getState");
+      assert.equal(typeof getState, "function");
+      const state = await getState({});
+      const stateJson = JSON.stringify(state);
+      assert.equal(stateJson.includes(readyState.router.token), false, "getState must NEVER leak raw Bearer token");
+      assert.equal(state.y7ntVersion, "0.1.3");
+      assert.equal(state.hasRouterToken, true);
+      assert.equal(state.milkyLoaded, true);
+      assert.ok(state.milkyActionsCount > 0);
+      assert.ok(state.plugins.some((p) => p.slug === "lite-tools" && p.disabled === false));
+      assert.ok(state.plugins.some((p) => p.slug === "disabled-one" && p.disabled === true));
+      assert.ok(state.plugins.some((p) => p.slug === "ipc_interceptor" && p.replacedByShim === true));
+
+      // 3. y7nt:settings:getRouterToken returns token explicitly
+      const getToken = mock.ipcHandlers.get("y7nt:settings:getRouterToken");
+      assert.equal(await getToken({}), readyState.router.token);
+
+      // 4. y7nt:settings:togglePlugin atomically updates config.json & rejects traversal
+      const togglePlugin = mock.ipcHandlers.get("y7nt:settings:togglePlugin");
+      const badToggle = await togglePlugin({}, "../evil", false);
+      assert.equal(badToggle.ok, false);
+      const okToggle = await togglePlugin({}, "lite-tools", false);
+      assert.equal(okToggle.ok, true);
+      assert.equal(okToggle.restartRequired, true);
+      const cfgAfterToggle = JSON.parse(readFileSync(join(llConfigDir, "config.json"), "utf8"));
+      assert.ok(cfgAfterToggle.disabled_plugins.includes("lite-tools"));
+
+      // 5. y7nt:settings:openPath containment
+      const openPath = mock.ipcHandlers.get("y7nt:settings:openPath");
+      const okOpen = await openPath({}, "plugins");
+      assert.equal(okOpen.ok, true);
+      assert.equal(resolve(okOpen.path), resolve(pluginsDir));
+      const badOpen = await openPath({}, resolve(profileDir, "..", "outside-secret"));
+      assert.equal(badOpen.ok, false);
+      assert.equal(openedPaths.length, 1);
+
+      // 6. y7nt:settings:installPlugin from manifest.json folder
+      const incomingDir = makeTempDir("y7nt-install-src-");
+      try {
+        writeFileSync(
+          join(incomingDir, "manifest.json"),
+          JSON.stringify({
+            manifest_version: 4,
+            type: "extension",
+            name: "Installed Sample",
+            slug: "installed-sample",
+            version: "2.0.0",
+            platform: ["win32"],
+          }),
+          "utf8",
+        );
+        const installPlugin = mock.ipcHandlers.get("y7nt:settings:installPlugin");
+        const installRes = await installPlugin({}, join(incomingDir, "manifest.json"));
+        assert.equal(installRes.ok, true);
+        assert.equal(installRes.slug, "installed-sample");
+        assert.equal(existsSync(join(pluginsDir, "installed-sample", "manifest.json")), true);
+      } finally {
+        rmSync(incomingDir, { recursive: true, force: true });
+      }
+
+      // 7. y7nt:settings:deletePlugin queues deletion in config.json
+      const deletePlugin = mock.ipcHandlers.get("y7nt:settings:deletePlugin");
+      const delRes = await deletePlugin({}, "disabled-one", true);
+      assert.equal(delRes.ok, true);
+      const cfgAfterDel = JSON.parse(readFileSync(join(llConfigDir, "config.json"), "utf8"));
+      assert.ok(cfgAfterDel.deleting_plugins["disabled-one"]);
+      assert.ok(cfgAfterDel.deleting_plugins["disabled-one"].data_path);
+    } finally {
+      await handle.dispose();
+      rmSync(profileDir, { recursive: true, force: true });
+    }
+  });
+});

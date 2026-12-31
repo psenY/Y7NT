@@ -1,0 +1,1527 @@
+/**
+ * Y7NT clean-room MIT Settings UI, 12 LLQQNT v4 `setting-*` custom elements,
+ * renderer hook registry (`onSettingWindowCreated`, `onVueComponentMount`,
+ * `onVueComponentUnmount`), and leak-free Vue component proxy.
+ *
+ * Zero Node imports. Pure ES2020 JavaScript is returned by
+ * `serializeSettingsUiSource()` for main-world injection inside the preload
+ * bundle with:
+ *   - zero external runtime dependencies
+ *   - zero network requests
+ *   - zero `setInterval`
+ *   - zero synchronous IPC / sync requests
+ *   - scoped, self-disconnecting `MutationObserver`
+ */
+
+export const Y7NT_UI_VERSION = "0.1.3";
+
+export const SETTING_ELEMENT_TAGS = [
+  "setting-section",
+  "setting-panel",
+  "setting-list",
+  "setting-item",
+  "setting-select",
+  "setting-option",
+  "setting-switch",
+  "setting-button",
+  "setting-text",
+  "setting-link",
+  "setting-divider",
+  "setting-modal",
+] as const;
+
+export type SettingElementTag = (typeof SETTING_ELEMENT_TAGS)[number];
+
+/**
+ * Returns a self-contained ES2020 IIFE script safe for execution in the
+ * Electron renderer main world. Registers all 12 `setting-*` custom elements,
+ * installs `globalThis.__y7ntRendererRegistry` + the leak-free Vue component
+ * hook proxy, and mounts the Y7NT Settings & Plugin Manager panel on both
+ * `#/setting` and `/setting/settings/*` routes.
+ */
+export function serializeSettingsUiSource(): string {
+  return `(function () {
+  "use strict";
+
+  var __root = typeof globalThis === "object" && globalThis !== null ? globalThis : window;
+  var __guard = Symbol.for("y7nt.settings.ui.loaded");
+  if (__root[__guard]) return;
+  Object.defineProperty(__root, __guard, {
+    value: true,
+    enumerable: false,
+    configurable: true,
+    writable: false,
+  });
+
+  var Y7NT_VERSION = "${Y7NT_UI_VERSION}";
+  var Y7NT_LOGO_SVG = '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">' +
+    '<rect x="2" y="2" width="20" height="20" rx="6" fill="var(--brand_standard, #0099ff)" fill-opacity="0.14" stroke="var(--brand_standard, #0099ff)" stroke-width="1.6"/>' +
+    '<path d="M6.8 7.5L10.3 12.6V16.8M13.8 7.5L10.3 12.6M13.2 7.5H17.6L14.2 16.8" stroke="var(--brand_standard, #0099ff)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>' +
+    '</svg>';
+
+  var DEFAULT_PLUGIN_SVG = '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">' +
+    '<rect x="3" y="3" width="18" height="18" rx="5" stroke="currentColor" stroke-opacity="0.55" stroke-width="1.5"/>' +
+    '<path d="M9 12h6M12 9v6" stroke="currentColor" stroke-opacity="0.7" stroke-width="1.5" stroke-linecap="round"/>' +
+    '</svg>';
+
+  var CHEVRON_DOWN_SVG = '<svg viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">' +
+    '<path d="M4 6l4 4 4-4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>' +
+    '</svg>';
+
+  var CLOSE_SVG = '<svg viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">' +
+    '<path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>' +
+    '</svg>';
+
+  var CHECK_SVG = '<svg viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">' +
+    '<path d="M2.5 8l3.5 3.5L13.5 4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>' +
+    '</svg>';
+
+  // -------------------------------------------------------------------------
+  // 1. Clean-room 12 setting-* Custom Elements (LLQQNT v4 API parity)
+  // -------------------------------------------------------------------------
+
+  var OBSERVED_ATTRS = [
+    "data-title",
+    "data-value",
+    "data-type",
+    "data-direction",
+    "is-collapsible",
+    "is-selected",
+    "is-active",
+    "is-disabled",
+  ];
+
+  function applyShadowStyles(shadow, cssText) {
+    if (!shadow) return;
+    var fullCss =
+      ":host([is-disabled]) { opacity: .38; cursor: not-allowed; pointer-events: none; }\\n" +
+      ":host(.hidden), .hidden { display: none !important; }\\n" +
+      cssText;
+    try {
+      if (
+        typeof CSSStyleSheet === "function" &&
+        typeof CSSStyleSheet.prototype.replaceSync === "function" &&
+        "adoptedStyleSheets" in shadow
+      ) {
+        var sheet = new CSSStyleSheet();
+        sheet.replaceSync(fullCss);
+        shadow.adoptedStyleSheets = [sheet];
+        return;
+      }
+    } catch (_e) {
+      // Fallback to inline <style>
+    }
+    try {
+      if (typeof document !== "undefined" && typeof document.createElement === "function") {
+        var style = document.createElement("style");
+        style.textContent = fullCss;
+        shadow.appendChild(style);
+      }
+    } catch (_e2) {}
+  }
+
+  function safeToggleAttr(el, name, force) {
+    if (typeof el.toggleAttribute === "function") {
+      el.toggleAttribute(name, Boolean(force));
+      return;
+    }
+    if (force) el.setAttribute(name, "");
+    else el.removeAttribute(name);
+  }
+
+  function registerSettingElements() {
+    var ce = __root.customElements;
+    var BaseHtml = __root.HTMLElement;
+    if (!ce || typeof ce.get !== "function" || typeof ce.define !== "function" || typeof BaseHtml !== "function") {
+      return false;
+    }
+
+    class Y7ntSettingBase extends BaseHtml {
+      static get observedAttributes() {
+        return OBSERVED_ATTRS;
+      }
+      constructor() {
+        super();
+        if (typeof this.attachShadow === "function") {
+          var sr = this.shadowRoot || this.attachShadow({ mode: "open" });
+          if (sr) {
+            sr.innerHTML = this.getTemplate();
+            applyShadowStyles(sr, this.getStyles());
+          }
+        }
+      }
+      connectedCallback() {
+        this.update();
+      }
+      attributeChangedCallback() {
+        this.update();
+      }
+      getTemplate() { return "<slot></slot>"; }
+      getStyles() { return ""; }
+      update() {}
+      setTitle(title) { this.setAttribute("data-title", title == null ? "" : String(title)); }
+      getTitle() { return this.getAttribute("data-title"); }
+      setValue(value) { this.setAttribute("data-value", value == null ? "" : String(value)); }
+      getValue() { return this.getAttribute("data-value"); }
+      setType(type) {
+        if (type !== "primary" && type !== "secondary") {
+          throw new Error("Type must be 'primary' or 'secondary'");
+        }
+        this.setAttribute("data-type", type);
+      }
+      getType() { return this.getAttribute("data-type"); }
+      setDirection(direction) {
+        if (direction !== "column" && direction !== "row") {
+          throw new Error("Direction must be 'column' or 'row'");
+        }
+        this.setAttribute("data-direction", direction);
+      }
+      getDirection() { return this.getAttribute("data-direction"); }
+      setCollapsible(collapsible) { safeToggleAttr(this, "is-collapsible", collapsible); }
+      getCollapsible() { return this.hasAttribute("is-collapsible"); }
+      setSelected(selected) { safeToggleAttr(this, "is-selected", selected); }
+      getSelected() { return this.hasAttribute("is-selected"); }
+      setActive(active) { safeToggleAttr(this, "is-active", active); }
+      getActive() { return this.hasAttribute("is-active"); }
+      setDisabled(disabled) { safeToggleAttr(this, "is-disabled", disabled); }
+      getDisabled() { return this.hasAttribute("is-disabled"); }
+    }
+
+    class SettingSection extends Y7ntSettingBase {
+      getTemplate() {
+        return "<h1></h1><slot></slot>";
+      }
+      getStyles() {
+        return "h1 { margin: 0 0 8px; padding: 0 16px; color: var(--text_primary, inherit); font-weight: var(--font-bold, 600); font-size: min(var(--font_size_3, 15px), 18px); line-height: min(var(--line_height_3, 22px), 24px); }";
+      }
+      update() {
+        var h1 = this.shadowRoot && this.shadowRoot.querySelector("h1");
+        if (h1) h1.textContent = this.getTitle() || "";
+      }
+    }
+
+    class SettingPanel extends Y7ntSettingBase {
+      getTemplate() {
+        return "<slot></slot>";
+      }
+      getStyles() {
+        return ":host { display: block; margin-bottom: 18px; background-color: var(--fill_light_primary, var(--fg_white, rgba(127,127,127,0.08))); border-radius: 8px; font-size: min(var(--font_size_3, 14px), 18px); line-height: min(var(--line_height_3, 22px), 24px); }";
+      }
+    }
+
+    class SettingItem extends Y7ntSettingBase {
+      getTemplate() {
+        return "<slot></slot>";
+      }
+      getStyles() {
+        return ":host([data-direction=\\"column\\"]) { flex: 1; padding: 0 10px; text-align: center; }\\n" +
+          ":host([data-direction=\\"row\\"]) { padding: 12px 0; display: flex; justify-content: space-between; align-items: center; gap: 12px; }";
+      }
+    }
+
+    class SettingDivider extends Y7ntSettingBase {
+      getTemplate() {
+        return "<slot></slot>";
+      }
+      getStyles() {
+        return ":host { display: block; background-color: var(--border_secondary, rgba(127,127,127,0.16)); }\\n" +
+          ":host([data-direction=\\"row\\"]) { height: 1px; width: 100%; }\\n" +
+          ":host([data-direction=\\"column\\"]) { width: 1px; align-self: stretch; }";
+      }
+    }
+
+    class SettingList extends Y7ntSettingBase {
+      constructor() {
+        super();
+        this._observer = null;
+        this._onHeadClick = () => {
+          this.setActive(!this.getActive());
+        };
+      }
+      connectedCallback() {
+        var head = this.shadowRoot && this.shadowRoot.querySelector("setting-item");
+        if (head) {
+          head.removeEventListener("click", this._onHeadClick);
+          head.addEventListener("click", this._onHeadClick);
+        }
+        if (typeof MutationObserver === "function" && !this._observer) {
+          var self = this;
+          this._observer = new MutationObserver(function (_records, observer) {
+            observer.disconnect();
+            self.update();
+            if (self._observer && self.isConnected !== false) {
+              observer.observe(self, { childList: true });
+            }
+          });
+          this._observer.observe(this, { childList: true });
+        }
+        this.update();
+      }
+      disconnectedCallback() {
+        var head = this.shadowRoot && this.shadowRoot.querySelector("setting-item");
+        if (head) head.removeEventListener("click", this._onHeadClick);
+        if (this._observer) {
+          this._observer.disconnect();
+          this._observer = null;
+        }
+      }
+      getTemplate() {
+        return '<setting-item data-direction="row" class="hidden"><h2></h2>' + CHEVRON_DOWN_SVG + '</setting-item><slot></slot>';
+      }
+      getStyles() {
+        return ":host([data-direction=\\"column\\"]) { display: block; padding: 0 16px; }\\n" +
+          ":host([data-direction=\\"row\\"]) { display: flex; justify-content: space-between; padding: 16px 0; }\\n" +
+          ":host([is-collapsible]) slot { display: none !important; }\\n" +
+          ":host([is-active]) slot { display: block !important; }\\n" +
+          ":host([is-active]) svg { transform: rotate(-180deg); }\\n" +
+          "setting-item { cursor: pointer; font-size: min(var(--font_size_3, 14px), 18px); line-height: min(var(--line_height_3, 22px), 24px); }\\n" +
+          "svg { width: 16px; height: 16px; color: var(--icon_primary, currentColor); transition: transform .2s ease; }\\n" +
+          "h2 { font: inherit; border: 0; margin: 0; padding: 0; color: var(--text_primary, inherit); }";
+      }
+      update() {
+        var h2 = this.shadowRoot && this.shadowRoot.querySelector("h2");
+        if (h2) h2.textContent = this.getTitle() || "";
+        var head = this.shadowRoot && this.shadowRoot.querySelector("setting-item");
+        if (head && head.classList) {
+          head.classList.toggle("hidden", !this.getCollapsible());
+        }
+        this._updateDividers();
+      }
+      _updateDividers() {
+        if (typeof document === "undefined" || !this.shadowRoot) return;
+        var slot = this.shadowRoot.querySelector("slot");
+        if (!slot || typeof slot.assignedElements !== "function") return;
+        var direction = this.getDirection() || "column";
+        var collapsible = this.getCollapsible();
+        var existing = this.querySelectorAll ? this.querySelectorAll("setting-divider") : [];
+        for (var d = 0; d < existing.length; d++) {
+          if (typeof existing[d].remove === "function") existing[d].remove();
+        }
+        var children = slot.assignedElements();
+        var dividerDir = direction === "column" ? "row" : "column";
+        var applyDirs = function (divider, node) {
+          if (typeof divider.setDirection === "function") divider.setDirection(dividerDir);
+          if (node && typeof node.setDirection === "function") node.setDirection(dividerDir);
+        };
+        for (var i = 0; i < children.length; i++) {
+          var node = children[i];
+          var shouldBefore = collapsible && i < children.length;
+          var shouldAfter = !collapsible && i + 1 < children.length;
+          if (!shouldBefore && !shouldAfter) continue;
+          var divider = document.createElement("setting-divider");
+          if (typeof requestAnimationFrame === "function") {
+            requestAnimationFrame(applyDirs.bind(null, divider, node));
+          } else {
+            applyDirs(divider, node);
+          }
+          if (shouldBefore && typeof node.before === "function") node.before(divider);
+          else if (shouldAfter && typeof node.after === "function") node.after(divider);
+        }
+      }
+    }
+
+    class SettingOption extends Y7ntSettingBase {
+      getTemplate() {
+        return "<li><span><slot></slot></span>" + CHECK_SVG + "</li>";
+      }
+      getStyles() {
+        return ":host { display: block; }\\n" +
+          ":host([is-selected]) li { background-color: var(--overlay_active, rgba(0,153,255,0.14)); }\\n" +
+          ":host([is-selected]) svg { display: block; }\\n" +
+          "li { display: flex; justify-content: space-between; align-items: center; padding: 0 8px; color: var(--text_primary, inherit); font-size: 12px; line-height: 24px; border-radius: 4px; cursor: pointer; }\\n" +
+          "li:hover { background-color: var(--overlay_hover, rgba(127,127,127,0.12)); }\\n" +
+          "li:active { background-color: var(--overlay_pressed, rgba(127,127,127,0.2)); }\\n" +
+          "span { margin-right: 8px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }\\n" +
+          "svg { display: none; flex-shrink: 0; width: 12px; height: 12px; color: var(--icon_primary, currentColor); }";
+      }
+    }
+
+    class SettingSelect extends Y7ntSettingBase {
+      constructor() {
+        super();
+        this._open = false;
+        this._onButtonClick = (event) => {
+          if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+          this._toggleMenu();
+        };
+        this._onPointerUp = (event) => {
+          var target = event && event.target;
+          if (!target || target === this || (typeof this.contains === "function" && this.contains(target))) {
+            return;
+          }
+          if (target.tagName !== "SETTING-SELECT") {
+            this._closeMenu();
+          }
+        };
+        this._onContextClick = (event) => {
+          var opt = event && event.target && (event.target.closest ? event.target.closest("setting-option") : event.target);
+          if (!opt || opt.tagName !== "SETTING-OPTION") return;
+          if (typeof opt.getSelected === "function" && !opt.getSelected()) {
+            var prev = this.querySelectorAll ? this.querySelectorAll("setting-option[is-selected]") : [];
+            for (var i = 0; i < prev.length; i++) {
+              if (typeof prev[i].setSelected === "function") prev[i].setSelected(false);
+              else prev[i].removeAttribute("is-selected");
+            }
+            if (typeof opt.setSelected === "function") opt.setSelected(true);
+            else opt.setAttribute("is-selected", "");
+            var input = this.shadowRoot && this.shadowRoot.querySelector("input");
+            if (input) input.value = opt.textContent || "";
+            this._closeMenu();
+            if (typeof this.dispatchEvent === "function" && typeof CustomEvent === "function") {
+              this.dispatchEvent(new CustomEvent("selected", {
+                bubbles: true,
+                composed: true,
+                detail: {
+                  name: opt.textContent || "",
+                  value: typeof opt.getValue === "function" ? opt.getValue() : opt.getAttribute("data-value"),
+                },
+              }));
+            }
+          }
+        };
+      }
+      _toggleMenu() {
+        var ul = this.shadowRoot && this.shadowRoot.querySelector("ul");
+        if (!ul) return;
+        this._open = !this._open;
+        ul.classList.toggle("hidden", !this._open);
+        if (this._open) {
+          try {
+            if (typeof getComputedStyle === "function") {
+              ul.style.width = getComputedStyle(this).getPropertyValue("width");
+            }
+          } catch (_e) {}
+          if (typeof __root.addEventListener === "function") {
+            __root.addEventListener("pointerup", this._onPointerUp);
+          }
+        } else {
+          if (ul.style) ul.style.width = "";
+          if (typeof __root.removeEventListener === "function") {
+            __root.removeEventListener("pointerup", this._onPointerUp);
+          }
+        }
+      }
+      _closeMenu() {
+        if (!this._open) return;
+        this._open = false;
+        var ul = this.shadowRoot && this.shadowRoot.querySelector("ul");
+        if (ul) {
+          ul.classList.add("hidden");
+          if (ul.style) ul.style.width = "";
+        }
+        if (typeof __root.removeEventListener === "function") {
+          __root.removeEventListener("pointerup", this._onPointerUp);
+        }
+      }
+      connectedCallback() {
+        var btn = this.shadowRoot && this.shadowRoot.querySelector(".menu-button");
+        var ul = this.shadowRoot && this.shadowRoot.querySelector("ul");
+        if (btn) {
+          btn.removeEventListener("click", this._onButtonClick);
+          btn.addEventListener("click", this._onButtonClick);
+        }
+        if (ul) {
+          ul.removeEventListener("click", this._onContextClick);
+          ul.addEventListener("click", this._onContextClick);
+        }
+        this.update();
+      }
+      disconnectedCallback() {
+        var btn = this.shadowRoot && this.shadowRoot.querySelector(".menu-button");
+        var ul = this.shadowRoot && this.shadowRoot.querySelector("ul");
+        if (btn) btn.removeEventListener("click", this._onButtonClick);
+        if (ul) ul.removeEventListener("click", this._onContextClick);
+        this._closeMenu();
+      }
+      getTemplate() {
+        return '<div class="menu-button"><input type="text" readonly placeholder="请选择">' + CHEVRON_DOWN_SVG + '</div><ul class="hidden"><slot></slot></ul>';
+      }
+      getStyles() {
+        return ":host { display: block; position: relative; min-width: 100px; color: var(--text_primary, inherit); font-size: 12px; }\\n" +
+          ".menu-button { display: flex; justify-content: space-between; align-items: center; height: 24px; padding: 0 8px; background-color: transparent; border: 1px solid var(--border_dark, rgba(127,127,127,0.35)); border-radius: 4px; cursor: pointer; }\\n" +
+          ".menu-button input { flex: 1; width: 0; margin-right: 6px; padding: 0; background: none; border: none; outline: none; color: var(--text_primary, inherit); cursor: pointer; overflow: hidden; text-overflow: ellipsis; }\\n" +
+          ".menu-button svg { width: 14px; height: 14px; flex-shrink: 0; color: var(--icon_primary, currentColor); }\\n" +
+          "ul { position: absolute; top: calc(100% + 4px); left: 0; right: 0; display: flex; flex-direction: column; gap: 2px; max-height: var(--q-contextmenu-max-height, 240px); margin: 0; padding: 4px; background-color: var(--blur_middle_standard, var(--bg_top_light, #ffffff)); border: 1px solid var(--border_secondary, rgba(127,127,127,0.25)); border-radius: 6px; box-shadow: var(--shadow_bg_middle_secondary, 0 6px 20px rgba(0,0,0,0.16)); backdrop-filter: blur(8px); list-style: none; overflow-y: auto; z-index: 999; }";
+      }
+      update() {
+        var input = this.shadowRoot && this.shadowRoot.querySelector("input");
+        var selected = this.querySelector ? this.querySelector("setting-option[is-selected]") : null;
+        if (input) input.value = selected ? (selected.textContent || "") : "";
+      }
+    }
+
+    class SettingSwitch extends Y7ntSettingBase {
+      getTemplate() {
+        return "<span><slot></slot></span>";
+      }
+      getStyles() {
+        return ":host { display: inline-flex; align-items: center; width: 32px; height: 18px; padding: 3px; box-sizing: border-box; background-color: var(--fill_standard_primary, rgba(127,127,127,0.35)); border-radius: 14px; cursor: pointer; transition: background-color .2s cubic-bezier(.38, 0, .24, 1); }\\n" +
+          ":host([is-active]), :host(.is-active) { background-color: var(--brand_standard, #0099ff); }\\n" +
+          ":host([is-active]) span, :host(.is-active) span { transform: translateX(14px); }\\n" +
+          "span { display: block; width: 12px; height: 12px; background: var(--icon_white, #ffffff); border-radius: 6px; box-shadow: 0 2px 4px rgba(0,0,0,0.12); transition: transform .2s cubic-bezier(.38, 0, .24, 1); }";
+      }
+    }
+
+    class SettingButton extends Y7ntSettingBase {
+      getTemplate() {
+        return "<button type=\\"button\\"><slot></slot></button>";
+      }
+      getStyles() {
+        return ":host { display: inline-block; position: relative; vertical-align: middle; }\\n" +
+          "button { display: inline-flex; align-items: center; justify-content: center; gap: 4px; background-color: var(--brand_standard, #0099ff); color: var(--on_brand_primary, #ffffff); border: 1px solid var(--brand_standard, #0099ff); border-radius: 5px; outline: none; font-size: 12px; line-height: 16px; min-width: 60px; margin: 0; padding: 5px 10px; cursor: pointer; transition: background-color .15s ease, border-color .15s ease; }\\n" +
+          "button:hover { background-color: var(--nt_brand_standard_2_overlay_hover_brand_2_mix, #1aa3ff); }\\n" +
+          "button:active { background-color: var(--nt_brand_standard_2_overlay_pressed_brand_2_mix, #0080d6); }\\n" +
+          ":host([data-type=\\"secondary\\"]) button { background-color: transparent; color: var(--text_primary, inherit); border-color: var(--border_dark, var(--fill_standard_primary, rgba(127,127,127,0.35))); }\\n" +
+          ":host([data-type=\\"secondary\\"]) button:hover { background-color: var(--overlay_hover, rgba(127,127,127,0.12)); }\\n" +
+          ":host([data-type=\\"secondary\\"]) button:active { background-color: var(--overlay_pressed, rgba(127,127,127,0.2)); }";
+      }
+    }
+
+    class SettingText extends Y7ntSettingBase {
+      getTemplate() {
+        return "<slot></slot>";
+      }
+      getStyles() {
+        return ":host { display: -webkit-box; word-break: break-word; text-overflow: ellipsis; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; color: var(--text_primary, inherit); }\\n" +
+          ":host([data-type=\\"secondary\\"]) { color: var(--text_secondary, rgba(127,127,127,0.88)); font-size: min(var(--font_size_2, 12px), 14px); line-height: min(var(--line_height_2, 18px), 20px); margin-top: 2px; }";
+      }
+    }
+
+    class SettingLink extends Y7ntSettingBase {
+      constructor() {
+        super();
+        this._onClick = () => {
+          var value = this.getValue();
+          if (!value) return;
+          var ll = __root.LiteLoader;
+          try {
+            new URL(value);
+            if (ll && ll.api && typeof ll.api.openExternal === "function") {
+              ll.api.openExternal(value);
+              return;
+            }
+          } catch (_e) {
+            // Treat as local path
+          }
+          if (__root.y7nt && __root.y7nt.settings && typeof __root.y7nt.settings.openPath === "function") {
+            __root.y7nt.settings.openPath(value);
+          } else if (ll && ll.api && typeof ll.api.openPath === "function") {
+            ll.api.openPath(value);
+          }
+        };
+      }
+      connectedCallback() {
+        this.removeEventListener("click", this._onClick);
+        this.addEventListener("click", this._onClick);
+        this.update();
+      }
+      disconnectedCallback() {
+        this.removeEventListener("click", this._onClick);
+      }
+      getTemplate() {
+        return "<slot></slot>";
+      }
+      getStyles() {
+        return ":host { color: var(--text_link, #0088ee); cursor: pointer; text-decoration: none; }\\n:host(:hover) { text-decoration: underline; }";
+      }
+      update() {
+        if (!this.textContent) {
+          this.textContent = this.getValue() || "";
+        }
+      }
+    }
+
+    class SettingModal extends Y7ntSettingBase {
+      constructor() {
+        super();
+        this._toggleActive = () => {
+          this.setActive(!this.getActive());
+        };
+      }
+      connectedCallback() {
+        var closeBtn = this.shadowRoot && this.shadowRoot.querySelector(".close");
+        var backdrop = this.shadowRoot && this.shadowRoot.querySelector(".modal");
+        if (closeBtn) {
+          closeBtn.removeEventListener("click", this._toggleActive);
+          closeBtn.addEventListener("click", this._toggleActive);
+        }
+        if (backdrop) {
+          backdrop.removeEventListener("click", this._toggleActive);
+          backdrop.addEventListener("click", this._toggleActive);
+        }
+        this.update();
+      }
+      disconnectedCallback() {
+        var closeBtn = this.shadowRoot && this.shadowRoot.querySelector(".close");
+        var backdrop = this.shadowRoot && this.shadowRoot.querySelector(".modal");
+        if (closeBtn) closeBtn.removeEventListener("click", this._toggleActive);
+        if (backdrop) backdrop.removeEventListener("click", this._toggleActive);
+      }
+      getTemplate() {
+        return '<div class="modal"></div><div class="main"><div class="header"><div class="title"></div><span class="close" role="button" aria-label="Close">' +
+          CLOSE_SVG +
+          '</span></div><div class="body"><slot></slot></div></div>';
+      }
+      getStyles() {
+        return ":host { display: none; }\\n" +
+          ":host([is-active]) { display: flex; justify-content: center; align-items: center; position: fixed; inset: 0; z-index: 5000; }\\n" +
+          ".modal { position: fixed; inset: 0; background-color: rgba(0,0,0,0.48); }\\n" +
+          ".main { position: relative; display: flex; flex-direction: column; width: min(460px, 90vw); max-height: 85vh; background-color: var(--bg_top_light, #ffffff); color: var(--text_primary, #1f1f1f); border: 1px solid var(--border_secondary, rgba(127,127,127,0.22)); border-radius: 10px; box-shadow: var(--shadow_bg_middle_primary, 0 12px 36px rgba(0,0,0,0.24)); overflow: hidden; z-index: 1; }\\n" +
+          ".header { position: relative; flex-shrink: 0; height: 36px; display: flex; align-items: center; justify-content: center; background-color: var(--bg_bottom_standard, rgba(127,127,127,0.06)); border-bottom: 1px solid var(--border_secondary, rgba(127,127,127,0.16)); }\\n" +
+          ".title { font-size: 13px; font-weight: 600; }\\n" +
+          ".close { position: absolute; right: 10px; top: 50%; width: 18px; height: 18px; display: inline-flex; align-items: center; justify-content: center; color: var(--icon_primary, currentColor); transform: translateY(-50%); cursor: pointer; border-radius: 4px; }\\n" +
+          ".close:hover { background-color: var(--overlay_hover, rgba(127,127,127,0.14)); }\\n" +
+          ".close svg { width: 14px; height: 14px; }\\n" +
+          ".body { flex: 1; padding: 16px 20px; overflow-y: auto; }";
+      }
+      update() {
+        var titleEl = this.shadowRoot && this.shadowRoot.querySelector(".title");
+        if (titleEl) titleEl.textContent = this.getTitle() || "";
+      }
+    }
+
+    var defs = [
+      ["setting-section", SettingSection],
+      ["setting-panel", SettingPanel],
+      ["setting-list", SettingList],
+      ["setting-item", SettingItem],
+      ["setting-select", SettingSelect],
+      ["setting-option", SettingOption],
+      ["setting-switch", SettingSwitch],
+      ["setting-button", SettingButton],
+      ["setting-text", SettingText],
+      ["setting-link", SettingLink],
+      ["setting-divider", SettingDivider],
+      ["setting-modal", SettingModal],
+    ];
+    for (var i = 0; i < defs.length; i++) {
+      var tag = defs[i][0];
+      var ctor = defs[i][1];
+      if (!ce.get(tag)) {
+        ce.define(tag, ctor);
+      }
+    }
+    return true;
+  }
+
+  registerSettingElements();
+
+  // -------------------------------------------------------------------------
+  // 2. Renderer Hook Registry + Leak-Free Vue Component Proxy
+  // -------------------------------------------------------------------------
+
+  var registryEntries = new Map();
+  var mountedTabs = {
+    settingTab: null,
+    navBar: null,
+    settingView: null,
+    nativeView: null,
+    settingTitle: null,
+    invokedSlugs: new Set(),
+    activeSlug: null,
+  };
+  var settingsObserver = null;
+  var routeWatchersInstalled = false;
+
+  function safeFindHostElement(node) {
+    var HtmlCtor = typeof __root.HTMLElement === "function" ? __root.HTMLElement : null;
+    var el = node;
+    while (el) {
+      if (HtmlCtor) {
+        if (el instanceof HtmlCtor) return el;
+      } else if (el.nodeType === 1) {
+        return el;
+      }
+      el = el.parentElement || el.parentNode || null;
+    }
+    return null;
+  }
+
+  function recordVueComponent(component) {
+    if (!component || !component.vnode || !component.vnode.el) return null;
+    var el = safeFindHostElement(component.vnode.el);
+    if (!el) return null;
+    if (!Array.isArray(el.__VUE__)) el.__VUE__ = [];
+    if (el.__VUE__.indexOf(component) < 0) el.__VUE__.push(component);
+    if (el.classList && typeof el.classList.add === "function") {
+      el.classList.add("vue-component");
+    }
+    return el;
+  }
+
+  function spliceVueComponent(el, component) {
+    if (!el || !Array.isArray(el.__VUE__)) return;
+    var idx = el.__VUE__.indexOf(component);
+    if (idx >= 0) el.__VUE__.splice(idx, 1);
+  }
+
+  function dispatchVueMount(component) {
+    registryEntries.forEach(function (entry) {
+      var fn = entry.module && entry.module.onVueComponentMount;
+      if (typeof fn === "function") {
+        try {
+          fn(component);
+        } catch (err) {
+          if (typeof console !== "undefined" && console.error) {
+            console.error("[Y7NT renderer] onVueComponentMount failed:", entry.slug, err);
+          }
+        }
+      }
+    });
+  }
+
+  function dispatchVueUnmount(component) {
+    registryEntries.forEach(function (entry) {
+      var fn = entry.module && entry.module.onVueComponentUnmount;
+      if (typeof fn === "function") {
+        try {
+          fn(component);
+        } catch (err) {
+          if (typeof console !== "undefined" && console.error) {
+            console.error("[Y7NT renderer] onVueComponentUnmount failed:", entry.slug, err);
+          }
+        }
+      }
+    });
+  }
+
+  function watchVueUnmount(component, hostElRef) {
+    if (!component || component.__y7ntUnmountWatched) return;
+    try {
+      Object.defineProperty(component, "__y7ntUnmountWatched", {
+        value: true,
+        enumerable: false,
+        configurable: true,
+      });
+    } catch (_e) {
+      return;
+    }
+    var currentVal = Boolean(component.isUnmounted);
+    var fired = false;
+    var desc = Object.getOwnPropertyDescriptor(component, "isUnmounted");
+    if (desc && desc.configurable === false) return;
+    try {
+      Object.defineProperty(component, "isUnmounted", {
+        configurable: true,
+        enumerable: desc ? Boolean(desc.enumerable) : true,
+        get: function () { return currentVal; },
+        set: function (next) {
+          currentVal = next;
+          if (!fired && next) {
+            fired = true;
+            var el = hostElRef.el || safeFindHostElement(component.vnode && component.vnode.el);
+            spliceVueComponent(el, component);
+            dispatchVueUnmount(component);
+          }
+        },
+      });
+    } catch (_e2) {}
+  }
+
+  function watchVueMount(component) {
+    if (!component || !component.vnode || component.vnode.__y7ntElWatched) return;
+    try {
+      Object.defineProperty(component.vnode, "__y7ntElWatched", {
+        value: true,
+        enumerable: false,
+        configurable: true,
+      });
+    } catch (_e) {
+      return;
+    }
+    var desc = Object.getOwnPropertyDescriptor(component.vnode, "el");
+    if (desc && desc.configurable === false) return;
+    var currentEl = component.vnode.el || null;
+    var fired = false;
+    var hostElRef = { el: null };
+    try {
+      Object.defineProperty(component.vnode, "el", {
+        configurable: true,
+        enumerable: desc ? Boolean(desc.enumerable) : true,
+        get: function () { return currentEl; },
+        set: function (next) {
+          currentEl = next;
+          if (!fired && next) {
+            fired = true;
+            hostElRef.el = recordVueComponent(component);
+            watchVueUnmount(component, hostElRef);
+            dispatchVueMount(component);
+          }
+        },
+      });
+    } catch (_e2) {}
+  }
+
+  function installVueProxyHook() {
+    var hookGuard = Symbol.for("y7nt.vue.proxy.hooked");
+    if (__root[hookGuard]) return;
+    if (typeof __root.Proxy !== "function") return;
+    var NativeProxy = __root.Proxy;
+    var wrappedProxy = new NativeProxy(NativeProxy, {
+      construct: function (target, argArray, newTarget) {
+        var first = argArray && argArray[0];
+        var comp = first && first._;
+        if (comp && typeof comp.uid === "number" && comp.uid >= 0) {
+          if (comp.vnode && comp.vnode.el) {
+            var hostEl = recordVueComponent(comp);
+            watchVueUnmount(comp, { el: hostEl });
+            dispatchVueMount(comp);
+          } else {
+            watchVueMount(comp);
+          }
+        }
+        return Reflect.construct(target, argArray, newTarget);
+      },
+    });
+    try {
+      __root.Proxy = wrappedProxy;
+      Object.defineProperty(__root, hookGuard, {
+        value: true,
+        enumerable: false,
+        configurable: true,
+      });
+    } catch (_e) {}
+  }
+
+  installVueProxyHook();
+
+  // -------------------------------------------------------------------------
+  // 3. Y7NT Settings & Plugin Manager Panel Styles + Rendering
+  // -------------------------------------------------------------------------
+
+  function injectPanelStyles() {
+    if (typeof document === "undefined" || !document.head) return;
+    if (document.getElementById && document.getElementById("y7nt-settings-style")) return;
+    var style = document.createElement("style");
+    style.id = "y7nt-settings-style";
+    style.textContent = [
+      ".setting-tab { display: flex; flex-direction: column; }",
+      ".setting-tab .nav-bar { flex-shrink: 0; }",
+      ".setting-tab .nav-bar.liteloader.y7nt-nav-bar { display: flex; flex-direction: column; flex: 1; margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--border_secondary, rgba(127,127,127,0.2)); overflow-x: hidden; overflow-y: auto; }",
+      ".setting-main .q-scroll-view.liteloader.y7nt-setting-view { flex: 1; overflow-y: auto; }",
+      ".setting-main .q-scroll-view.liteloader.y7nt-setting-view .tab-view { font-size: 13px; padding: 16px 20px 28px; color: var(--text_primary, inherit); }",
+      ".y7nt-nav-item .q-icon svg { width: 18px; height: 18px; display: block; }",
+      ".y7nt-panel { display: flex; flex-direction: column; gap: 14px; max-width: 780px; }",
+      ".y7nt-hero { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 16px 18px; border-radius: 10px; background: var(--fill_light_primary, var(--fg_white, rgba(127,127,127,0.08))); border: 1px solid var(--border_secondary, rgba(127,127,127,0.18)); }",
+      ".y7nt-hero-left { display: flex; align-items: center; gap: 12px; }",
+      ".y7nt-hero-logo svg { width: 36px; height: 36px; display: block; }",
+      ".y7nt-hero-title { font-size: 17px; font-weight: 700; line-height: 1.25; color: var(--text_primary, inherit); }",
+      ".y7nt-hero-sub { font-size: 12px; color: var(--text_secondary, rgba(127,127,127,0.85)); margin-top: 2px; }",
+      ".y7nt-pill-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }",
+      ".y7nt-badge { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; line-height: 1.5; background: rgba(127,127,127,0.14); color: var(--text_primary, inherit); }",
+      ".y7nt-badge-ok { background: rgba(24,160,88,0.16); color: #18a058; }",
+      ".y7nt-badge-warn { background: rgba(240,160,32,0.18); color: #c77c02; }",
+      ".y7nt-badge-brand { background: rgba(0,153,255,0.14); color: var(--brand_standard, #0088ee); }",
+      ".y7nt-badge-danger { background: rgba(208,48,80,0.14); color: #d03050; }",
+      ".y7nt-banner { display: none; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 14px; border-radius: 8px; background: rgba(240,160,32,0.14); border: 1px solid rgba(240,160,32,0.38); color: var(--text_primary, inherit); font-size: 12px; }",
+      ".y7nt-banner.is-visible { display: flex; }",
+      ".y7nt-banner-info { background: rgba(0,153,255,0.12); border-color: rgba(0,153,255,0.32); }",
+      ".y7nt-kv-val { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; color: var(--text_primary, inherit); }",
+      ".y7nt-btn-group { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }",
+      ".y7nt-plugin-card { display: flex; align-items: flex-start; justify-content: space-between; gap: 14px; width: 100%; }",
+      ".y7nt-plugin-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; }",
+      ".y7nt-plugin-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }",
+      ".y7nt-plugin-name { font-weight: 600; font-size: 13px; color: var(--text_primary, inherit); }",
+      ".y7nt-plugin-desc { font-size: 12px; color: var(--text_secondary, rgba(127,127,127,0.85)); }",
+      ".y7nt-plugin-meta { font-size: 11px; color: var(--text_secondary, rgba(127,127,127,0.75)); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }",
+      ".y7nt-plugin-actions { display: flex; align-items: center; gap: 10px; flex-shrink: 0; padding-top: 2px; }",
+      ".y7nt-plugin-disabled .y7nt-plugin-name, .y7nt-plugin-disabled .y7nt-plugin-desc { opacity: 0.55; }",
+      ".y7nt-plugin-deleted .y7nt-plugin-name { text-decoration: line-through; opacity: 0.6; }",
+      ".y7nt-empty { padding: 14px 0; text-align: center; color: var(--text_secondary, rgba(127,127,127,0.8)); font-size: 12px; }",
+      ".y7nt-modal-row { display: flex; align-items: center; justify-content: space-between; margin: 12px 0; gap: 12px; }",
+      ".y7nt-modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }",
+    ].join("\\n");
+    document.head.appendChild(style);
+  }
+
+  function el(tag, className, text) {
+    var node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+  }
+
+  function copyTextToClipboard(text) {
+    if (
+      typeof __root.navigator === "object" &&
+      __root.navigator &&
+      __root.navigator.clipboard &&
+      typeof __root.navigator.clipboard.writeText === "function"
+    ) {
+      return __root.navigator.clipboard.writeText(text).then(
+        function () { return true; },
+        function () { return false; },
+      );
+    }
+    try {
+      var ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      var ok = typeof document.execCommand === "function" ? document.execCommand("copy") : false;
+      ta.remove();
+      return Promise.resolve(ok);
+    } catch (_e) {
+      return Promise.resolve(false);
+    }
+  }
+
+  function buildY7ntPanel(view) {
+    view.textContent = "";
+    var root = el("div", "y7nt-panel");
+
+    // Hero Header
+    var hero = el("div", "y7nt-hero");
+    var heroLeft = el("div", "y7nt-hero-left");
+    var logoBox = el("div", "y7nt-hero-logo");
+    logoBox.innerHTML = Y7NT_LOGO_SVG;
+    var heroText = el("div");
+    heroText.appendChild(el("div", "y7nt-hero-title", "Y7NT 插件管理与状态"));
+    heroText.appendChild(el("div", "y7nt-hero-sub", "Clean-room MIT · Electron 40+ Host · Zero Binary Patching"));
+    heroLeft.appendChild(logoBox);
+    heroLeft.appendChild(heroText);
+    var heroPills = el("div", "y7nt-pill-row");
+    var versionPill = el("span", "y7nt-badge y7nt-badge-brand", "v" + Y7NT_VERSION);
+    var wrapperPill = el("span", "y7nt-badge", "wrapper: ...");
+    var milkyPill = el("span", "y7nt-badge", "Milky: ...");
+    heroPills.appendChild(versionPill);
+    heroPills.appendChild(wrapperPill);
+    heroPills.appendChild(milkyPill);
+    hero.appendChild(heroLeft);
+    hero.appendChild(heroPills);
+    root.appendChild(hero);
+
+    // Restart Banner
+    var restartBanner = el("div", "y7nt-banner");
+    var restartText = el("span", "", "变更已保存，重启 QQ 后生效");
+    restartBanner.appendChild(restartText);
+    root.appendChild(restartBanner);
+
+    // Notice Banner (for copy / install feedback)
+    var noticeBanner = el("div", "y7nt-banner y7nt-banner-info");
+    var noticeText = el("span", "");
+    noticeBanner.appendChild(noticeText);
+    root.appendChild(noticeBanner);
+
+    function showRestartBanner(msg) {
+      restartText.textContent = msg || "变更已保存，重启 QQ 后生效";
+      restartBanner.classList.add("is-visible");
+    }
+
+    function showNotice(msg) {
+      noticeText.textContent = msg;
+      noticeBanner.classList.add("is-visible");
+    }
+
+    // Section 1: Runtime Status
+    var statusSection = el("setting-section");
+    statusSection.setAttribute("data-title", "运行状态");
+    var statusPanel = el("setting-panel");
+    var statusList = el("setting-list");
+    statusList.setAttribute("data-direction", "column");
+
+    function makeStatusRow(label, valueNode) {
+      var item = el("setting-item");
+      item.setAttribute("data-direction", "row");
+      var left = el("div");
+      left.appendChild(el("setting-text", "", label));
+      item.appendChild(left);
+      item.appendChild(valueNode);
+      statusList.appendChild(item);
+      return item;
+    }
+
+    var verVal = el("span", "y7nt-kv-val", "Y7NT v" + Y7NT_VERSION);
+    makeStatusRow("框架版本", verVal);
+
+    var envVal = el("span", "y7nt-kv-val", "加载中...");
+    makeStatusRow("运行时版本 (Electron / Chromium / Node)", envVal);
+
+    var profileLink = el("setting-link", "y7nt-kv-val", "...");
+    makeStatusRow("Profile 路径", profileLink);
+
+    var routerBox = el("div", "y7nt-btn-group");
+    var routerVal = el("span", "y7nt-kv-val", "未启动");
+    var tokenMask = el("span", "y7nt-badge", "Token: ••••••••");
+    var copyTokenBtn = el("setting-button", "", "复制 Token");
+    copyTokenBtn.setAttribute("data-type", "secondary");
+    routerBox.appendChild(routerVal);
+    routerBox.appendChild(tokenMask);
+    routerBox.appendChild(copyTokenBtn);
+    makeStatusRow("Local Router", routerBox);
+
+    var milkyVal = el("span", "y7nt-kv-val", "...");
+    makeStatusRow("@y7nt/bot-milky", milkyVal);
+
+    var quickActions = el("div", "y7nt-btn-group");
+    var openPluginsBtn = el("setting-button", "", "插件目录");
+    openPluginsBtn.setAttribute("data-type", "secondary");
+    var openDataBtn = el("setting-button", "", "数据目录");
+    openDataBtn.setAttribute("data-type", "secondary");
+    var openLogBtn = el("setting-button", "", "启动日志");
+    openLogBtn.setAttribute("data-type", "secondary");
+    var refreshBtn = el("setting-button", "", "刷新");
+    refreshBtn.setAttribute("data-type", "secondary");
+    quickActions.appendChild(openPluginsBtn);
+    quickActions.appendChild(openDataBtn);
+    quickActions.appendChild(openLogBtn);
+    quickActions.appendChild(refreshBtn);
+    makeStatusRow("快捷操作", quickActions);
+
+    statusPanel.appendChild(statusList);
+    statusSection.appendChild(statusPanel);
+    root.appendChild(statusSection);
+
+    // Section 2: Plugin Manager
+    var pluginSection = el("setting-section");
+    pluginSection.setAttribute("data-title", "插件管理");
+    var toolbarPanel = el("setting-panel");
+    var toolbarList = el("setting-list");
+    toolbarList.setAttribute("data-direction", "column");
+    var toolbarItem = el("setting-item");
+    toolbarItem.setAttribute("data-direction", "row");
+    var toolbarInfo = el("div");
+    toolbarInfo.appendChild(el("setting-text", "", "安装本地插件"));
+    var toolbarSub = el("setting-text", "", "支持 .zip 压缩包或 manifest.json（使用 Electron 40 webUtils.getPathForFile）");
+    toolbarSub.setAttribute("data-type", "secondary");
+    toolbarInfo.appendChild(toolbarSub);
+    var installBtn = el("setting-button", "", "选择文件安装");
+    var fileInput = el("input");
+    fileInput.type = "file";
+    fileInput.accept = ".zip,.json";
+    fileInput.style.display = "none";
+    toolbarItem.appendChild(toolbarInfo);
+    toolbarItem.appendChild(installBtn);
+    toolbarItem.appendChild(fileInput);
+    toolbarList.appendChild(toolbarItem);
+    toolbarPanel.appendChild(toolbarList);
+    pluginSection.appendChild(toolbarPanel);
+
+    var pluginsPanel = el("setting-panel");
+    var pluginsList = el("setting-list");
+    pluginsList.setAttribute("data-direction", "column");
+    pluginsPanel.appendChild(pluginsList);
+    pluginSection.appendChild(pluginsPanel);
+    root.appendChild(pluginSection);
+
+    // Delete confirmation modal
+    var deleteModal = el("setting-modal");
+    deleteModal.setAttribute("data-title", "删除插件");
+    var deleteDesc = el("div", "", "");
+    var deleteDataRow = el("div", "y7nt-modal-row");
+    deleteDataRow.appendChild(el("span", "", "同时删除该插件的数据目录"));
+    var deleteDataSwitch = el("setting-switch");
+    deleteDataSwitch.addEventListener("click", function () {
+      var active = deleteDataSwitch.hasAttribute("is-active");
+      safeToggleAttr(deleteDataSwitch, "is-active", !active);
+    });
+    deleteDataRow.appendChild(deleteDataSwitch);
+    var modalActions = el("div", "y7nt-modal-actions");
+    var cancelDelBtn = el("setting-button", "", "取消");
+    cancelDelBtn.setAttribute("data-type", "secondary");
+    var confirmDelBtn = el("setting-button", "", "确认删除");
+    modalActions.appendChild(cancelDelBtn);
+    modalActions.appendChild(confirmDelBtn);
+    deleteModal.appendChild(deleteDesc);
+    deleteModal.appendChild(deleteDataRow);
+    deleteModal.appendChild(modalActions);
+    root.appendChild(deleteModal);
+
+    var pendingDeleteSlug = null;
+    cancelDelBtn.addEventListener("click", function () {
+      pendingDeleteSlug = null;
+      safeToggleAttr(deleteModal, "is-active", false);
+    });
+    confirmDelBtn.addEventListener("click", function () {
+      if (!pendingDeleteSlug) return;
+      var targetSlug = pendingDeleteSlug;
+      var removeData = deleteDataSwitch.hasAttribute("is-active");
+      pendingDeleteSlug = null;
+      safeToggleAttr(deleteModal, "is-active", false);
+      var api = __root.y7nt && __root.y7nt.settings;
+      if (!api || typeof api.deletePlugin !== "function") return;
+      api.deletePlugin(targetSlug, removeData).then(function (res) {
+        if (res && res.ok) {
+          showRestartBanner("已标记删除 " + targetSlug + "，重启 QQ 后生效");
+          refreshState();
+        } else {
+          showNotice("删除失败: " + ((res && res.error) || "未知错误"));
+        }
+      });
+    });
+
+    // Quick open actions
+    function openKind(kind) {
+      var api = __root.y7nt && __root.y7nt.settings;
+      if (api && typeof api.openPath === "function") {
+        void api.openPath(kind);
+      }
+    }
+    openPluginsBtn.addEventListener("click", function () { openKind("plugins"); });
+    openDataBtn.addEventListener("click", function () { openKind("data"); });
+    openLogBtn.addEventListener("click", function () { openKind("bootLog"); });
+
+    copyTokenBtn.addEventListener("click", function () {
+      var api = __root.y7nt && __root.y7nt.settings;
+      if (!api || typeof api.getRouterToken !== "function") return;
+      api.getRouterToken().then(function (token) {
+        if (!token) {
+          showNotice("Router 尚未就绪或无可用 Token");
+          return;
+        }
+        copyTextToClipboard(String(token)).then(function (ok) {
+          showNotice(ok ? "Bearer Token 已复制到剪贴板" : "复制失败，请检查剪贴板权限");
+          copyTokenBtn.textContent = ok ? "已复制" : "复制失败";
+          if (typeof setTimeout === "function") {
+            setTimeout(function () { copyTokenBtn.textContent = "复制 Token"; }, 1800);
+          }
+        });
+      });
+    });
+
+    installBtn.addEventListener("click", function () {
+      fileInput.click();
+    });
+    fileInput.addEventListener("change", function () {
+      var file = fileInput.files && fileInput.files[0];
+      fileInput.value = "";
+      if (!file) return;
+      var bridge = __root.y7nt;
+      var pathGetter =
+        (bridge && typeof bridge.getPathForFile === "function" && bridge.getPathForFile) ||
+        (bridge && bridge.webUtils && typeof bridge.webUtils.getPathForFile === "function" && bridge.webUtils.getPathForFile);
+      var filePath = pathGetter ? pathGetter(file) : "";
+      if (!filePath) {
+        showNotice("无法解析文件路径（需要 Electron webUtils.getPathForFile）");
+        return;
+      }
+      if (!bridge || !bridge.settings || typeof bridge.settings.installPlugin !== "function") return;
+      bridge.settings.installPlugin(filePath).then(function (res) {
+        if (res && res.ok) {
+          showRestartBanner("已安装 " + (res.name || res.slug) + "，重启 QQ 后生效");
+          refreshState();
+        } else {
+          showNotice("安装失败: " + ((res && res.error) || "无效插件包"));
+        }
+      });
+    });
+
+    function renderPlugins(plugins) {
+      pluginsList.textContent = "";
+      if (!Array.isArray(plugins) || plugins.length === 0) {
+        pluginsList.appendChild(el("div", "y7nt-empty", "当前 Profile 下未发现 LLQQNT v4 插件"));
+        return;
+      }
+      for (var i = 0; i < plugins.length; i++) {
+        (function (p) {
+          var item = el("setting-item");
+          item.setAttribute("data-direction", "row");
+          var card = el("div", "y7nt-plugin-card");
+          if (p.disabled) card.classList.add("y7nt-plugin-disabled");
+          if (p.pendingDelete) card.classList.add("y7nt-plugin-deleted");
+
+          var main = el("div", "y7nt-plugin-main");
+          var head = el("div", "y7nt-plugin-head");
+          head.appendChild(el("span", "y7nt-plugin-name", p.name || p.slug));
+          head.appendChild(el("span", "y7nt-badge", "v" + (p.version || "0.0.0")));
+          if (p.type) head.appendChild(el("span", "y7nt-badge", p.type));
+          if (p.replacedByShim) {
+            head.appendChild(el("span", "y7nt-badge y7nt-badge-brand", "Y7NT Clean-Room 替代"));
+          } else if (p.incompatible) {
+            head.appendChild(el("span", "y7nt-badge y7nt-badge-danger", "不兼容"));
+          } else if (p.pendingDelete) {
+            head.appendChild(el("span", "y7nt-badge y7nt-badge-danger", "待删除"));
+          } else if (p.disabled) {
+            head.appendChild(el("span", "y7nt-badge y7nt-badge-warn", "已禁用"));
+          } else {
+            head.appendChild(el("span", "y7nt-badge y7nt-badge-ok", "已启用"));
+          }
+          main.appendChild(head);
+          if (p.description) {
+            main.appendChild(el("div", "y7nt-plugin-desc", p.description));
+          }
+          main.appendChild(el("div", "y7nt-plugin-meta", "slug: " + p.slug));
+
+          var actions = el("div", "y7nt-plugin-actions");
+          var sw = el("setting-switch");
+          var enabled = !p.disabled;
+          safeToggleAttr(sw, "is-active", enabled);
+          if (p.replacedByShim && p.virtual) {
+            safeToggleAttr(sw, "is-disabled", true);
+          } else {
+            sw.addEventListener("click", function () {
+              var nextEnabled = !sw.hasAttribute("is-active");
+              safeToggleAttr(sw, "is-active", nextEnabled);
+              card.classList.toggle("y7nt-plugin-disabled", !nextEnabled);
+              var api = __root.y7nt && __root.y7nt.settings;
+              if (!api || typeof api.togglePlugin !== "function") return;
+              api.togglePlugin(p.slug, nextEnabled).then(function (res) {
+                if (res && res.ok) {
+                  showRestartBanner((nextEnabled ? "已启用 " : "已禁用 ") + (p.name || p.slug) + "，重启 QQ 后生效");
+                } else {
+                  safeToggleAttr(sw, "is-active", !nextEnabled);
+                  card.classList.toggle("y7nt-plugin-disabled", nextEnabled);
+                  showNotice("切换失败: " + ((res && res.error) || "未知错误"));
+                }
+              });
+            });
+          }
+          actions.appendChild(sw);
+
+          if (!p.virtual) {
+            var delBtn = el("setting-button", "", "删除");
+            delBtn.setAttribute("data-type", "secondary");
+            delBtn.addEventListener("click", function () {
+              pendingDeleteSlug = p.slug;
+              deleteDesc.textContent = "确定要标记删除插件 “" + (p.name || p.slug) + "” (" + p.slug + ") 吗？重启 QQ 后生效。";
+              safeToggleAttr(deleteDataSwitch, "is-active", false);
+              safeToggleAttr(deleteModal, "is-active", true);
+            });
+            actions.appendChild(delBtn);
+          }
+
+          card.appendChild(main);
+          card.appendChild(actions);
+          item.appendChild(card);
+          pluginsList.appendChild(item);
+        })(plugins[i]);
+      }
+    }
+
+    function refreshState() {
+      var api = __root.y7nt && __root.y7nt.settings;
+      if (!api || typeof api.getState !== "function") {
+        envVal.textContent = "settings IPC 不可用";
+        return Promise.resolve();
+      }
+      return api.getState().then(function (state) {
+        if (!state) return;
+        var yv = state.y7ntVersion || Y7NT_VERSION;
+        versionPill.textContent = "v" + yv;
+        verVal.textContent = "Y7NT v" + yv + (state.mode ? " (" + state.mode + ")" : "");
+        var v = state.versions || {};
+        envVal.textContent =
+          "Electron " + (v.electron || "?") +
+          " · Chromium " + (v.chrome || "?") +
+          " · Node " + (v.node || "?");
+        profileLink.textContent = state.profile || "";
+        profileLink.setAttribute("data-value", "profile");
+
+        wrapperPill.textContent = state.wrapperHooked ? "wrapper: 已挂钩" : "wrapper: 未挂钩";
+        wrapperPill.className = "y7nt-badge " + (state.wrapperHooked ? "y7nt-badge-ok" : "y7nt-badge-warn");
+
+        var mCount = typeof state.milkyActionsCount === "number" ? state.milkyActionsCount : 0;
+        var mVer = state.milkyVersion || "1.3.0";
+        milkyPill.textContent = state.milkyLoaded ? ("Milky v" + mVer + " · " + mCount) : "Milky: 未加载";
+        milkyPill.className = "y7nt-badge " + (state.milkyLoaded ? "y7nt-badge-ok" : "y7nt-badge-warn");
+        milkyVal.textContent = state.milkyLoaded
+          ? ("已加载 · Milky v" + mVer + " · " + mCount + " actions")
+          : "未加载";
+
+        routerVal.textContent = state.routerUrl || "未启动";
+        tokenMask.textContent = state.hasRouterToken ? "Token: ••••••••" : "Token: 无";
+        renderPlugins(state.plugins || []);
+      }).catch(function (err) {
+        showNotice("读取状态失败: " + (err && err.message ? err.message : String(err)));
+      });
+    }
+
+    refreshBtn.addEventListener("click", refreshState);
+    root.appendChild(el("div"));
+    view.appendChild(root);
+    void refreshState();
+  }
+
+  // -------------------------------------------------------------------------
+  // 4. QQ Settings Window Injector (supports #/setting AND /setting/settings/*)
+  // -------------------------------------------------------------------------
+
+  function isSettingsRoute() {
+    var loc = __root.location || {};
+    var hash = typeof loc.hash === "string" ? loc.hash : "";
+    var pathname = typeof loc.pathname === "string" ? loc.pathname : "";
+    return hash.includes("#/setting") || pathname.includes("/setting");
+  }
+
+  function updateSettingTitleText(titleEl, text) {
+    if (!titleEl) return;
+    if (titleEl.childNodes && titleEl.childNodes.length > 1 && titleEl.childNodes[1]) {
+      titleEl.childNodes[1].textContent = text;
+    } else {
+      titleEl.textContent = text;
+    }
+  }
+
+  function createNavItem(slug, name, iconHtml, iconUrl, view) {
+    var template = mountedTabs.settingTab && mountedTabs.settingTab.querySelector(".nav-item");
+    var navItem;
+    if (template && typeof template.cloneNode === "function") {
+      navItem = template.cloneNode(true);
+    } else {
+      navItem = document.createElement("div");
+      navItem.className = "nav-item";
+      var iconWrap = document.createElement("div");
+      iconWrap.className = "q-icon";
+      var nameWrap = document.createElement("div");
+      nameWrap.className = "name";
+      navItem.appendChild(iconWrap);
+      navItem.appendChild(nameWrap);
+    }
+    if (navItem.classList) {
+      navItem.classList.remove("nav-item-active");
+      navItem.classList.add("y7nt-nav-item");
+    }
+    navItem.setAttribute("data-slug", slug);
+
+    var qIcon = navItem.querySelector ? navItem.querySelector(".q-icon") : null;
+    if (qIcon) {
+      if (iconHtml) {
+        qIcon.innerHTML = iconHtml;
+      } else if (iconUrl) {
+        qIcon.textContent = "";
+        var img = document.createElement("img");
+        img.src = iconUrl;
+        img.alt = "";
+        img.style.width = "18px";
+        img.style.height = "18px";
+        img.style.objectFit = "contain";
+        img.addEventListener("error", function () {
+          qIcon.innerHTML = DEFAULT_PLUGIN_SVG;
+        });
+        qIcon.appendChild(img);
+      } else {
+        qIcon.innerHTML = DEFAULT_PLUGIN_SVG;
+      }
+    }
+
+    var nameNode = navItem.querySelector ? navItem.querySelector(".name") : null;
+    if (nameNode) nameNode.textContent = name;
+
+    navItem.addEventListener("click", function () {
+      if (!mountedTabs.settingView) return;
+      mountedTabs.activeSlug = slug;
+      mountedTabs.settingView.textContent = "";
+      mountedTabs.settingView.appendChild(view);
+      if (mountedTabs.nativeView && mountedTabs.nativeView.style) {
+        mountedTabs.nativeView.style.display = "none";
+      }
+      if (mountedTabs.settingView.style) {
+        mountedTabs.settingView.style.display = "block";
+      }
+      updateSettingTitleText(mountedTabs.settingTitle, name);
+      var allItems = mountedTabs.settingTab && mountedTabs.settingTab.querySelectorAll
+        ? mountedTabs.settingTab.querySelectorAll(".nav-item")
+        : [];
+      for (var i = 0; i < allItems.length; i++) {
+        if (allItems[i].classList) allItems[i].classList.remove("nav-item-active");
+      }
+      if (navItem.classList) navItem.classList.add("nav-item-active");
+    });
+
+    if (mountedTabs.navBar) {
+      mountedTabs.navBar.appendChild(navItem);
+    }
+    return navItem;
+  }
+
+  function invokePluginSettingsTab(entry) {
+    if (!mountedTabs.navBar || !mountedTabs.settingView) return false;
+    if (!entry || !entry.module || typeof entry.module.onSettingWindowCreated !== "function") {
+      return false;
+    }
+    if (mountedTabs.invokedSlugs.has(entry.slug)) {
+      return false;
+    }
+    mountedTabs.invokedSlugs.add(entry.slug);
+    var view = document.createElement("div");
+    view.classList.add("tab-view", entry.slug);
+    var thumbUrl = entry.thumb || "";
+    createNavItem(entry.slug, entry.name || entry.slug, thumbUrl ? "" : DEFAULT_PLUGIN_SVG, thumbUrl, view);
+    try {
+      void entry.module.onSettingWindowCreated(view);
+      return true;
+    } catch (err) {
+      if (typeof console !== "undefined" && console.error) {
+        console.error("[Y7NT renderer] onSettingWindowCreated failed:", entry.slug, err);
+      }
+      return false;
+    }
+  }
+
+  function disconnectSettingsObserver() {
+    if (settingsObserver) {
+      settingsObserver.disconnect();
+      settingsObserver = null;
+    }
+  }
+
+  function tryMountSettings() {
+    if (typeof document === "undefined" || !isSettingsRoute()) return false;
+    var settingTab = document.querySelector(".setting-tab");
+    var existingNav = document.querySelector(".setting-tab .nav-bar");
+    var mainContent = document.querySelector(".setting-main .setting-main__content");
+    if (!settingTab || !existingNav || !mainContent) return false;
+
+    // Idempotent guard: never duplicate tabs on the same DOM container
+    if (settingTab.getAttribute("data-y7nt-settings-mounted") === "1") {
+      disconnectSettingsObserver();
+      return true;
+    }
+    settingTab.setAttribute("data-y7nt-settings-mounted", "1");
+    disconnectSettingsObserver();
+    injectPanelStyles();
+
+    var nativeView = document.querySelector(".setting-main .q-scroll-view:not(.y7nt-setting-view)");
+    var settingTitle = document.querySelector(".setting-main .setting-title");
+
+    var navBar = document.createElement("div");
+    navBar.classList.add("nav-bar", "liteloader", "y7nt-nav-bar");
+    var settingView = document.createElement("div");
+    settingView.classList.add("q-scroll-view", "scroll-view--show-scrollbar", "liteloader", "y7nt-setting-view");
+    settingView.style.display = "none";
+
+    settingTab.appendChild(navBar);
+    mainContent.appendChild(settingView);
+
+    mountedTabs.settingTab = settingTab;
+    mountedTabs.navBar = navBar;
+    mountedTabs.settingView = settingView;
+    mountedTabs.nativeView = nativeView;
+    mountedTabs.settingTitle = settingTitle;
+    mountedTabs.invokedSlugs = new Set();
+    mountedTabs.activeSlug = null;
+
+    // Delegate clicks on native QQ setting nav items to restore native view
+    settingTab.addEventListener("click", function (event) {
+      var target = event && event.target;
+      var navItem = target && typeof target.closest === "function" ? target.closest(".nav-item") : null;
+      if (!navItem) return;
+      var parent = navItem.parentElement;
+      var isY7ntTab = Boolean(
+        parent &&
+        parent.classList &&
+        (parent.classList.contains("y7nt-nav-bar") || parent.classList.contains("liteloader"))
+      );
+      if (isY7ntTab) return;
+      if (mountedTabs.nativeView && mountedTabs.nativeView.style) {
+        mountedTabs.nativeView.style.display = "block";
+      }
+      if (mountedTabs.settingView && mountedTabs.settingView.style) {
+        mountedTabs.settingView.style.display = "none";
+      }
+      var nameEl = navItem.querySelector ? navItem.querySelector(".name") : null;
+      if (nameEl) updateSettingTitleText(mountedTabs.settingTitle, nameEl.textContent || "");
+      var allItems = settingTab.querySelectorAll ? settingTab.querySelectorAll(".nav-item") : [];
+      for (var i = 0; i < allItems.length; i++) {
+        if (allItems[i].classList) allItems[i].classList.remove("nav-item-active");
+      }
+      if (navItem.classList) navItem.classList.add("nav-item-active");
+      mountedTabs.activeSlug = null;
+    });
+
+    // 1. Add Y7NT tab FIRST
+    var y7ntView = document.createElement("div");
+    y7ntView.classList.add("tab-view", "y7nt_config_view");
+    createNavItem("y7nt", "Y7NT", Y7NT_LOGO_SVG, "", y7ntView);
+    buildY7ntPanel(y7ntView);
+
+    // 2. Invoke onSettingWindowCreated for every already-loaded renderer plugin
+    registryEntries.forEach(function (entry) {
+      invokePluginSettingsTab(entry);
+    });
+    return true;
+  }
+
+  function ensureSettingsMounted() {
+    if (!isSettingsRoute()) {
+      disconnectSettingsObserver();
+      return;
+    }
+    if (tryMountSettings()) return;
+    if (settingsObserver || typeof MutationObserver !== "function" || typeof document === "undefined") {
+      return;
+    }
+    var target = document.documentElement || document.body;
+    if (!target) return;
+    settingsObserver = new MutationObserver(function () {
+      if (tryMountSettings()) {
+        disconnectSettingsObserver();
+      }
+    });
+    settingsObserver.observe(target, { childList: true, subtree: true });
+  }
+
+  function installRouteWatchers() {
+    if (routeWatchersInstalled) return;
+    routeWatchersInstalled = true;
+    var onRoute = function () {
+      ensureSettingsMounted();
+    };
+    if (typeof __root.addEventListener === "function") {
+      __root.addEventListener("hashchange", onRoute);
+      __root.addEventListener("popstate", onRoute);
+      __root.addEventListener("beforeunload", function () {
+        disconnectSettingsObserver();
+        if (typeof __root.removeEventListener === "function") {
+          __root.removeEventListener("hashchange", onRoute);
+          __root.removeEventListener("popstate", onRoute);
+        }
+      }, { once: true });
+    }
+    if (__root.navigation && typeof __root.navigation.addEventListener === "function") {
+      try {
+        __root.navigation.addEventListener("navigatesuccess", onRoute);
+      } catch (_e) {}
+    }
+    if (typeof document !== "undefined" && document.readyState === "loading" && typeof document.addEventListener === "function") {
+      document.addEventListener("DOMContentLoaded", onRoute, { once: true });
+    } else {
+      ensureSettingsMounted();
+    }
+  }
+
+  // Expose public registry for preload dynamic imports & tests
+  var rendererRegistry = {
+    register: function (entry) {
+      if (!entry || !entry.slug) return;
+      registryEntries.set(entry.slug, entry);
+      // Immediate late-invocation when plugin module finishes importing after DOM mount
+      if (mountedTabs.settingTab && mountedTabs.settingTab.getAttribute("data-y7nt-settings-mounted") === "1") {
+        invokePluginSettingsTab(entry);
+      }
+    },
+    list: function () {
+      return Array.from(registryEntries.values());
+    },
+    dispatchVueMount: dispatchVueMount,
+    dispatchVueUnmount: dispatchVueUnmount,
+    mountSettingsNow: ensureSettingsMounted,
+    getSettingsMountState: function () {
+      return {
+        mounted: Boolean(
+          mountedTabs.settingTab &&
+          mountedTabs.settingTab.getAttribute("data-y7nt-settings-mounted") === "1"
+        ),
+        observerActive: Boolean(settingsObserver),
+        invokedSlugs: Array.from(mountedTabs.invokedSlugs),
+        activeSlug: mountedTabs.activeSlug,
+      };
+    },
+    dispose: function () {
+      disconnectSettingsObserver();
+      registryEntries.clear();
+    },
+  };
+
+  Object.defineProperty(__root, "__y7ntRendererRegistry", {
+    value: Object.freeze(rendererRegistry),
+    enumerable: false,
+    configurable: true,
+    writable: false,
+  });
+
+  installRouteWatchers();
+})();`;
+}
