@@ -29,6 +29,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import { resolveProfile } from "@y7nt/core/boot";
 import {
   classifyManifestTier,
+  classifyPermissionTier,
   countActivePermissionGrants,
   evaluateManifestPermissions,
   getRequiredApprovalPermissions,
@@ -40,9 +41,11 @@ import {
 
 const SAFE_SLUG_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
 const SAFE_OFFICIAL_ID_RE = /^[a-z0-9][a-z0-9._-]{0,127}$/;
-const DEFAULT_OFFICIAL_REGISTRY_URL =
+export const DEFAULT_OFFICIAL_REGISTRY_URL =
   "https://raw.githubusercontent.com/psenY/Y7NT-Plugins/main/registry.json";
 const MAX_DOWNLOAD_BYTES = 64 * 1024 * 1024; // 64 MiB
+const SEMVER_RE =
+  /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
 const MAX_REDIRECTS = 5;
 const DOWNLOAD_TIMEOUT_MS = 30_000;
 const MAX_ZIP_ENTRIES = 5000;
@@ -161,6 +164,37 @@ export interface OfficialInstallOptions {
   fallbackMirrors?: readonly string[];
   registry?: string;
   allowInsecureHttp?: boolean;
+}
+
+export interface PluginUpdateOptions extends OfficialInstallOptions {
+  id?: string;
+  all?: boolean;
+}
+
+export interface PluginUpdateItem {
+  id: string;
+  name: string;
+  status: "updated" | "up-to-date" | "skipped-not-official" | "failed";
+  previousVersion: string;
+  targetVersion: string;
+  sha256?: string;
+  usedMirror?: string;
+  permissionTier?: PermissionTier;
+  addedPermissions: string[];
+  requiresReapproval: boolean;
+  escalationWarning?: string;
+  error?: string;
+}
+
+export interface PluginUpdateResult {
+  ok: boolean;
+  registryUrl: string;
+  usedMirror: string;
+  checkedCount: number;
+  updatedCount: number;
+  upToDateCount: number;
+  failedCount: number;
+  items: PluginUpdateItem[];
 }
 
 export interface PluginRemoveResult {
@@ -959,7 +993,7 @@ function buildPermissionReminder(
   };
 }
 
-async function fetchWithMirrorFallback(
+export async function fetchWithMirrorFallback(
   rawUrl: string,
   options: {
     mirror?: string;
@@ -998,6 +1032,362 @@ async function fetchWithMirrorFallback(
     }
   }
   throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
+}
+
+function compareSemverIdentifiers(a: string, b: string): number {
+  const aNum = /^\d+$/.test(a);
+  const bNum = /^\d+$/.test(b);
+  if (aNum && bNum) {
+    const diff = Number(a) - Number(b);
+    return diff === 0 ? 0 : diff < 0 ? -1 : 1;
+  }
+  if (aNum && !bNum) return -1;
+  if (!aNum && bNum) return 1;
+  return a === b ? 0 : a < b ? -1 : 1;
+}
+
+/**
+ * Compares two SemVer 2.0.0 version strings.
+ * Returns `-1` if `a < b`, `0` if equal, `1` if `a > b`, or `null` if invalid.
+ */
+export function compareSemver(a: string, b: string): -1 | 0 | 1 | null {
+  const ma = SEMVER_RE.exec(String(a ?? "").trim());
+  const mb = SEMVER_RE.exec(String(b ?? "").trim());
+  if (!ma || !mb) return null;
+
+  const numsA = [Number(ma[1]), Number(ma[2]), Number(ma[3])];
+  const numsB = [Number(mb[1]), Number(mb[2]), Number(mb[3])];
+  for (let i = 0; i < 3; i++) {
+    if (numsA[i]! < numsB[i]!) return -1;
+    if (numsA[i]! > numsB[i]!) return 1;
+  }
+
+  const preA = ma[4] ? ma[4].split(".") : [];
+  const preB = mb[4] ? mb[4].split(".") : [];
+  if (preA.length === 0 && preB.length === 0) return 0;
+  if (preA.length === 0) return 1;
+  if (preB.length === 0) return -1;
+
+  const len = Math.max(preA.length, preB.length);
+  for (let i = 0; i < len; i++) {
+    const ia = preA[i];
+    const ib = preB[i];
+    if (ia === undefined) return -1;
+    if (ib === undefined) return 1;
+    const cmp = compareSemverIdentifiers(ia, ib);
+    if (cmp !== 0) return cmp < 0 ? -1 : 1;
+  }
+  return 0;
+}
+
+function readManifestObject(manifestPath: string): Record<string, unknown> | undefined {
+  if (!existsSync(manifestPath)) return undefined;
+  try {
+    const parsed = JSON.parse(readFileSync(manifestPath, "utf8")) as unknown;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
+function maxPermissionTier(a: PermissionTier, b: PermissionTier): PermissionTier {
+  const rank = (t: PermissionTier): number =>
+    t === "kernel" ? 2 : t === "elevated" ? 1 : 0;
+  return rank(b) > rank(a) ? b : a;
+}
+
+function buildEscalationWarning(
+  id: string,
+  previousVersion: string,
+  targetVersion: string,
+  addedPermissions: readonly string[],
+): string {
+  let highestTier: PermissionTier = "elevated";
+  for (const perm of addedPermissions) {
+    highestTier = maxPermissionTier(highestTier, classifyPermissionTier(perm));
+  }
+  const tierLabel = highestTier === "kernel" ? "Tier 2 内核" : "Tier 1 扩展";
+  return `警告：插件 ${id} (${previousVersion} -> ${targetVersion}) 新增了 ${tierLabel} 权限（${addedPermissions.join(", ")}），需重新授权后方可生效。请运行：y7nt plugin grant ${id} --all`;
+}
+
+export async function updatePlugins(
+  options: PluginUpdateOptions = {},
+): Promise<PluginUpdateResult> {
+  const rawId = typeof options.id === "string" ? options.id.trim() : "";
+  const hasTargetId = rawId.length > 0;
+  const targetId = hasTargetId
+    ? rawId.startsWith("official/")
+      ? rawId.slice("official/".length)
+      : rawId
+    : undefined;
+
+  if (
+    targetId !== undefined &&
+    (!SAFE_OFFICIAL_ID_RE.test(targetId) ||
+      targetId.includes("..") ||
+      targetId.includes("/") ||
+      targetId.includes("\\"))
+  ) {
+    throw new Error(
+      `Invalid official plugin id "${rawId}". Expected <id> or official/<id> matching [a-z0-9][a-z0-9._-]{0,127}.`,
+    );
+  }
+
+  const profile = resolveProfile({
+    env: options.env ?? process.env,
+    overrideRoot: options.profile,
+  });
+
+  const installedList = listPlugins({ profile: profile.root, env: options.env });
+  const installedVnext = installedList.plugins.filter(
+    (p) => p.pluginFormat === "vnext" && p.valid,
+  );
+
+  let targets: PluginListEntry[];
+  if (targetId !== undefined) {
+    const match = installedList.plugins.find(
+      (p) => p.slug.toLowerCase() === targetId.toLowerCase(),
+    );
+    if (!match) {
+      throw new Error(`Plugin "${targetId}" is not installed in ${profile.plugins}`);
+    }
+    if (match.pluginFormat !== "vnext") {
+      throw new Error(
+        `Plugin "${match.slug}" is a legacy (${match.pluginFormat}) plugin; only vNext plugins can be updated from the official registry.`,
+      );
+    }
+    targets = [match];
+  } else {
+    targets = installedVnext;
+  }
+
+  const baseRegistryUrl = options.registry?.trim() || DEFAULT_OFFICIAL_REGISTRY_URL;
+  const { buffer: registryBuf, usedMirror: registryMirror } = await fetchWithMirrorFallback(
+    baseRegistryUrl,
+    {
+      mirror: options.mirror,
+      autoFallbackMirror: options.autoFallbackMirror,
+      fallbackMirrors: options.fallbackMirrors,
+      allowInsecureHttp: options.allowInsecureHttp,
+      maxBytes: 10 * 1024 * 1024,
+    },
+  );
+
+  let registryObj: { plugins?: unknown };
+  try {
+    registryObj = JSON.parse(registryBuf.toString("utf8")) as { plugins?: unknown };
+  } catch (err) {
+    throw new Error(
+      `Invalid official registry JSON: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  const rawEntries = Array.isArray(registryObj.plugins) ? registryObj.plugins : [];
+  const registryById = new Map<string, Record<string, unknown>>();
+  for (const rawItem of rawEntries) {
+    if (!rawItem || typeof rawItem !== "object" || Array.isArray(rawItem)) continue;
+    const item = rawItem as Record<string, unknown>;
+    if (typeof item.id === "string" && item.id.trim()) {
+      registryById.set(item.id.trim().toLowerCase(), item);
+    }
+  }
+
+  const items: PluginUpdateItem[] = [];
+  let updatedCount = 0;
+  let upToDateCount = 0;
+  let failedCount = 0;
+
+  for (const installed of targets) {
+    const entry = registryById.get(installed.slug.toLowerCase());
+    if (!entry) {
+      if (targetId !== undefined) {
+        throw new Error(
+          `Official plugin "${installed.slug}" not found in registry ${baseRegistryUrl}`,
+        );
+      }
+      items.push({
+        id: installed.slug,
+        name: installed.name,
+        status: "skipped-not-official",
+        previousVersion: installed.version,
+        targetVersion: installed.version,
+        addedPermissions: [],
+        requiresReapproval: false,
+      });
+      continue;
+    }
+
+    const latestVersion =
+      typeof entry.version === "string" && entry.version.trim()
+        ? entry.version.trim()
+        : installed.version;
+    const cmp = compareSemver(installed.version, latestVersion);
+    const isUpToDate =
+      cmp !== null ? cmp >= 0 : installed.version.trim() === latestVersion.trim();
+
+    if (isUpToDate) {
+      upToDateCount += 1;
+      items.push({
+        id: installed.slug,
+        name: installed.name,
+        status: "up-to-date",
+        previousVersion: installed.version,
+        targetVersion: latestVersion,
+        usedMirror: registryMirror,
+        permissionTier: installed.permissionTier,
+        addedPermissions: [],
+        requiresReapproval: false,
+      });
+      continue;
+    }
+
+    try {
+      const expectedSha256 =
+        typeof entry.sha256 === "string" ? entry.sha256.trim().toLowerCase() : "";
+      if (!/^[a-f0-9]{64}$/.test(expectedSha256)) {
+        throw new Error(
+          `Official plugin "${installed.slug}" is missing a valid SHA-256 digest (fail-closed)`,
+        );
+      }
+      const rawZipUrl = typeof entry.zipUrl === "string" ? entry.zipUrl.trim() : "";
+      if (!rawZipUrl) {
+        throw new Error(`Official plugin "${installed.slug}" is missing zipUrl in registry`);
+      }
+
+      const { buffer: zipBuf, usedMirror } = await fetchWithMirrorFallback(rawZipUrl, {
+        mirror: options.mirror,
+        autoFallbackMirror: options.autoFallbackMirror,
+        fallbackMirrors: options.fallbackMirrors,
+        allowInsecureHttp: options.allowInsecureHttp,
+        maxBytes: MAX_DOWNLOAD_BYTES,
+      });
+
+      // Strict SHA-256 verification outside mirror fallback: fail closed immediately.
+      const actualSha256 = createHash("sha256").update(zipBuf).digest("hex");
+      if (actualSha256 !== expectedSha256) {
+        throw new Error(
+          `SHA-256 verification failed for "${installed.slug}": expected ${expectedSha256}, got ${actualSha256}`,
+        );
+      }
+
+      const prevManifest = readManifestObject(join(installed.dir, "manifest.json"));
+      const previousRequired = new Set<string>(
+        prevManifest ? getRequiredApprovalPermissions(prevManifest) : [],
+      );
+
+      let tempZipPath: string | undefined;
+      let installRes: PluginInstallResult;
+      try {
+        mkdirSync(profile.cache, { recursive: true });
+        tempZipPath = join(
+          profile.cache,
+          `cli-update-${installed.slug}-${process.pid}-${randomBytes(6).toString("hex")}.zip`,
+        );
+        writeFileSync(tempZipPath, zipBuf);
+        installRes = installPlugin(tempZipPath, {
+          profile: profile.root,
+          env: options.env,
+        });
+      } finally {
+        if (tempZipPath && existsSync(tempZipPath)) {
+          rmSync(tempZipPath, { force: true });
+        }
+      }
+
+      const nextManifest = readManifestObject(join(installRes.destDir, "manifest.json"));
+      const nextRequired = nextManifest ? getRequiredApprovalPermissions(nextManifest) : [];
+      const addedPermissions = nextRequired.filter((p) => !previousRequired.has(p));
+      const requiresReapproval = addedPermissions.length > 0;
+      const escalationWarning = requiresReapproval
+        ? buildEscalationWarning(
+            installed.slug,
+            installed.version,
+            installRes.version,
+            addedPermissions,
+          )
+        : undefined;
+
+      updatedCount += 1;
+      items.push({
+        id: installed.slug,
+        name: installRes.name,
+        status: "updated",
+        previousVersion: installed.version,
+        targetVersion: installRes.version,
+        sha256: actualSha256,
+        usedMirror,
+        permissionTier: installRes.permissionTier,
+        addedPermissions,
+        requiresReapproval,
+        ...(escalationWarning ? { escalationWarning } : {}),
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (targetId !== undefined) {
+        throw err instanceof Error ? err : new Error(msg);
+      }
+      failedCount += 1;
+      items.push({
+        id: installed.slug,
+        name: installed.name,
+        status: "failed",
+        previousVersion: installed.version,
+        targetVersion: latestVersion,
+        addedPermissions: [],
+        requiresReapproval: false,
+        error: msg,
+      });
+    }
+  }
+
+  return {
+    ok: failedCount === 0,
+    registryUrl: baseRegistryUrl,
+    usedMirror: registryMirror,
+    checkedCount: targets.length,
+    updatedCount,
+    upToDateCount,
+    failedCount,
+    items,
+  };
+}
+
+export function formatPluginUpdateResult(result: PluginUpdateResult): string {
+  const lines = [
+    `Y7NT Plugin Update (mirror: ${result.usedMirror})`,
+    `Checked : ${result.checkedCount} | Updated: ${result.updatedCount} | Up-to-date: ${result.upToDateCount}` +
+      (result.failedCount > 0 ? ` | Failed: ${result.failedCount}` : ""),
+  ];
+  if (result.items.length === 0) {
+    lines.push("All installed vNext plugins are already up to date (0 vNext plugins found).");
+    return lines.join("\n");
+  }
+  if (result.updatedCount === 0 && result.failedCount === 0) {
+    lines.push("All checked plugins are already up to date.");
+  }
+  for (const item of result.items) {
+    if (item.status === "updated") {
+      lines.push(
+        `  - [updated] ${item.id} (${item.name}): ${item.previousVersion} -> ${item.targetVersion}` +
+          (item.usedMirror ? ` [mirror: ${item.usedMirror}]` : "") +
+          (item.sha256 ? ` (sha256 verified)` : ""),
+      );
+      if (item.requiresReapproval && item.escalationWarning) {
+        lines.push(`      ! ${item.escalationWarning}`);
+      }
+    } else if (item.status === "up-to-date") {
+      lines.push(`  - [up-to-date] ${item.id} v${item.previousVersion} (already up to date)`);
+    } else if (item.status === "skipped-not-official") {
+      lines.push(`  - [skipped] ${item.id} v${item.previousVersion} (not in official registry)`);
+    } else {
+      lines.push(
+        `  - [failed] ${item.id} (${item.previousVersion} -> ${item.targetVersion}): ${item.error ?? "unknown error"}`,
+      );
+    }
+  }
+  return lines.join("\n");
 }
 
 export async function installOfficialPlugin(

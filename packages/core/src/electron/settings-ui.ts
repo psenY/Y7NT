@@ -38,7 +38,7 @@ import {
 } from "./settings-ui-styles";
 import { compactSettingsUiSource } from "./settings-ui-compact";
 
-export const Y7NT_UI_VERSION = "0.10.1";
+export const Y7NT_UI_VERSION = "0.10.2";
 
 export const SETTING_ELEMENT_TAGS = [
   "setting-section",
@@ -63,7 +63,7 @@ let _cachedSettingsUiSource: string | null = null;
  * Returns a self-contained ES2020 IIFE script safe for execution in the
  * Electron renderer main world. Registers all 12 `setting-*` custom elements,
  * installs `globalThis.__y7ntRendererRegistry` + the leak-free Vue component
- * hook proxy, and mounts the 3-page Y7NT v0.10.1 Settings UI (`Y7NT 信息`,
+ * hook proxy, and mounts the 3-page Y7NT v0.10.2 Settings UI (`Y7NT 信息`,
  * `插件管理`, and `插件商店`) on both `#/setting` and `/setting/settings/*` routes.
  */
 export function serializeSettingsUiSource(): string {
@@ -592,7 +592,7 @@ export function serializeSettingsUiSource(): string {
           '</span></div><div class="body"><slot></slot></div></div>';
       }
       getStyles() {
-        return ":host{display:none}:host([is-active]){display:flex;justify-content:center;align-items:center;position:fixed;inset:0;z-index:5000}.modal{position:fixed;inset:0;background-color:rgba(0,0,0,.48)}.main{position:relative;display:flex;flex-direction:column;width:min(460px,90vw);max-height:85vh;background-color:var(--bg_top_light,#fff);color:var(--text_primary,#1f1f1f);border:1px solid var(--border_secondary,rgba(127,127,127,.22));border-radius:10px;box-shadow:var(--shadow_bg_middle_primary,0 12px 36px rgba(0,0,0,.24));overflow:hidden;z-index:1}.header{position:relative;flex-shrink:0;height:36px;display:flex;align-items:center;justify-content:center;background-color:var(--bg_bottom_standard,rgba(127,127,127,.06));border-bottom:1px solid var(--border_secondary,rgba(127,127,127,.16))}.title{font-size:13px;font-weight:600}.close{position:absolute;right:10px;top:50%;width:18px;height:18px;display:inline-flex;align-items:center;justify-content:center;color:var(--icon_primary,currentColor);transform:translateY(-50%);cursor:pointer;border-radius:4px}.close:hover{background-color:var(--overlay_hover,rgba(127,127,127,.14))}.close svg{width:14px;height:14px}.body{flex:1;padding:16px 20px;overflow-y:auto}";
+        return ":host{display:none;--b:var(--brand_standard,#09f);--s:var(--bg_bottom_standard,var(--fill_light_primary,#ffffff));--si:var(--fill_light_primary,#f3f4f6);--bd:var(--border_secondary,#d0d5dd);--bds:var(--border_dark,#b8c0cc);--i:var(--text_primary,#1a1d21);--i2:var(--text_secondary,#5c6470);--dg:#dc2626;--dgb:rgba(220,38,38,.36);--wa:#b45309;--wab:rgba(180,83,9,.36);--t-bg:var(--bg_bottom_standard,#ffffff);--t-fg:var(--text_primary,#1a1d21)}:host-context([q-theme=\\"dark\\"]),:host-context([data-theme=\\"dark\\"]),:host(.y7nt-theme-dark){--s:#23262b;--si:#2c3037;--bd:#3a404a;--bds:#4c5461;--i:#eef1f5;--i2:#a5adb8;--dg:#f87171;--dgb:rgba(248,113,113,.42);--wa:#fbbf24;--wab:rgba(251,191,36,.42);--t-bg:#23262b;--t-fg:#eef1f5}@media (prefers-color-scheme:dark){:host(:not(.y7nt-theme-light)){--s:#23262b;--si:#2c3037;--bd:#3a404a;--bds:#4c5461;--i:#eef1f5;--i2:#a5adb8;--dg:#f87171;--dgb:rgba(248,113,113,.42);--wa:#fbbf24;--wab:rgba(251,191,36,.42);--t-bg:#23262b;--t-fg:#eef1f5}}:host([is-active]){display:flex;justify-content:center;align-items:center;position:fixed;inset:0;z-index:5000}.modal{position:fixed;inset:0;background-color:rgba(0,0,0,.48)}.main{position:relative;display:flex;flex-direction:column;width:min(460px,90vw);max-height:85vh;background-color:var(--t-bg,var(--s,#ffffff));color:var(--t-fg,var(--i,#1a1d21));border:1px solid var(--bds);border-radius:10px;box-shadow:var(--shadow_bg_middle_primary,0 12px 36px rgba(0,0,0,.28));overflow:hidden;z-index:1}.header{position:relative;flex-shrink:0;height:36px;display:flex;align-items:center;justify-content:center;background-color:var(--si);color:var(--t-fg,var(--i));border-bottom:1px solid var(--bd)}.title{font-size:13px;font-weight:600}.close{position:absolute;right:10px;top:50%;width:18px;height:18px;display:inline-flex;align-items:center;justify-content:center;color:var(--icon_primary,currentColor);transform:translateY(-50%);cursor:pointer;border-radius:4px}.close:hover{background-color:var(--overlay_hover,rgba(127,127,127,.14))}.close svg{width:14px;height:14px}.body{flex:1;padding:16px 20px;overflow-y:auto;background-color:var(--t-bg,var(--s,#ffffff));color:var(--t-fg,var(--i,#1a1d21))}";
       }
       update() {
         var titleText = this.getTitle() || "";
@@ -600,6 +600,9 @@ export function serializeSettingsUiSource(): string {
         if (titleEl) titleEl.textContent = titleText;
         if (titleText) this.setAttribute("aria-label", titleText);
         var isActive = this.getActive();
+        if (isActive && typeof syncThemeTokens === "function") {
+          syncThemeTokens(this);
+        }
         if (isActive && !this._wasActive) {
           this._prevFocus = (typeof document !== "undefined" && document.activeElement) || null;
           var closeBtn = this.shadowRoot && this.shadowRoot.querySelector(".close");
@@ -898,7 +901,7 @@ export function serializeSettingsUiSource(): string {
   }
 
   // -------------------------------------------------------------------------
-  // 3. Y7NT v0.10.1 Settings UI (3-page: Y7NT 信息 + 插件管理 + 插件商店)
+  // 3. Y7NT v0.10.2 Settings UI (3-page: Y7NT 信息 + 插件管理 + 插件商店)
   // -------------------------------------------------------------------------
 
   var PERM_INFO = {
@@ -941,6 +944,31 @@ export function serializeSettingsUiSource(): string {
     var norm = p.endsWith("/") ? p : p + "/";
     for (var i = 1; i < 4; i++) if (norm === PRESET_DEFS[i][2]) return PRESET_DEFS[i][0];
     return "custom";
+  }
+
+  function compareSemver(a, b) {
+    var parse = function (raw) {
+      var s = String(raw || "0.0.0").trim().replace(/^[vV]/, "").split("+")[0];
+      var dash = s.indexOf("-");
+      var core = (dash >= 0 ? s.slice(0, dash) : s).split(".").map(function (n) {
+        var v = parseInt(n, 10);
+        return Number.isFinite(v) ? v : 0;
+      });
+      var pre = dash >= 0 ? s.slice(dash + 1) : "";
+      return { core: core, pre: pre };
+    };
+    var pa = parse(a);
+    var pb = parse(b);
+    var maxLen = Math.max(pa.core.length, pb.core.length, 3);
+    for (var i = 0; i < maxLen; i++) {
+      var av = pa.core[i] || 0;
+      var bv = pb.core[i] || 0;
+      if (av !== bv) return av > bv ? 1 : -1;
+    }
+    if (!pa.pre && pb.pre) return 1;
+    if (pa.pre && !pb.pre) return -1;
+    if (pa.pre && pb.pre && pa.pre !== pb.pre) return pa.pre > pb.pre ? 1 : -1;
+    return 0;
   }
 
   function tierLabel(tier) {
@@ -1223,6 +1251,198 @@ export function serializeSettingsUiSource(): string {
     }
   }
 
+  var _toastStackEl = null;
+  var _activeToasts = [];
+  var THEME_TOKEN_KEYS = ["--s", "--si", "--i", "--i2", "--bd", "--bds", "--dg", "--dgb", "--wa", "--wab", "--ok", "--b", "--bi"];
+
+  function isOpaqueColor(v) {
+    if (!v) return false;
+    var s = String(v).trim().toLowerCase();
+    if (!s || s === "transparent" || s === "initial" || s === "inherit") return false;
+    return s.indexOf("rgba(") !== 0 && s.indexOf("hsla(") !== 0;
+  }
+
+  function detectDarkTheme(hintEl) {
+    var nodes = [hintEl, mountedTabs.settingView, mountedTabs.settingTab];
+    if (typeof document !== "undefined") nodes.push(document.body, document.documentElement);
+    for (var i = 0; i < nodes.length; i++) {
+      var n = nodes[i];
+      while (n && n.nodeType === 1) {
+        var qt = typeof n.getAttribute === "function" ? (n.getAttribute("q-theme") || n.getAttribute("data-theme") || "") : "";
+        if (qt === "dark") return true;
+        if (qt === "light") return false;
+        if (n.classList && typeof n.classList.contains === "function") {
+          if (n.classList.contains("y7nt-theme-dark") || n.classList.contains("dark")) return true;
+          if (n.classList.contains("y7nt-theme-light") || n.classList.contains("light")) return false;
+        }
+        n = n.parentElement;
+      }
+    }
+    if (typeof __root.matchMedia === "function") {
+      try {
+        var mq = __root.matchMedia("(prefers-color-scheme: dark)");
+        if (mq && typeof mq.matches === "boolean") return mq.matches;
+      } catch (_e) {}
+    }
+    return null;
+  }
+
+  function syncThemeTokens(targetEl, sourceHint) {
+    if (!targetEl) return;
+    var panel = sourceHint
+      || (mountedTabs.settingView && mountedTabs.settingView.querySelector && mountedTabs.settingView.querySelector(".y7nt-panel"))
+      || (typeof document !== "undefined" && document.querySelector && document.querySelector(".y7nt-panel"))
+      || null;
+    var dark = detectDarkTheme(panel);
+    if (targetEl.classList && typeof targetEl.classList.toggle === "function") {
+      targetEl.classList.toggle("y7nt-theme-dark", dark === true);
+      targetEl.classList.toggle("y7nt-theme-light", dark === false);
+    }
+    var style = targetEl.style;
+    if (!style || typeof style.setProperty !== "function") return;
+    var cs = null;
+    if (panel && typeof getComputedStyle === "function") {
+      try { cs = getComputedStyle(panel); } catch (_e) { cs = null; }
+    }
+    var solidBg = "";
+    if (cs && typeof cs.getPropertyValue === "function") {
+      var nativeBg = (cs.getPropertyValue("--bg_bottom_standard") || cs.getPropertyValue("--bg_top_light") || "").trim();
+      solidBg = isOpaqueColor(nativeBg) ? nativeBg : (dark === true ? "#23262b" : (dark === false ? "#ffffff" : ""));
+      for (var i = 0; i < THEME_TOKEN_KEYS.length; i++) {
+        var k = THEME_TOKEN_KEYS[i];
+        var v = (cs.getPropertyValue(k) || "").trim();
+        if (k === "--s" && !isOpaqueColor(v)) v = solidBg;
+        if (v) style.setProperty(k, v);
+      }
+      var nativeFg = (cs.getPropertyValue("--text_primary") || cs.getPropertyValue("--i") || "").trim();
+      var nativeBd = (cs.getPropertyValue("--border_dark") || cs.getPropertyValue("--bds") || cs.getPropertyValue("--border_secondary") || "").trim();
+      if (solidBg) style.setProperty("--t-bg", solidBg);
+      if (nativeFg) style.setProperty("--t-fg", nativeFg);
+      if (nativeBd) style.setProperty("--t-bd", nativeBd);
+    } else if (dark === true) {
+      style.setProperty("--t-bg", "#23262b");
+      style.setProperty("--t-fg", "#eef1f5");
+      style.setProperty("--t-bd", "#3c424c");
+    } else if (dark === false) {
+      style.setProperty("--t-bg", "#ffffff");
+      style.setProperty("--t-fg", "#1a1d21");
+      style.setProperty("--t-bd", "#d0d5dd");
+    }
+  }
+
+  function ensureToastStack() {
+    if (typeof document === "undefined" || typeof document.createElement !== "function") return null;
+    if (_toastStackEl && _toastStackEl.isConnected !== false) {
+      syncThemeTokens(_toastStackEl);
+      return _toastStackEl;
+    }
+    var existing = document.querySelector ? document.querySelector(".y7nt-toast-stack") : null;
+    if (existing) {
+      _toastStackEl = existing;
+      syncThemeTokens(_toastStackEl);
+      return _toastStackEl;
+    }
+    var host = (document.body && typeof document.body.appendChild === "function" && document.body)
+      || (mountedTabs.settingView && typeof mountedTabs.settingView.appendChild === "function" && mountedTabs.settingView)
+      || (mountedTabs.settingTab && typeof mountedTabs.settingTab.appendChild === "function" && mountedTabs.settingTab)
+      || null;
+    if (!host) return null;
+    var stack = el("div", "y7nt-toast-stack");
+    sa(stack, "aria-live", "polite");
+    ap(host, stack);
+    _toastStackEl = stack;
+    syncThemeTokens(_toastStackEl);
+    return stack;
+  }
+
+  function removeToastNow(rec) {
+    if (!rec || rec.removed) return;
+    rec.removed = true;
+    if (rec.timer !== null && typeof clearTimeout === "function") {
+      clearTimeout(rec.timer);
+      rec.timer = null;
+    }
+    if (rec.leaveTimer !== null && typeof clearTimeout === "function") {
+      clearTimeout(rec.leaveTimer);
+      rec.leaveTimer = null;
+    }
+    var idx = _activeToasts.indexOf(rec);
+    if (idx >= 0) _activeToasts.splice(idx, 1);
+    if (rec.el && typeof rec.el.remove === "function") {
+      rec.el.remove();
+    } else if (rec.el && rec.el.parentElement && typeof rec.el.parentElement.removeChild === "function") {
+      rec.el.parentElement.removeChild(rec.el);
+    }
+  }
+
+  function dismissToast(rec, immediate) {
+    if (!rec || rec.removed) return;
+    if (rec.timer !== null && typeof clearTimeout === "function") {
+      clearTimeout(rec.timer);
+      rec.timer = null;
+    }
+    if (immediate) {
+      removeToastNow(rec);
+      return;
+    }
+    if (rec.el && rec.el.classList) rec.el.classList.add("is-leaving");
+    if (typeof setTimeout === "function") {
+      rec.leaveTimer = setTimeout(function () { removeToastNow(rec); }, 180);
+    } else {
+      removeToastNow(rec);
+    }
+  }
+
+  function showToast(kind, message, opts) {
+    var msg = message == null ? "" : String(message).trim();
+    if (!msg) return null;
+    var stack = ensureToastStack();
+    if (!stack) return null;
+    var tone = kind === "ok" || kind === "warn" || kind === "danger" ? kind : "info";
+    var duration = (opts && typeof opts.durationMs === "number" && opts.durationMs > 0) ? opts.durationMs : 3800;
+
+    while (_activeToasts.length >= 3) {
+      dismissToast(_activeToasts[0], true);
+    }
+
+    var iconSvg = tone === "ok" ? CHECK_SVG : (tone === "warn" || tone === "danger" ? WARNING_SVG : INFO_SVG);
+    var node = el("div", "y7nt-toast y7nt-toast-" + tone);
+    sa(node, "role", "status");
+    sa(node, "aria-live", "polite");
+    ap(node, svgSpan("", iconSvg), el("span", "", msg));
+
+    var rec = {
+      el: node,
+      timer: null,
+      leaveTimer: null,
+      remaining: duration,
+      startedAt: 0,
+      removed: false,
+    };
+
+    var startTimer = function () {
+      if (rec.removed || typeof setTimeout !== "function") return;
+      rec.startedAt = Date.now();
+      rec.timer = setTimeout(function () { dismissToast(rec, false); }, rec.remaining);
+    };
+
+    var pauseTimer = function () {
+      if (rec.removed || rec.timer === null) return;
+      if (typeof clearTimeout === "function") clearTimeout(rec.timer);
+      rec.timer = null;
+      rec.remaining = Math.max(200, rec.remaining - (Date.now() - rec.startedAt));
+    };
+
+    on(node, "mouseenter", pauseTimer);
+    on(node, "mouseleave", startTimer);
+    on(node, "click", function () { dismissToast(rec, false); });
+
+    _activeToasts.push(rec);
+    ap(stack, node);
+    startTimer();
+    return node;
+  }
+
   function createY7ntController() {
     var listeners = [];
     var approvalHandler = null;
@@ -1230,10 +1450,9 @@ export function serializeSettingsUiSource(): string {
       state: null,
       perf: null,
       plugins: [],
+      sessionInstalled: new Map(),
       pendingRestartSlugs: new Set(),
       restartMsg: "",
-      noticeMsg: "",
-      noticeTone: "info",
       errorMsg: "",
       marketEntries: [],
       marketUpdates: [],
@@ -1245,6 +1464,7 @@ export function serializeSettingsUiSource(): string {
       },
       marketActiveMirror: "",
       marketFallbackUsed: false,
+      marketLastSyncedAt: "",
       marketLoaded: false,
       marketError: "",
       marketLoading: false,
@@ -1270,9 +1490,16 @@ export function serializeSettingsUiSource(): string {
     }
 
     function showNotice(msg, tone) {
-      store.noticeMsg = msg || "";
-      store.noticeTone = tone === "danger" ? "danger" : "info";
-      notify();
+      if (!msg) return;
+      var kind = tone === "danger" ? "danger" : (tone === "warn" ? "warn" : (tone === "ok" ? "ok" : "info"));
+      showToast(kind, msg);
+    }
+
+    function findPluginIndex(slug) {
+      for (var i = 0; i < store.plugins.length; i++) {
+        if (store.plugins[i] && store.plugins[i].slug === slug) return i;
+      }
+      return -1;
     }
 
     function refreshState() {
@@ -1304,7 +1531,7 @@ export function serializeSettingsUiSource(): string {
           }
         }
       }).catch(function (err) {
-        showNotice("读取状态失败: " + (err && err.message ? err.message : String(err)), "danger");
+        showToast("danger", "读取状态失败: " + (err && err.message ? err.message : String(err)));
       });
     }
 
@@ -1312,24 +1539,25 @@ export function serializeSettingsUiSource(): string {
       var api = __root.y7nt && __root.y7nt.settings;
       if (!api || typeof api.updateConfig !== "function") {
         safeToggleAttr(switchEl, ACT, prevActive);
-        showNotice("当前环境不支持在线修改配置（updateConfig 不可用）", "danger");
+        showToast("danger", "当前环境不支持在线修改配置（updateConfig 不可用）");
         return;
       }
       Promise.resolve(api.updateConfig(patch)).then(function (res) {
         if (res && res.ok === false) {
           safeToggleAttr(switchEl, ACT, prevActive);
-          showNotice("保存失败: " + (res.error || "未知错误"), "danger");
+          showToast("danger", "保存失败: " + (res.error || "未知错误"));
           return;
         }
         if (restartHint || (res && res.restartRequired)) {
           showRestartBanner("策略已保存，重启 QQ 后生效");
+          showToast("warn", "策略已保存，重启 QQ 后生效");
         } else {
-          showNotice("策略已保存并生效", "info");
+          showToast("ok", "策略已保存并生效");
         }
         void refreshState();
       }).catch(function (err) {
         safeToggleAttr(switchEl, ACT, prevActive);
-        showNotice("保存失败: " + (err && err.message ? err.message : String(err)), "danger");
+        showToast("danger", "保存失败: " + (err && err.message ? err.message : String(err)));
       });
     }
 
@@ -1342,14 +1570,18 @@ export function serializeSettingsUiSource(): string {
       Promise.resolve(api.togglePlugin(plugin.slug, nextEnabled)).then(function (res) {
         if (res && res.ok) {
           store.pendingRestartSlugs.add(plugin.slug);
-          showRestartBanner((nextEnabled ? "已启用 " : "已禁用 ") + (plugin.name || plugin.slug) + "，重启 QQ 后生效");
+          var msg = (nextEnabled ? "已启用 " : "已禁用 ") + (plugin.name || plugin.slug) + "，重启 QQ 后生效";
+          showRestartBanner(msg);
+          showToast("ok", msg);
         } else {
           plugin.disabled = prevDisabled;
-          showNotice("切换失败: " + ((res && res.error) || "未知错误"), "danger");
+          notify();
+          showToast("danger", "切换失败: " + ((res && res.error) || "未知错误"));
         }
       }).catch(function (err) {
         plugin.disabled = prevDisabled;
-        showNotice("切换失败: " + (err && err.message ? err.message : String(err)), "danger");
+        notify();
+        showToast("danger", "切换失败: " + (err && err.message ? err.message : String(err)));
       });
     }
 
@@ -1361,19 +1593,27 @@ export function serializeSettingsUiSource(): string {
         (bridge && bridge.webUtils && typeof bridge.webUtils.getPathForFile === "function" && bridge.webUtils.getPathForFile);
       var filePath = pathGetter ? pathGetter(file) : "";
       if (!filePath) {
-        showNotice("无法解析文件路径（需要 Electron webUtils.getPathForFile）", "danger");
+        showToast("danger", "无法解析文件路径（需要 Electron webUtils.getPathForFile）");
         return;
       }
       if (!bridge || !bridge.settings || typeof bridge.settings.installPlugin !== "function") return;
       Promise.resolve(bridge.settings.installPlugin(filePath)).then(function (res) {
         if (res && res.ok) {
-          if (res.slug) store.pendingRestartSlugs.add(res.slug);
-          showRestartBanner("已安装 " + (res.name || res.slug) + "，重启 QQ 后生效");
+          if (res.slug) {
+            store.pendingRestartSlugs.add(res.slug);
+            store.sessionInstalled.set(res.slug, {
+              version: res.version || "0.0.0",
+              needsApproval: Boolean(res.requiresApproval),
+            });
+          }
+          var msg = "已安装 " + (res.name || res.slug) + "，重启 QQ 后生效";
+          showRestartBanner(msg);
+          showToast("ok", msg);
           void refreshState().then(function () {
             maybePromptApprovalAfterInstall(res);
           });
         } else {
-          showNotice("安装失败: " + ((res && res.error) || "无效插件包"), "danger");
+          showToast("danger", "安装失败: " + ((res && res.error) || "无效插件包"));
         }
       }).catch(function (err) {
         fail("安装失败", err);
@@ -1382,11 +1622,8 @@ export function serializeSettingsUiSource(): string {
 
     function maybePromptApprovalAfterInstall(res) {
       if (!res || !res.slug) return;
-      var installed = null;
-      for (var i = 0; i < store.plugins.length; i++) {
-        var p = store.plugins[i];
-        if (p && p.slug === res.slug) { installed = p; break; }
-      }
+      var idx = findPluginIndex(res.slug);
+      var installed = idx >= 0 ? store.plugins[idx] : null;
       var perms =
         (installed && isA(installed.missingPermissions) && installed.missingPermissions.length > 0 && installed.missingPermissions) ||
         (installed && isA(installed.requestedPermissions) && installed.requestedPermissions) ||
@@ -1410,11 +1647,30 @@ export function serializeSettingsUiSource(): string {
       return invokeBridge("settings", "grantPermissions", "y7nt:settings:grantPermissions", id, permissions, version).then(function (res) {
         if (res && res.ok) {
           store.pendingRestartSlugs.add(id);
-          if (res.requiresRestart) showRestartBanner("已授权 " + id + "，重启 QQ 后生效");
-          else showNotice("已授权 " + id, "info");
+          var prevSess = store.sessionInstalled.get(id);
+          store.sessionInstalled.set(id, {
+            version: version || (prevSess && prevSess.version) || "0.0.0",
+            needsApproval: false,
+          });
+          var idx = findPluginIndex(id);
+          if (idx >= 0) {
+            store.plugins[idx] = Object.assign({}, store.plugins[idx], {
+              permissionStatus: "approved",
+              missingPermissions: [],
+              addedPermissions: [],
+              pendingRestart: true,
+            });
+          }
+          if (res.requiresRestart) {
+            showRestartBanner("已授权 " + id + "，重启 QQ 后生效");
+            showToast("ok", "已授权 " + id + "，重启 QQ 后生效");
+          } else {
+            showToast("ok", "已授权 " + id);
+          }
+          notify();
           void refreshState();
         } else {
-          showNotice("授权失败: " + ((res && res.error) || "未知错误"), "danger");
+          showToast("danger", "授权失败: " + ((res && res.error) || "未知错误"));
         }
         return res;
       }).catch(function (err) {
@@ -1427,11 +1683,26 @@ export function serializeSettingsUiSource(): string {
       return invokeBridge("settings", "revokePermissions", "y7nt:settings:revokePermissions", id, permissions).then(function (res) {
         if (res && res.ok) {
           store.pendingRestartSlugs.add(id);
-          if (res.requiresRestart) showRestartBanner("已撤销 " + id + " 权限，重启 QQ 后生效");
-          else showNotice("已撤销 " + id + " 权限", "info");
+          store.sessionInstalled.delete(id);
+          var idx = findPluginIndex(id);
+          if (idx >= 0) {
+            var cur = store.plugins[idx];
+            var hasReq = isA(cur.requestedPermissions) && cur.requestedPermissions.length > 0;
+            store.plugins[idx] = Object.assign({}, cur, {
+              permissionStatus: hasReq ? "pending-approval" : cur.permissionStatus,
+              pendingRestart: true,
+            });
+          }
+          if (res.requiresRestart) {
+            showRestartBanner("已撤销 " + id + " 权限，重启 QQ 后生效");
+            showToast("info", "已撤销 " + id + " 权限，重启 QQ 后生效");
+          } else {
+            showToast("info", "已撤销 " + id + " 权限");
+          }
+          notify();
           void refreshState();
         } else {
-          showNotice("撤销失败: " + ((res && res.error) || "未知错误"), "danger");
+          showToast("danger", "撤销失败: " + ((res && res.error) || "未知错误"));
         }
         return res;
       }).catch(function (err) {
@@ -1444,9 +1715,10 @@ export function serializeSettingsUiSource(): string {
       return invokeBridge("settings", "disableConflicts", "y7nt:settings:disableConflicts", vnextId).then(function (res) {
         if (res && res.ok) {
           showRestartBanner("已停用与 " + vnextId + " 冲突的旧插件，重启 QQ 后生效");
+          showToast("ok", "已停用冲突旧插件，重启 QQ 后生效");
           void refreshState();
         } else {
-          showNotice("停用冲突插件失败: " + ((res && res.error) || "未知错误"), "danger");
+          showToast("danger", "停用冲突插件失败: " + ((res && res.error) || "未知错误"));
         }
         return res;
       }).catch(function (err) {
@@ -1458,10 +1730,10 @@ export function serializeSettingsUiSource(): string {
     function setPluginConfig(id, key, value) {
       return invokeBridge("settings", "setPluginConfig", "y7nt:settings:setPluginConfig", id, key, value).then(function (res) {
         if (res && res.ok === false) {
-          showNotice("保存配置失败: " + (res.error || "未知错误"), "danger");
+          showToast("danger", "保存配置失败: " + (res.error || "未知错误"));
           return res;
         }
-        showNotice("已保存 " + id + " 配置: " + key, "info");
+        showToast("ok", "配置已保存（" + id + "." + key + "）");
         void refreshState();
         return res;
       }).catch(function (err) {
@@ -1481,17 +1753,24 @@ export function serializeSettingsUiSource(): string {
         if (!res || res.ok === false) {
           store.marketError = (res && res.error) || "market-unavailable";
           store.marketEntries = [];
+          if (forceRefresh) showToast("danger", "刷新失败: " + store.marketError);
         } else {
           store.marketEntries = isA(res.entries) ? res.entries : (isA(res.plugins) ? res.plugins : (isA(res) ? res : []));
           var om = res.official || {};
           store.marketActiveMirror = res.usedMirror || om.usedMirror || "";
           store.marketFallbackUsed = Boolean(res.fallbackUsed || om.fallbackUsed);
+          var d = new Date();
+          var hh = String(d.getHours()).padStart(2, "0");
+          var mm = String(d.getMinutes()).padStart(2, "0");
+          store.marketLastSyncedAt = hh + ":" + mm;
           store.marketLoaded = true;
+          if (forceRefresh) showToast("ok", "刷新完成（共 " + store.marketEntries.length + " 项）");
         }
         notify();
       }).catch(function (err) {
         store.marketLoading = false;
         store.marketError = err && err.message ? err.message : String(err);
+        if (forceRefresh) showToast("danger", "刷新失败: " + store.marketError);
         notify();
       });
     }
@@ -1520,13 +1799,13 @@ export function serializeSettingsUiSource(): string {
       return invokeBridge("market", "setSettings", "y7nt:market:setSettings", patch).then(function (res) {
         if (res && res.ok !== false) {
           store.marketSettings = normalizeMarketSettingsObj(res.settings || patch);
-          showNotice("商店设置已保存", "info");
+          showToast("ok", "镜像设置已保存");
         } else {
-          showNotice("保存商店设置失败: " + ((res && res.error) || "未知错误"), "danger");
+          showToast("danger", "保存商店设置失败: " + ((res && res.error) || "未知错误"));
         }
         notify();
       }).catch(function () {
-        showNotice("保存商店设置失败", "danger");
+        showToast("danger", "保存商店设置失败");
       });
     }
 
@@ -1535,42 +1814,78 @@ export function serializeSettingsUiSource(): string {
         if (res && res.ok !== false) {
           store.marketUpdates = isA(res.updates) ? res.updates : (isA(res) ? res : []);
           if (force) {
-            showNotice(
-              store.marketUpdates.length > 0
-                ? "发现 " + store.marketUpdates.length + " 个官方仓库插件可更新"
-                : "所有官方仓库插件均为最新版本",
-              "info",
-            );
+            if (store.marketUpdates.length > 0) {
+              showToast("info", "发现 " + store.marketUpdates.length + " 个官方仓库插件可更新");
+            } else {
+              showToast("ok", "未发现更新，所有插件均为最新版");
+            }
           }
           notify();
+        } else if (force) {
+          showToast("danger", "检查更新失败: " + ((res && res.error) || "未知错误"));
         }
-      }).catch(function () {});
+      }).catch(function (err) {
+        if (force) fail("检查更新失败", err);
+      });
     }
 
-    function fail(prefix, e) { showNotice(prefix + ": " + (e && e.message ? e.message : String(e)), "danger"); }
+    function fail(prefix, e) { showToast("danger", prefix + ": " + (e && e.message ? e.message : String(e))); }
 
     function installFromMarket(entry) {
       var targetId = entry && typeof entry.id === "string" ? entry.id : String(entry || "");
       return invokeBridge("market", "install", "y7nt:market:install", targetId).then(function (res) {
         if (res && res.ok) {
           var installedId = res.id || res.slug || targetId;
-          store.pendingRestartSlugs.add(installedId);
-          showRestartBanner("已从商店安装 " + ((entry && entry.name) || installedId) + "，重启 QQ 后生效");
+          var installedVer = res.version || (entry && entry.version) || "0.0.0";
           var entryTier = entry && (entry.tier === "elevated" || entry.tier === "kernel") ? entry.tier : undefined;
+          var reqPerms = res.requiredPermissions || (entry && entry.permissions) || [];
+          var needsApproval = Boolean(res.requiresApproval || (entryTier && reqPerms.length > 0));
+          store.pendingRestartSlugs.add(installedId);
+          store.sessionInstalled.set(installedId, {
+            version: installedVer,
+            needsApproval: needsApproval,
+            tier: res.permissionTier || entryTier || "elevated",
+            permissions: reqPerms,
+            added: res.addedPermissions || [],
+          });
+          var idx = findPluginIndex(installedId);
+          var syncedRecord = Object.assign({}, idx >= 0 ? store.plugins[idx] : {}, {
+            slug: installedId,
+            name: (entry && entry.name) || (idx >= 0 ? store.plugins[idx].name : installedId),
+            version: installedVer,
+            pluginFormat: (idx >= 0 && store.plugins[idx].pluginFormat) || ((entry && (entry.source || "official") === "official") ? "vnext" : "v4"),
+            permissionTier: res.permissionTier || entryTier || (idx >= 0 ? store.plugins[idx].permissionTier : "safe"),
+            permissionStatus: needsApproval ? "pending-approval" : "approved",
+            requestedPermissions: reqPerms,
+            missingPermissions: needsApproval ? reqPerms : [],
+            addedPermissions: res.addedPermissions || [],
+            pendingRestart: true,
+          });
+          if (idx >= 0) store.plugins[idx] = syncedRecord;
+          else store.plugins.push(syncedRecord);
+          if (isA(store.marketUpdates) && store.marketUpdates.length > 0) {
+            store.marketUpdates = store.marketUpdates.filter(function (u) {
+              return !u || u.id !== installedId || compareSemver(u.latestVersion, installedVer) > 0;
+            });
+          }
+          var msg = "已从商店安装 " + ((entry && entry.name) || installedId) + "，重启 QQ 后生效";
+          showRestartBanner(msg);
+          showToast("ok", msg);
+          notify();
           void refreshState().then(function () {
             maybePromptApprovalAfterInstall({
               slug: installedId,
               name: (entry && entry.name) || installedId,
-              version: res.version || (entry && entry.version),
-              requiresApproval: Boolean(res.requiresApproval || entryTier),
+              version: installedVer,
+              requiresApproval: needsApproval,
               permissionTier: res.permissionTier || entryTier,
-              requiredPermissions: res.requiredPermissions || (entry && entry.permissions),
+              requiredPermissions: reqPerms,
               addedPermissions: res.addedPermissions,
             });
           });
           void checkMarketUpdates(false);
         } else {
-          showNotice("安装失败: " + ((res && res.error) || "未知错误"), "danger");
+          showToast("danger", "安装失败: " + ((res && res.error) || "未知错误"));
         }
         return res;
       }).catch(function (err) {
@@ -1585,15 +1900,14 @@ export function serializeSettingsUiSource(): string {
       Promise.resolve(api.deletePlugin(slug, removeData)).then(function (res) {
         if (res && res.ok) {
           store.pendingRestartSlugs.add(slug);
-          for (var i = 0; i < store.plugins.length; i++) {
-            if (store.plugins[i] && store.plugins[i].slug === slug) {
-              store.plugins[i].pendingDelete = true;
-            }
-          }
-          showRestartBanner("已标记删除 " + slug + "，重启 QQ 后生效");
+          var idx = findPluginIndex(slug);
+          if (idx >= 0) store.plugins[idx].pendingDelete = true;
+          var msg = "已标记删除 " + slug + "，重启 QQ 后生效";
+          showRestartBanner(msg);
+          showToast("warn", msg);
           void refreshState();
         } else {
-          showNotice("删除失败: " + ((res && res.error) || "未知错误"), "danger");
+          showToast("danger", "删除失败: " + ((res && res.error) || "未知错误"));
         }
       }).catch(function (err) {
         fail("删除失败", err);
@@ -1605,11 +1919,11 @@ export function serializeSettingsUiSource(): string {
       if (!api || typeof api.getRouterToken !== "function") return;
       Promise.resolve(api.getRouterToken()).then(function (token) {
         if (!token) {
-          showNotice("Router 尚未就绪或无可用 Token", "danger");
+          showToast("danger", "Router 尚未就绪或无可用 Token");
           return;
         }
         copyTextToClipboard(String(token)).then(function (ok) {
-          showNotice(ok ? "Bearer Token 已复制到剪贴板" : "复制失败，请检查剪贴板权限", ok ? "info" : "danger");
+          showToast(ok ? "ok" : "danger", ok ? "Bearer Token 已复制到剪贴板" : "复制失败，请检查剪贴板权限");
           if (labelEl) {
             labelEl.textContent = ok ? "已复制" : "复制失败";
             if (typeof setTimeout === "function") {
@@ -1630,9 +1944,9 @@ export function serializeSettingsUiSource(): string {
     function copyDiagnostics() {
       var json = buildSanitizedDiagnostics(store);
       copyTextToClipboard(json).then(function (ok) {
-        showNotice(
-          ok ? "已复制脱敏诊断信息（已移除 Token 与账号信息）" : "复制诊断信息失败，请检查剪贴板权限",
-          ok ? "info" : "danger",
+        showToast(
+          ok ? "ok" : "danger",
+          ok ? "已复制诊断信息（已脱敏移除 Token 与账号）" : "复制诊断信息失败，请检查剪贴板权限",
         );
       });
     }
@@ -1644,14 +1958,7 @@ export function serializeSettingsUiSource(): string {
       } else {
         restartBanner.bar.classList.remove("is-visible");
       }
-      if (store.noticeMsg) {
-        var isDanger = store.noticeTone === "danger";
-        noticeBanner.bar.classList.toggle("y7nt-banner-danger", isDanger);
-        noticeBanner.bar.classList.toggle("y7nt-banner-info", !isDanger);
-        noticeBanner.icon.innerHTML = isDanger ? WARNING_SVG : INFO_SVG;
-        noticeBanner.text.textContent = store.noticeMsg;
-        noticeBanner.bar.classList.add("is-visible");
-      } else {
+      if (noticeBanner && noticeBanner.bar && noticeBanner.bar.classList) {
         noticeBanner.bar.classList.remove("is-visible");
       }
     }
@@ -1678,6 +1985,7 @@ export function serializeSettingsUiSource(): string {
       copyRouterToken: copyRouterToken,
       copyDiagnostics: copyDiagnostics,
       showNotice: showNotice,
+      showToast: showToast,
       openPath: openPath,
       syncBanners: syncBanners,
     };
@@ -1713,10 +2021,9 @@ export function serializeSettingsUiSource(): string {
     ap(hero, heroPills);
     ap(root, hero);
 
-    // 2. Banners
+    // 2. Persistent restart banner (transient messages use floating Toast)
     var restartBanner = makeBanner("", WARNING_SVG);
-    var noticeBanner = makeBanner("y7nt-banner-info", INFO_SVG);
-    ap(root, restartBanner.bar, noticeBanner.bar);
+    ap(root, restartBanner.bar);
 
     // 3. Telemetry Ledger (2-column hairline grid)
     var telemetrySec = makeSection("遥测概览");
@@ -1744,6 +2051,8 @@ export function serializeSettingsUiSource(): string {
     var routerRow = el("div", "y7nt-router-row");
     var tokenMask = el("span", BG + "mono", "Token: 无");
     var copyToken = makeBtn(BT + "sm", COPY_SVG, "复制 Token");
+    copyToken.btn.disabled = true;
+    sa(copyToken.btn, "title", "当前处于安全模式，无本地 Router Token");
     on(copyToken.btn, "click", function () {
       ctrl.copyRouterToken(copyToken.label);
     });
@@ -1954,7 +2263,7 @@ export function serializeSettingsUiSource(): string {
     }
 
     function sync() {
-      ctrl.syncBanners(restartBanner, noticeBanner);
+      ctrl.syncBanners(restartBanner);
       if (ctrl.store.errorMsg) {
         envVal.textContent = ctrl.store.errorMsg;
       }
@@ -1974,7 +2283,25 @@ export function serializeSettingsUiSource(): string {
 
         var securityProfile = state.securityProfile !== undefined ? state.securityProfile : cfg.securityProfile;
         var isSafeMode = securityProfile === "safe";
-        if (isSafeMode) {
+        var permsObj = state.permissions && typeof state.permissions === "object" ? state.permissions : null;
+        var kernelActive = Boolean(permsObj && permsObj.kernelGrantsActive);
+        kernelWarnPill.style.display = "none";
+        if (kernelActive) {
+          var kernelHooked = Boolean(state.wrapperHooked || state.sessionAttached);
+          securityPill.style.display = "inline-flex";
+          securityPill.className = BG + "danger y7nt-badge-shield";
+          securityPill.textContent = "";
+          securityPill.innerHTML = WARNING_SVG;
+          ap(securityPill, el("span", "", kernelHooked ? "内核模式 · 已授权插件" : "内核权限已授权 · 重启后生效"));
+          if (isSafeMode) {
+            wrapperPill.style.display = "none";
+            wrapperPill.textContent = "";
+          } else {
+            wrapperPill.style.display = "inline-flex";
+            wrapperPill.textContent = state.wrapperHooked ? "wrapper: 已挂钩" : "wrapper: 未挂钩";
+            wrapperPill.className = "y7nt-badge " + (state.wrapperHooked ? "y7nt-badge-ok" : "y7nt-badge-warn");
+          }
+        } else if (isSafeMode) {
           securityPill.style.display = "inline-flex";
           securityPill.className = BG + "ok y7nt-badge-shield";
           securityPill.textContent = "";
@@ -1998,10 +2325,6 @@ export function serializeSettingsUiSource(): string {
           wrapperPill.textContent = state.wrapperHooked ? "wrapper: 已挂钩" : "wrapper: 未挂钩";
           wrapperPill.className = "y7nt-badge " + (state.wrapperHooked ? "y7nt-badge-ok" : "y7nt-badge-warn");
         }
-
-        var permsObj = state.permissions && typeof state.permissions === "object" ? state.permissions : null;
-        var kernelActive = Boolean(permsObj && permsObj.kernelGrantsActive);
-        kernelWarnPill.style.display = kernelActive ? "inline-flex" : "none";
 
         var mCount = typeof state.milkyActionsCount === "number" ? state.milkyActionsCount : 0;
         var mVer = state.milkyVersion || "1.3.0";
@@ -2060,8 +2383,17 @@ export function serializeSettingsUiSource(): string {
         safeToggleAttr(autoThrottleSw, ACT, Boolean(autoThrottleVal));
         safeToggleAttr(cssBoostSw, ACT, Boolean(cssBoostVal));
 
+        var hasToken = Boolean(state.hasRouterToken);
         routerVal.textContent = state.routerUrl || (isSafeMode ? "安全模式（零端口）" : "未启动");
-        tokenMask.textContent = state.hasRouterToken ? "Token: ••••••••" : "Token: 无";
+        tokenMask.textContent = hasToken ? "Token: ••••••••" : "Token: 无";
+        copyToken.btn.disabled = !hasToken;
+        sa(
+          copyToken.btn,
+          "title",
+          hasToken
+            ? "复制 Local Router Bearer Token"
+            : (isSafeMode ? "当前处于安全模式，无本地 Router Token" : "Router 尚未启动，暂无可用 Token"),
+        );
       }
       renderPerf(ctrl.store.perf);
     }
@@ -2113,9 +2445,8 @@ export function serializeSettingsUiSource(): string {
     ap(header, headerMain, headerCta);
     ap(root, header);
 
-    // 2. Banners (synced with shared controller)
+    // 2. Persistent banners (transient messages use floating Toast)
     var restartBanner = makeBanner("", WARNING_SVG);
-    var noticeBanner = makeBanner("y7nt-banner-info", INFO_SVG);
     var conflictBanner = el("div", "y7nt-banner");
     sa(conflictBanner, "data-banner", "conflicts");
     var conflictMain = el("div", "y7nt-banner-main");
@@ -2130,7 +2461,7 @@ export function serializeSettingsUiSource(): string {
       }
     });
     ap(conflictBanner, conflictMain, conflictBtn.btn);
-    ap(root, restartBanner.bar, conflictBanner, noticeBanner.bar);
+    ap(root, restartBanner.bar, conflictBanner);
 
     var expandedConfigs = new Set();
 
@@ -2329,6 +2660,16 @@ export function serializeSettingsUiSource(): string {
       }
     }
 
+    function isThemePlugin(p) {
+      return p.category === "theme" || p.type === "theme";
+    }
+
+    function isExtensionPlugin(p) {
+      if (isThemePlugin(p)) return false;
+      if (p.type === "extension" || p.pluginFormat === "vnext") return true;
+      return !p.type && !p.replacedByShim;
+    }
+
     function computeCounts(plugins) {
       var counts = {
         all: plugins.length,
@@ -2348,8 +2689,8 @@ export function serializeSettingsUiSource(): string {
         if (p.pendingDelete) pendingSet.add(p.slug);
         else if (p.disabled) counts.disabled += 1;
         else counts.enabled += 1;
-        if (p.type === "theme") counts.theme += 1;
-        if (p.type === "extension") counts.extension += 1;
+        if (isThemePlugin(p)) counts.theme += 1;
+        else if (isExtensionPlugin(p)) counts.extension += 1;
       }
       counts.pending = pendingSet.size;
       return counts;
@@ -2358,8 +2699,8 @@ export function serializeSettingsUiSource(): string {
     function matchesPlugin(p, key, q) {
       if (key === "enabled" && (p.disabled || p.pendingDelete)) return false;
       if (key === "disabled" && (!p.disabled || p.pendingDelete)) return false;
-      if (key === "theme" && p.type !== "theme") return false;
-      if (key === "extension" && p.type !== "extension") return false;
+      if (key === "theme" && !isThemePlugin(p)) return false;
+      if (key === "extension" && !isExtensionPlugin(p)) return false;
       if (q) {
         var hay = (
           String(p.name || "") + " " +
@@ -2391,7 +2732,7 @@ export function serializeSettingsUiSource(): string {
         if (!p) continue;
         var lat = latMap[p.slug];
         parts.push(
-          p.slug + "|" + (p.name || "") + "|" + (p.version || "") + "|" + (p.type || "") + "|" +
+          p.slug + "|" + (p.name || "") + "|" + (p.version || "") + "|" + (p.type || "") + "|" + (p.category || "") + "|" +
           (p.pluginFormat || "") + "|" + (p.permissionTier || "") + "|" + (p.permissionStatus || "") + "|" +
           (p.description || "") + "|" + (p.disabled ? 1 : 0) + "|" + (p.pendingDelete ? 1 : 0) + "|" +
           (p.incompatible ? 1 : 0) + "|" + (p.replacedByShim ? 1 : 0) + "|" + (p.virtual ? 1 : 0) + "|" +
@@ -2514,6 +2855,7 @@ export function serializeSettingsUiSource(): string {
             ap(head, el("span", "y7nt-badge", "LLQQNT v4"));
           }
           if (p.type) ap(head, el("span", "y7nt-badge", p.type));
+          var needsApproval = p.permissionStatus === "pending-approval" || p.permissionStatus === "pending-reapproval";
           if (p.permissionStatus === "pending-reapproval") {
             ap(head, el("span", BG + "danger", "需重审"));
           } else if (p.permissionStatus === "pending-approval") {
@@ -2532,7 +2874,7 @@ export function serializeSettingsUiSource(): string {
             ap(head, el("span", BG + "danger", "待删除"));
           } else if (p.disabled) {
             ap(head, el("span", BG + "warn", "已禁用"));
-          } else {
+          } else if (!needsApproval) {
             ap(head, el("span", BG + "ok", "已启用"));
           }
           var lat = latMap[p.slug];
@@ -2594,7 +2936,6 @@ export function serializeSettingsUiSource(): string {
           }
 
           var actions = el("div", "y7nt-plugin-actions");
-          var needsApproval = p.permissionStatus === "pending-approval" || p.permissionStatus === "pending-reapproval";
           if (needsApproval) {
             var approveBtn = makeBtn(BT + "sm y7nt-btn-primary", "", p.permissionStatus === "pending-reapproval" ? "重新授权" : "授权并启用");
             on(approveBtn.btn, "click", function () {
@@ -2640,6 +2981,7 @@ export function serializeSettingsUiSource(): string {
               modalTargetSlug.textContent = p.slug;
               safeToggleAttr(deleteDataSwitch, ACT, false);
               deleteDataRow.classList.remove("is-armed");
+              syncThemeTokens(deleteModal);
               safeToggleAttr(deleteModal, ACT, true);
             });
             ap(actions, del.btn);
@@ -2763,7 +3105,7 @@ export function serializeSettingsUiSource(): string {
     }
 
     function sync() {
-      ctrl.syncBanners(restartBanner, noticeBanner);
+      ctrl.syncBanners(restartBanner);
       var st = ctrl.store.state;
       var conflicts = st && isA(st.conflicts) ? st.conflicts : [];
       if (conflicts.length > 0) {
@@ -2877,6 +3219,7 @@ export function serializeSettingsUiSource(): string {
       kernelBox.checked = false;
       kernelLabel.style.display = tier === "kernel" ? "flex" : "none";
       confirmBtn.btn.disabled = tier === "kernel";
+      syncThemeTokens(modal);
       safeToggleAttr(modal, ACT, true);
     });
   }
@@ -2902,16 +3245,16 @@ export function serializeSettingsUiSource(): string {
     ap(header, headerMain, headerBtns);
     ap(root, header);
 
-    // 2. Banners
+    // 2. Persistent banners (transient messages use floating Toast)
     var updateBanner = makeBanner("y7nt-banner-info", INFO_SVG);
     sa(updateBanner.bar, "data-banner", "market-updates");
     var restartBanner = makeBanner("", WARNING_SVG);
-    var noticeBanner = makeBanner("y7nt-banner-info", INFO_SVG);
-    ap(root, updateBanner.bar, restartBanner.bar, noticeBanner.bar);
+    ap(root, updateBanner.bar, restartBanner.bar);
 
     var settingsCard = el("div", "y7nt-card y7nt-market-settings");
     var mirrorWrap = el("div", "y7nt-market-mirror");
     ap(mirrorWrap, el("span", "y7nt-meta-key", "GitHub 访问方式"));
+    var mirrorControls = el("div", "y7nt-market-controls");
     var presetDefs = PRESET_DEFS;
     var presetSel = el("select", "y7nt-cfg-select");
     sa(presetSel, "data-market-preset", "1");
@@ -2948,9 +3291,10 @@ export function serializeSettingsUiSource(): string {
       customDraftActive = false;
       saveMirrorNow(np, np === "custom" ? mirrorInput.value.trim() : getPresetUrl(np));
     });
-    ap(mirrorWrap, presetSel, mirrorInput, saveMirrorBtn.btn);
+    ap(mirrorControls, presetSel, mirrorInput, saveMirrorBtn.btn);
+    ap(mirrorWrap, mirrorControls);
 
-    var fallbackWrap = el("div", "y7nt-router-row");
+    var fallbackWrap = el("div", "y7nt-market-row");
     ap(fallbackWrap, el("span", "y7nt-meta-key", "直连失败自动回退加速镜像（仍强制 SHA-256 校验）"));
     var autoFallbackSw = el("setting-switch");
     sa(autoFallbackSw, "data-market-autofallback", "1");
@@ -2961,7 +3305,7 @@ export function serializeSettingsUiSource(): string {
     });
     ap(fallbackWrap, autoFallbackSw);
 
-    var autoWrap = el("div", "y7nt-router-row");
+    var autoWrap = el("div", "y7nt-market-row");
     ap(autoWrap, el("span", "y7nt-meta-key", "每日静默检查官方仓库更新"));
     var autoSw = el("setting-switch");
     sa(autoSw, "data-market-autoupdate", "1");
@@ -2973,6 +3317,10 @@ export function serializeSettingsUiSource(): string {
     ap(autoWrap, autoSw);
     var mirrorStatus = el("div", "y7nt-market-status");
     sa(mirrorStatus, "data-market-status", "1");
+    var mirrorDot = el("span", "y7nt-status-dot");
+    var mirrorStatusText = el("span", "", "");
+    var mirrorStatusMeta = el("span", "y7nt-market-status-meta", "");
+    ap(mirrorStatus, mirrorDot, mirrorStatusText, mirrorStatusMeta);
     mirrorStatus.style.display = "none";
     ap(settingsCard, mirrorWrap, fallbackWrap, autoWrap, mirrorStatus);
     ap(root, settingsCard);
@@ -3013,7 +3361,7 @@ export function serializeSettingsUiSource(): string {
     var catDefs = [
       ["all", "全部"],
       ["bot", "Bot"],
-      ["essentials", "精华"],
+      ["essentials", "日常"],
       ["privacy", "隐私"],
       ["theme", "主题"],
       ["utility", "工具"],
@@ -3039,7 +3387,7 @@ export function serializeSettingsUiSource(): string {
     ap(root, listEl);
 
     function render() {
-      ctrl.syncBanners(restartBanner, noticeBanner);
+      ctrl.syncBanners(restartBanner);
       var ms = ctrl.store.marketSettings || {};
       var cp = ms.mirrorPreset || (ms.mirrorPrefix ? "custom" : "direct");
       if (!customDraftActive && (typeof document === "undefined" || document.activeElement !== presetSel)) presetSel.value = cp;
@@ -3048,8 +3396,15 @@ export function serializeSettingsUiSource(): string {
       safeToggleAttr(autoFallbackSw, ACT, ms.autoFallbackMirror !== false);
       safeToggleAttr(autoSw, ACT, ms.autoCheckUpdates !== false);
       var am = ctrl.store.marketActiveMirror;
-      mirrorStatus.textContent = am ? ((ctrl.store.marketFallbackUsed ? "已自动回退至：" : "当前生效通道：") + am) : "";
-      mirrorStatus.style.display = am ? "block" : "none";
+      var syncedAt = ctrl.store.marketLastSyncedAt || "";
+      if (am) {
+        mirrorDot.classList.toggle("is-fallback", Boolean(ctrl.store.marketFallbackUsed));
+        mirrorStatusText.textContent = (ctrl.store.marketFallbackUsed ? "已自动回退至：" : "当前生效通道：") + am;
+        mirrorStatusMeta.textContent = syncedAt ? "同步于 " + syncedAt : "";
+        mirrorStatus.style.display = "flex";
+      } else {
+        mirrorStatus.style.display = "none";
+      }
 
       var updMap = {};
       var updates = ctrl.store.marketUpdates || [];
@@ -3130,31 +3485,94 @@ export function serializeSettingsUiSource(): string {
             ap(head, el("span", BG + "warn", String(risks[ri])));
           }
           var upd = updMap[e.id];
+          var installedPl = installedMap[e.id] || null;
+          var sessPl = (ctrl.store.sessionInstalled && ctrl.store.sessionInstalled.get(e.id)) || null;
+          var installedVer = (installedPl && installedPl.version) || (sessPl && sessPl.version) || "";
+          var isInstalled = Boolean(installedPl || sessPl);
+          var hasNewerVer = Boolean(upd || (installedVer && e.version && compareSemver(e.version, installedVer) > 0));
+          var needsApproval = sessPl
+            ? Boolean(sessPl.needsApproval)
+            : Boolean(installedPl && (installedPl.permissionStatus === "pending-approval" || installedPl.permissionStatus === "pending-reapproval"));
+          var isPendingRestart = Boolean(
+            isInstalled && !needsApproval && (
+              Boolean(installedPl && installedPl.pendingRestart) ||
+              Boolean(sessPl) ||
+              (ctrl.store.pendingRestartSlugs && ctrl.store.pendingRestartSlugs.has(e.id))
+            )
+          );
           if (upd) {
             ap(head, el("span", BG + "brand", "可更新 v" + upd.latestVersion));
             if (upd.requiresReapproval) ap(head, el("span", BG + "danger", "需重审"));
+          } else if (hasNewerVer && installedVer) {
+            ap(head, el("span", BG + "brand", "已装 v" + installedVer));
           }
           ap(main, head);
           if (e.description) ap(main, el("div", "y7nt-plugin-desc", e.description));
           var metaLine = el("div", "y7nt-plugin-meta");
           ap(metaLine, el("span", "", "id: " + e.id));
           if (e.category) ap(metaLine, el("span", "", "· " + e.category));
-          if (installedMap[e.id]) ap(metaLine, el("span", "", "· 已安装 v" + (installedMap[e.id].version || "0.0.0")));
+          if (installedVer) ap(metaLine, el("span", "", "· 已装 v" + installedVer));
           ap(main, metaLine);
 
           var actions = el("div", "y7nt-plugin-actions");
           var busy = installingIds.has(e.id);
-          var actLabel = busy ? "安装中..." : (upd ? "更新" : (installedMap[e.id] ? "重装" : "安装"));
-          var instBtn = makeBtn(BT + "sm " + (upd || !installedMap[e.id] ? "y7nt-btn-primary" : ""), "", actLabel);
-          instBtn.btn.disabled = busy;
-          on(instBtn.btn, "click", function () {
-            installingIds.add(e.id);
-            render();
-            void ctrl.installFromMarket(e).then(function () {
-              installingIds.delete(e.id);
-              render();
+          var instBtn;
+          if (busy) {
+            instBtn = makeBtn(BT + "sm", "", "安装中...");
+            instBtn.btn.disabled = true;
+            sa(instBtn.btn, "data-market-state", "installing");
+          } else if (isInstalled && needsApproval) {
+            instBtn = makeBtn(BT + "sm y7nt-btn-warn", "", "待授权");
+            sa(instBtn.btn, "data-market-state", "pending-approval");
+            sa(instBtn.btn, "title", "点击确认并授予插件权限");
+            on(instBtn.btn, "click", function () {
+              var reqPerms =
+                (installedPl && isA(installedPl.missingPermissions) && installedPl.missingPermissions.length > 0 && installedPl.missingPermissions) ||
+                (installedPl && isA(installedPl.requestedPermissions) && installedPl.requestedPermissions.length > 0 && installedPl.requestedPermissions) ||
+                (sessPl && isA(sessPl.permissions) && sessPl.permissions.length > 0 && sessPl.permissions) ||
+                (isA(e.permissions) ? e.permissions : []);
+              ctrl.openApprovalModal({
+                id: e.id,
+                name: (installedPl && installedPl.name) || e.name || e.id,
+                version: installedVer || e.version || "0.0.0",
+                tier: (installedPl && installedPl.permissionTier) || (sessPl && sessPl.tier) || e.tier || "elevated",
+                permissions: reqPerms,
+                added: (installedPl && installedPl.addedPermissions) || (sessPl && sessPl.added) || [],
+              });
             });
-          });
+          } else if (isPendingRestart) {
+            instBtn = makeBtn(BT + "sm y7nt-btn-warn-outline", "", "待重启");
+            instBtn.btn.disabled = true;
+            sa(instBtn.btn, "data-market-state", "pending-restart");
+            sa(instBtn.btn, "title", "已安装，重启 QQ 后生效");
+          } else if (hasNewerVer) {
+            var nextVer = (upd && upd.latestVersion) || e.version || "";
+            instBtn = makeBtn(BT + "sm y7nt-btn-primary", "", "更新" + (nextVer ? " v" + nextVer : ""));
+            sa(instBtn.btn, "data-market-state", "update");
+            on(instBtn.btn, "click", function () {
+              installingIds.add(e.id);
+              render();
+              void ctrl.installFromMarket(e).then(function () {
+                installingIds.delete(e.id);
+                render();
+              });
+            });
+          } else if (isInstalled) {
+            instBtn = makeBtn(BT + "sm y7nt-btn-installed", "", "✓ 已安装");
+            instBtn.btn.disabled = true;
+            sa(instBtn.btn, "data-market-state", "installed");
+          } else {
+            instBtn = makeBtn(BT + "sm y7nt-btn-primary", "", "安装");
+            sa(instBtn.btn, "data-market-state", "install");
+            on(instBtn.btn, "click", function () {
+              installingIds.add(e.id);
+              render();
+              void ctrl.installFromMarket(e).then(function () {
+                installingIds.delete(e.id);
+                render();
+              });
+            });
+          }
           ap(actions, instBtn.btn);
 
           ap(card, tile, main, actions);
@@ -3279,6 +3697,15 @@ export function serializeSettingsUiSource(): string {
       }
       if (mountedTabs.settingView.style) {
         mountedTabs.settingView.style.display = "block";
+      }
+      mountedTabs.settingView.scrollTop = 0;
+      if (view) view.scrollTop = 0;
+      var sc = mountedTabs.settingView.parentElement;
+      for (var sh = 0; sc && sh < 4; sh++) {
+        if ((typeof sc.scrollTop === "number" && sc.scrollTop !== 0) || (sc.classList && (sc.classList.contains("content") || sc.classList.contains("setting-main__content") || sc.classList.contains("q-scroll-view")))) {
+          sc.scrollTop = 0;
+        }
+        sc = sc.parentElement;
       }
       updateSettingTitleText(mountedTabs.settingTitle, name);
       var allItems = mountedTabs.settingTab && mountedTabs.settingTab.querySelectorAll

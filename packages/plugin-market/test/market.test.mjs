@@ -17,6 +17,7 @@ import { deflateRawSync } from "node:zlib";
 
 import {
   DAILY_CHECK_INTERVAL_MS,
+  DEFAULT_CACHE_TTL_MS,
   MAX_REDIRECTS,
   MIRROR_PRESETS,
   activate,
@@ -1048,7 +1049,7 @@ describe("@y7nt/plugin-market", () => {
       assert.equal(offlineCheck.offlineFallback, true);
       assert.equal(offlineCheck.lastCheckedAt, savedLastCheckedAt);
 
-      // Redirect hop strips If-None-Match
+      // Redirect hop strips If-None-Match (expired TTL, non-forced revalidation)
       mode = "redirect";
       seenIfNoneMatch.length = 0;
       const redirRes = await fetchRegistrySource({
@@ -1057,13 +1058,113 @@ describe("@y7nt/plugin-market", () => {
         url: "https://raw.githubusercontent.com/psenY/Y7NT-Plugins/main/registry.json",
         mirrorPrefix: "direct",
         autoFallbackMirror: false,
-        force: true,
+        ttlMs: 0,
+        force: false,
         now: () => fakeNow,
         fetchImpl: mockFetch,
       });
       assert.equal(redirRes.entries[0].version, "1.1.0");
       assert.equal(seenIfNoneMatch[0].inm, '"direct-etag"');
       assert.equal(seenIfNoneMatch[1].inm, null);
+    } finally {
+      rmSync(profileDir, { recursive: true, force: true });
+    }
+  });
+
+  it("uses 15-min default cache TTL and refresh()/force:true completely bypasses cache with no-cache/no-store and no If-None-Match", async () => {
+    assert.equal(DEFAULT_CACHE_TTL_MS, 15 * 60 * 1000);
+    const profileDir = makeTempProfile();
+    try {
+      let fakeNow = 2_000_000_000_000;
+      const recordedCalls = [];
+      let serverVersion = "0.1.0";
+      let serverDesc = "English v0.1.0";
+      let serverEtag = '"etag-010"';
+
+      const mockFetch = async (url, init) => {
+        const hdrs = init?.headers ?? {};
+        recordedCalls.push({
+          url: String(url),
+          ifNoneMatch: hdrs["If-None-Match"] ?? hdrs["if-none-match"] ?? null,
+          cacheControl: hdrs["Cache-Control"] ?? hdrs["cache-control"] ?? null,
+          cacheMode: init?.cache ?? null,
+        });
+        if (String(url).includes("community")) {
+          return new Response(JSON.stringify([]), {
+            status: 200,
+            headers: { "Content-Type": "application/json", ETag: '"comm-1"' },
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            plugins: [
+              {
+                id: "y7nt-anti-recall",
+                name: "防撤回",
+                version: serverVersion,
+                description: serverDesc,
+                tier: "elevated",
+              },
+            ],
+          }),
+          {
+            status: 200,
+            headers: { "Content-Type": "application/json", ETag: serverEtag },
+          },
+        );
+      };
+
+      const market = createMarketService({
+        profileDir,
+        now: () => fakeNow,
+        fetchImpl: mockFetch,
+      });
+
+      // Seed v0.1.0 cache
+      const initial = await market.list();
+      assert.equal(initial.entries[0].version, "0.1.0");
+      assert.equal(initial.usedMirror, "direct");
+      assert.equal(initial.fallbackUsed, false);
+      assert.equal(initial.checkedAt, fakeNow);
+      assert.equal(initial.offlineFallback, false);
+
+      // Still cached within 15 min TTL
+      fakeNow += 14 * 60 * 1000;
+      const withinTtl = await market.list();
+      assert.equal(withinTtl.official.fromCache, true);
+      assert.equal(withinTtl.entries[0].version, "0.1.0");
+
+      // Server updates to v0.2.0 Chinese release; refresh() MUST bypass disk cache even within TTL
+      serverVersion = "0.2.0";
+      serverDesc = "中文 v0.2.0";
+      serverEtag = '"etag-020"';
+      recordedCalls.length = 0;
+
+      // Also corrupt disk cache to prove force:true does NOT read it before fetching!
+      writeFileSync(join(profileDir, "cache", "y7nt-market-cache.json"), "{corrupt-json", "utf8");
+
+      const refreshed = await market.refresh();
+      assert.equal(refreshed.official.fromCache, false);
+      assert.equal(refreshed.entries[0].version, "0.2.0");
+      assert.equal(refreshed.entries[0].description, "中文 v0.2.0");
+      assert.equal(refreshed.usedMirror, "direct");
+      assert.equal(refreshed.fallbackUsed, false);
+      assert.equal(refreshed.checkedAt, fakeNow);
+      assert.equal(refreshed.offlineFallback, false);
+
+      const officialCall = recordedCalls.find((c) => c.url.includes("Y7NT-Plugins"));
+      assert.ok(officialCall, "expected official registry fetch call");
+      assert.equal(officialCall.ifNoneMatch, null, "force/refresh MUST omit If-None-Match");
+      assert.equal(officialCall.cacheControl, "no-cache", "force/refresh MUST send Cache-Control: no-cache");
+      assert.equal(officialCall.cacheMode, "no-store", "force/refresh MUST pass cache: 'no-store'");
+
+      // Past 15 min TTL triggers automatic revalidation on normal list()
+      fakeNow += 16 * 60 * 1000;
+      recordedCalls.length = 0;
+      await market.list();
+      const ttlCall = recordedCalls.find((c) => c.url.includes("Y7NT-Plugins"));
+      assert.ok(ttlCall, "expected revalidation after 15-min TTL");
+      assert.equal(ttlCall.ifNoneMatch, '"etag-020"');
     } finally {
       rmSync(profileDir, { recursive: true, force: true });
     }
@@ -1133,7 +1234,7 @@ describe("@y7nt/plugin-market", () => {
   it("exports valid Manifest vNext and activates cleanly without forbidden APIs", () => {
     assert.equal(manifest.manifestVersion, 2);
     assert.equal(manifest.id, "y7nt.plugin-market");
-    assert.equal(manifest.version, "0.10.1");
+    assert.equal(manifest.version, "0.10.2");
     assert.ok(manifest.services?.provides?.includes("y7nt.market"));
 
     const profileDir = makeTempProfile();

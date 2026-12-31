@@ -1,6 +1,6 @@
 # 兼容性矩阵
 
-> 对应 Y7NT **`v0.10.1`**：**7 个工作区包**（含 `@y7nt/plugin-market`）、**三级权限管理器**、**vNext + v4 双轨加载器**、**三标签页设置面板（`106,965 B` raw / `30,714 B` gz）**、配套官方插件仓库 **`psenY/Y7NT-Plugins`**（**6 个 Manifest vNext 插件**，以 **`y7nt-bot-onebot11`** 为主力首选）、89 款官方插件列表审计、3 个可运行 `examples/` 示例、**Node 22+24 × Ubuntu+Windows 四矩阵 CI** 与 **`237` 项自动化测试**（`227` 工作区 + `10` 示例）。
+> 对应 Y7NT **`v0.10.2`**：**7 个工作区包**（含 `@y7nt/plugin-market`）、**三级权限管理器**、**vNext + v4 双轨加载器**、**三标签页设置面板（`124,754 B` raw / `34,902 B` gz）**、配套官方插件仓库 **`psenY/Y7NT-Plugins`**（**6 个 Manifest vNext 插件**，以 **`y7nt-bot-onebot11`** 为主力首选）、89 款官方插件列表审计、3 个可运行 `examples/` 示例、**Node 22+24 × Ubuntu+Windows 四矩阵 CI** 与 **`247` 项自动化测试**（`237` 工作区 + `10` 示例）。
 
 ## 运行时与平台支持
 
@@ -18,12 +18,12 @@
 | 包名 | 许可证 | 外部运行时依赖 | 核心能力 |
 | --- | --- | --- | --- |
 | `@y7nt/sdk` | MIT | `0` | Manifest vNext Schema（`category`、`replaces`、`securityProfile`）、三级权限辅助函数、`SseConnection`/`SseRouteOptions`/可选 `sse?`、守护进程线协议类型、Mock 测试工具 |
-| `@y7nt/core` | MIT | `0` | 启动层、`safe`/`bot` 模式、三级 `PermissionManager`、vNext+v4 双轨加载器、选择性内核激活、`replaces` 冲突检测、声明式 `configSchema` UI、原生内核 Hook、零通配符 IPC + `IpcPacketPredicate`、HTTP/SSE/WS 路由、压缩**三标签页设置面板（`106,965 B` raw / `30,714 B` gz）**、守护进程瘦桥 |
+| `@y7nt/core` | MIT | `0` | 启动层、`safe`/`bot` 模式、三级 `PermissionManager`、vNext+v4 双轨加载器、选择性内核激活、`replaces` 冲突检测、声明式 `configSchema` UI、原生内核 Hook、零通配符 IPC + `IpcPacketPredicate`、HTTP/SSE/WS 路由、压缩**三标签页设置面板（`124,754 B` raw / `34,902 B` gz）**、守护进程瘦桥 |
 | `@y7nt/plugin-market` | MIT | `0` | 双源注册表（官方插件仓库 `psenY/Y7NT-Plugins` + 社区 LLQQNT v4）、ETag/TTL 缓存、GitHub 访问方式与加速镜像预设/自动回退、每日静默更新检查、`replaces` 冲突门控、强制 SHA-256 校验 ZIP 安装器 |
 | `@y7nt/compat-liteloader-v4` | MIT | `0` | Manifest v4、`isSafePluginSlug`、`compareSemver` 去重、拓扑警告、`Range`/`HEAD`/扩展 MIME `local://`、`ipc_interceptor`、`ShadowRoot` `vue-hook` |
 | `@y7nt/bot-milky` | MIT | `0` | 可选兼容协议 **Milky v1.3.0**：5 大分类 **42 个 action**、10 种消息段、**12 类去重事件**、**SSE `/event`**、WS ping/pong/背压、UIN→`uid` 解析、加固 Webhooks |
 | `@y7nt/daemon` | MIT | `0` | Named-Pipe/UDS（`0o700`/`0o600`）、`timingSafeEqual` 鉴权、`maxMetaBytes`/`maxConnections`、`FRAME_BINARY`/`FRAME_FILE_REF`、多 QQ 路由、HMR |
-| `@y7nt/cli` | MIT | `0` | `init`、`doctor --profile`、`status`、`config`、`logs`（脱敏）、`plugin list\|enable\|disable\|permissions\|grant\|revoke\|install [official/<id>]\|remove\|audit`、`link`/`unlink`、`migrate`、`launch --zero-disk`、`daemon start\|status\|stop` |
+| `@y7nt/cli` | MIT | `0` | `init`、`doctor --profile`、`status`、`config`、`logs`（脱敏）、`plugin list\|enable\|disable\|permissions\|grant\|revoke\|install [official/<id>]\|update\|remove\|audit`、`market list`、`link`/`unlink`、`migrate`、`launch --zero-disk`、`daemon start\|status\|stop` |
 | `examples/` | MIT | `0` | 3 个可运行示例（`hello-gui-plugin`、`echo-bot-milky`、`native-event-plugin`）+ `npm run test:examples`（**10/10**） |
 
 ## GitHub 访问方式与镜像预设兼容性
@@ -107,7 +107,7 @@ node scripts/compat-ecosystem-audit.mjs <pluginsDir>
 | **Milky** | `v1.3.0` | 可选兼容协议（`@y7nt/bot-milky`） | 5 大分类 **42 个 action**；10 种消息段；**12 类去重事件**；**SSE `/event`** + 加固 WS ping/pong/背压；Bearer 鉴权；加固 Webhooks |
 | **自定义协议** | 任意 | 通过 `@y7nt/sdk` 支持 | 直接基于 `ctx.native.hub` 与 `ctx.router` 构建 |
 
-## 已知限制（`v0.10.1`）
+## 已知限制（`v0.10.2`）
 
 - 原生 `wrapper.node` 方法签名可能因 QQNT 构建版本而异；`@y7nt/bot-milky` 在缺少底层方法时会返回类型化 `MilkyError(-501, 501)`，不会导致宿主崩溃。
 - `y7nt launch --zero-disk` 仍处于**实验阶段**：仅向子进程注入 `NODE_OPTIONS`，绝不修改全局环境变量或 `app_launcher/index.js`。

@@ -968,7 +968,7 @@ describe("launcher/settings-ipc-and-bundle", () => {
       const state = await getState({});
       const stateJson = JSON.stringify(state);
       assert.equal(stateJson.includes(readyState.router.token), false, "getState must NEVER leak raw Bearer token");
-      assert.equal(state.y7ntVersion, "0.10.1");
+      assert.equal(state.y7ntVersion, "0.10.2");
       assert.equal(state.wrapperLoaded, false);
       assert.equal(state.engineAttached, false);
       assert.equal(state.sessionAttached, false);
@@ -1132,7 +1132,7 @@ describe("launcher/v02-truthful-flags-and-vue-gating", () => {
       const bundleCode = readFileSync(handle.bundlePath, "utf8");
       assert.ok(bundleCode.includes("__y7ntBootMeta"));
       assert.ok(bundleCode.includes('"installVueHelper":false'));
-      assert.ok(bundleCode.includes('"version":"0.10.1"'));
+      assert.ok(bundleCode.includes('"version":"0.10.2"'));
       assert.equal(bundleCode.includes("__y7ntVueMountRegistry"), false);
       assert.equal(bundleCode.includes("y7nt.vue.hook.installed"), false, "vueHookSource must be omitted when installVueHelper is false");
       const bundleWithoutVueBytes = Buffer.byteLength(bundleCode, "utf8");
@@ -1465,7 +1465,7 @@ describe("launcher/v06-safe-mode-and-perf", () => {
       // y7nt:settings:getState includes securityProfile, config, perf, and zero raw token
       const getState = mock.ipcHandlers.get("y7nt:settings:getState");
       const state = await getState({});
-      assert.equal(state.y7ntVersion, "0.10.1");
+      assert.equal(state.y7ntVersion, "0.10.2");
       assert.equal(state.securityProfile, "safe");
       assert.equal(state.hasRouterToken, false);
       assert.deepEqual(state.config, {
@@ -1565,7 +1565,7 @@ describe("launcher/v06-safe-mode-and-perf", () => {
 describe("launcher/preload-slimming", () => {
   it("slims 0-plugin and 7-plugin preload bundles with lossless hydration and $-prefix round-tripping", () => {
     const baseData = {
-      versions: { qqnt: "9.9.33-51728", liteloader: "4.0.0-y7nt-compat", y7nt: "0.10.1" },
+      versions: { qqnt: "9.9.33-51728", liteloader: "4.0.0-y7nt-compat", y7nt: "0.10.2" },
       os: { platform: "win32" },
       package: {
         liteloader: { name: "LiteLoaderQQNT", version: "4.0.0-y7nt-compat" },
@@ -2329,6 +2329,218 @@ describe("launcher/m1-dual-track-permissions-and-market", () => {
       assert.equal(grantRes.requiresRestart, true, "unbundled elevated preload plugin must require restart");
     } finally {
       delete globalThis.__launcherLiveCfgEvents;
+      Module._load = origLoad;
+      await handle.dispose();
+      rmSync(profileDir, { recursive: true, force: true });
+    }
+  });
+
+  it("immediately surfaces newly installed vNext plugins in getState with pendingRestart:true and updates permissions live", async () => {
+    const profileDir = makeTempDir("y7nt-pending-restart-");
+    const pluginsDir = join(profileDir, "plugins");
+    const incomingVNextDir = join(profileDir, "incoming-local-vnext");
+    mkdirSync(pluginsDir, { recursive: true });
+    mkdirSync(incomingVNextDir, { recursive: true });
+    writeFileSync(
+      join(incomingVNextDir, "manifest.json"),
+      JSON.stringify({
+        manifestVersion: 2,
+        id: "local-vnext-safe",
+        name: "本地新插件",
+        version: "0.3.0",
+        description: "从本地 zip/目录安装",
+        category: "utility",
+        replaces: ["legacy-helper"],
+        engines: { y7nt: ">=0.10.0" },
+        mode: ["gui"],
+        platforms: ["win32", "linux", "darwin"],
+        permissions: ["fs:plugin-data"],
+        entry: { main: "./main.cjs" },
+      }),
+    );
+    writeFileSync(join(incomingVNextDir, "main.cjs"), "module.exports = { activate() {} };");
+
+    const origLoad = Module._load;
+    const mock = createMockElectron();
+    const fakeCache = { electron: { exports: mock.electronModule } };
+    Module._load = (id, parent, isMain) => {
+      if (id === "electron") return mock.electronModule;
+      return origLoad.call(Module, id, parent, isMain);
+    };
+    const fakeRequire = (id) => {
+      if (id === "electron") return fakeCache.electron.exports;
+      if (id === "@y7nt/plugin-market" || String(id).includes("plugin-market")) {
+        return {
+          createMarketService: () => ({
+            list: async () => ({
+              entries: [{ id: "market-anti-recall", version: "0.2.0" }],
+              official: {
+                usedMirror: "ghfast",
+                fetchedAt: 123456789,
+                offlineFallback: false,
+              },
+              community: {
+                usedMirror: "ghfast",
+                fetchedAt: 123456700,
+                offlineFallback: false,
+              },
+            }),
+            refresh: async () => ({
+              entries: [{ id: "market-anti-recall", version: "0.2.0" }],
+              official: {
+                usedMirror: "ghfast",
+                fetchedAt: 123456999,
+                offlineFallback: false,
+              },
+              community: {
+                usedMirror: "ghfast",
+                fetchedAt: 123456900,
+                offlineFallback: false,
+              },
+            }),
+            install: async (idArg) => {
+              const targetDir = join(pluginsDir, idArg);
+              mkdirSync(targetDir, { recursive: true });
+              writeFileSync(
+                join(targetDir, "manifest.json"),
+                JSON.stringify({
+                  manifestVersion: 2,
+                  id: idArg,
+                  name: "防撤回 vNext",
+                  version: "0.2.0",
+                  description: "中文防撤回说明",
+                  category: "privacy",
+                  replaces: ["lite-tools"],
+                  engines: { y7nt: ">=0.10.0" },
+                  mode: ["gui"],
+                  platforms: ["win32", "linux", "darwin"],
+                  permissions: ["ipc:transform", "network:external"],
+                  entry: { main: "./main.cjs" },
+                }),
+              );
+              writeFileSync(join(targetDir, "main.cjs"), "module.exports = { activate() {} };");
+              return {
+                ok: true,
+                id: idArg,
+                version: "0.2.0",
+                source: "official",
+                installDir: targetDir,
+              };
+            },
+            checkUpdates: async () => ({ ok: true, updates: [] }),
+            getSettings: () => ({ mirrorPreset: "direct", mirrorPrefix: "" }),
+            setSettings: (p) => p,
+          }),
+        };
+      }
+      return require(id);
+    };
+    fakeRequire.resolve = (id) => (id === "electron" ? "electron" : require.resolve(id));
+    fakeRequire.cache = fakeCache;
+
+    const handle = startLiveLauncher({
+      process: {
+        execPath: "C:\\Program Files\\Tencent\\QQNT\\QQ.exe",
+        argv: ["QQ.exe"],
+        processType: "browser",
+      },
+      profileOverride: profileDir,
+      resourcesPath: profileDir,
+      chainToQQ: false,
+      electronModule: mock.electronModule,
+      requireFn: fakeRequire,
+    });
+    try {
+      await handle.ready;
+
+      // y7nt:market:list & y7nt:market:refresh expose normalized sync metadata
+      const listRes = await mock.ipcHandlers.get("y7nt:market:list")({});
+      assert.equal(listRes.usedMirror, "ghfast");
+      assert.equal(listRes.fallbackUsed, true);
+      assert.equal(listRes.checkedAt, 123456789);
+      assert.equal(listRes.offlineFallback, false);
+      assert.equal(listRes.entries.length, 1);
+
+      const refreshRes = await mock.ipcHandlers.get("y7nt:market:refresh")({});
+      assert.equal(refreshRes.usedMirror, "ghfast");
+      assert.equal(refreshRes.fallbackUsed, true);
+      assert.equal(refreshRes.checkedAt, 123456999);
+      assert.equal(refreshRes.offlineFallback, false);
+
+      const getState = mock.ipcHandlers.get("y7nt:settings:getState");
+      assert.equal(
+        getState({}).plugins.some((p) => p.slug === "market-anti-recall"),
+        false,
+      );
+
+      // Install via y7nt:market:install -> IMMEDIATELY visible in getState with pendingRestart:true
+      const marketInstallRes = await mock.ipcHandlers.get("y7nt:market:install")(
+        {},
+        "market-anti-recall",
+      );
+      assert.equal(marketInstallRes.ok, true);
+
+      let entry = getState({}).plugins.find((p) => p.slug === "market-anti-recall");
+      assert.ok(entry, "newly market-installed plugin must immediately appear in getState");
+      assert.equal(entry.installed, true);
+      assert.equal(entry.pendingRestart, true);
+      assert.equal(entry.pluginFormat, "vnext");
+      assert.equal(entry.version, "0.2.0");
+      assert.equal(entry.name, "防撤回 vNext");
+      assert.equal(entry.description, "中文防撤回说明");
+      assert.equal(entry.category, "privacy");
+      assert.deepEqual(entry.replaces, ["lite-tools"]);
+      assert.equal(entry.permissionTier, "elevated");
+      assert.equal(entry.permissionStatus, "pending-approval");
+      assert.deepEqual(entry.requestedPermissions, ["ipc:transform", "network:external"]);
+      assert.deepEqual(entry.grantedPermissions, []);
+      assert.deepEqual(entry.missingPermissions, ["ipc:transform", "network:external"]);
+      assert.deepEqual(entry.addedPermissions, []);
+
+      // grantPermissions updates pendingRestart plugin status immediately
+      const grantRes = await mock.ipcHandlers.get("y7nt:settings:grantPermissions")(
+        {},
+        "market-anti-recall",
+        ["ipc:transform", "network:external"],
+        "0.2.0",
+      );
+      assert.equal(grantRes.ok, true);
+      assert.equal(grantRes.requiresRestart, true);
+      entry = getState({}).plugins.find((p) => p.slug === "market-anti-recall");
+      assert.equal(entry.pendingRestart, true);
+      assert.equal(entry.permissionStatus, "approved");
+      assert.deepEqual(entry.grantedPermissions, ["ipc:transform", "network:external"]);
+      assert.deepEqual(entry.missingPermissions, []);
+
+      // revokePermissions updates pendingRestart plugin status immediately
+      const revokeRes = await mock.ipcHandlers.get("y7nt:settings:revokePermissions")(
+        {},
+        "market-anti-recall",
+      );
+      assert.equal(revokeRes.ok, true);
+      entry = getState({}).plugins.find((p) => p.slug === "market-anti-recall");
+      assert.equal(entry.pendingRestart, true);
+      assert.equal(entry.permissionStatus, "pending-approval");
+      assert.deepEqual(entry.grantedPermissions, []);
+      assert.deepEqual(entry.missingPermissions, ["ipc:transform", "network:external"]);
+
+      // Install local vNext plugin via y7nt:settings:installPlugin -> immediately visible with pendingRestart:true
+      const localInstallRes = mock.ipcHandlers.get("y7nt:settings:installPlugin")(
+        {},
+        incomingVNextDir,
+      );
+      assert.equal(localInstallRes.ok, true);
+      const localEntry = getState({}).plugins.find((p) => p.slug === "local-vnext-safe");
+      assert.ok(localEntry, "locally installed vNext plugin must immediately appear in getState");
+      assert.equal(localEntry.installed, true);
+      assert.equal(localEntry.pendingRestart, true);
+      assert.equal(localEntry.pluginFormat, "vnext");
+      assert.equal(localEntry.version, "0.3.0");
+      assert.equal(localEntry.permissionTier, "safe");
+      assert.equal(localEntry.permissionStatus, "approved");
+      assert.equal(localEntry.category, "utility");
+      assert.deepEqual(localEntry.replaces, ["legacy-helper"]);
+    } finally {
       Module._load = origLoad;
       await handle.dispose();
       rmSync(profileDir, { recursive: true, force: true });

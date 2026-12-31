@@ -1,4 +1,4 @@
-# 安全模式与性能架构（Y7NT v0.10.1）
+# 安全模式与性能架构（Y7NT v0.10.2）
 
 Y7NT 默认采用严格的 **`safe` 安全模式**，并结合**三级权限管理器**（`标准权限（无需额外授权）` / `扩展权限` / `内核权限`，支持升级需重审与选择性内核激活）、强制 SHA-256 校验的官方插件仓库商店（`@y7nt/plugin-market`）、带 `IpcPacketPredicate` 的零通配符 O(1) IPC 快速路径、懒加载虚拟化的**三标签页设置面板**（`settings-ui-compact.ts`）、动态窗口节流、有界内存结构以及实时插件性能监控。
 
@@ -74,7 +74,7 @@ Y7NT 能够承诺的是**尽可能缩减技术暴露面**，并对每种模式�
 
 ## 3. 性能工程与实测基准
 
-以下数据均实测自 `v0.10.1` 测试套件（`packages/core/test/perf-benchmark.test.mjs`、`packages/core/test/settings-ui.test.mjs`、`packages/core/test/launcher.test.mjs`、`scripts/bundle-size-summary.mjs`）：
+以下数据均实测自 `v0.10.2` 测试套件（`packages/core/test/perf-benchmark.test.mjs`、`packages/core/test/settings-ui.test.mjs`、`packages/core/test/launcher.test.mjs`、`scripts/bundle-size-summary.mjs`）：
 
 ### IPC 热路径与零通配符谓词
 
@@ -83,7 +83,7 @@ Y7NT 能够承诺的是**尽可能缩减技术暴露面**，并对每种模式�
 | 未命中快速路径（`10,000` 次 `wc.send`，`auditPassThrough: false`） | **`1.17 ms`**（`0.12 µs/packet`） | 预算 `< 50 ms`，0 审计分配 |
 | 50 插件 / 100 `cmdName` 压测（`10,000` 混合包，1,000 命中） | **`5.78 ms`**（`0.58 µs/packet`） | 预算 `< 150 ms`（v0.6.0 为 `11.70 ms`），0 丢包/损坏 |
 | 空预加载模板（`buildPreloadBundleCode({ entries: [] })`） | **`2,241 B` raw / `844 B` gz** | 由 `scripts/bundle-size-summary.mjs` 实测 |
-| 压缩三标签页设置面板（`settings-ui-compact.ts`） | **`106,965 B` raw / `30,714 B` gz** | 含 `Y7NT 信息`/`插件管理`/`插件商店`、权限弹窗与 `configSchema` 表单 |
+| 压缩三标签页设置面板（`settings-ui-compact.ts`） | **`124,754 B` raw / `34,902 B` gz** | 含 `Y7NT 信息`/`插件管理`/`插件商店`、悬浮 Toast 通知栈、权限弹窗与 `configSchema` 表单 |
 
 核心优化手段：
 - **零通配符 `compat-ipc`：** `anyList` 与 `cmdMap` 为空时仅注册按频道定向的监听器（随监听变化自动升降级）。

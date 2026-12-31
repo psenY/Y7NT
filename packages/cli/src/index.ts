@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * `@y7nt/cli` dispatcher (`y7nt init|doctor|status|config|logs|plugin|link|unlink|migrate|launch|daemon|help`).
+ * `@y7nt/cli` dispatcher (`y7nt init|doctor|status|config|logs|plugin|market|link|unlink|migrate|launch|daemon|help`).
  */
 
 import { Y7NT_VERSION } from "@y7nt/core";
@@ -25,10 +25,18 @@ import { linkLauncher, unlinkLauncher } from "./link";
 import { formatLogsReport, readBootLogs } from "./logs";
 import { formatMigrateResult, migrateProfile } from "./migrate";
 import {
+  DEFAULT_COMMUNITY_REGISTRY_URL,
+  formatMarketList,
+  listMarketPlugins,
+} from "./market";
+import {
+  DEFAULT_OFFICIAL_REGISTRY_URL,
   MIRROR_PRESETS,
   MIRROR_PRESET_ORDER,
   applyMirrorPrefix,
+  compareSemver,
   formatPluginList,
+  formatPluginUpdateResult,
   installOfficialPlugin,
   installPlugin,
   isSafePluginSlug,
@@ -36,6 +44,7 @@ import {
   removePlugin,
   resolveMirrorPrefix,
   setPluginEnabled,
+  updatePlugins,
 } from "./plugin";
 import {
   formatPluginPermissionsReport,
@@ -54,6 +63,7 @@ import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
 
 export {
+  DEFAULT_OFFICIAL_REGISTRY_URL,
   MIRROR_PRESETS,
   MIRROR_PRESET_ORDER,
   resolveMirrorPrefix,
@@ -62,10 +72,13 @@ export {
   validateZipEntryName,
   inspectUnzipListOutput,
   applyMirrorPrefix,
+  compareSemver,
   listPlugins,
   setPluginEnabled,
   installPlugin,
   installOfficialPlugin,
+  updatePlugins,
+  formatPluginUpdateResult,
   removePlugin,
   formatPluginList,
   type CliMirrorPresetKey,
@@ -75,8 +88,24 @@ export {
   type PluginToggleResult,
   type PluginInstallResult,
   type OfficialInstallOptions,
+  type PluginUpdateOptions,
+  type PluginUpdateItem,
+  type PluginUpdateResult,
   type PluginRemoveResult,
 } from "./plugin";
+
+export {
+  DEFAULT_COMMUNITY_REGISTRY_URL,
+  normalizeMarketSource,
+  parseMarketRegistryPayload,
+  listMarketPlugins,
+  formatMarketList,
+  type MarketCliSource,
+  type MarketNotableTier,
+  type MarketListEntry,
+  type MarketListOptions,
+  type MarketListResult,
+} from "./market";
 
 export {
   Y7NT_PERMISSIONS_FILENAME,
@@ -250,6 +279,11 @@ const COMMAND_BOOLEAN_FLAGS: Readonly<Record<string, ReadonlySet<string>>> = {
     "allow-insecure-http",
     "auto-fallback-mirror",
   ]),
+  market: new Set([
+    "json",
+    "allow-insecure-http",
+    "auto-fallback-mirror",
+  ]),
 };
 
 function parseBooleanLiteral(flagName: string, raw: string): boolean {
@@ -340,7 +374,9 @@ function getHelpText(): string {
     "  y7nt plugin enable <slug> [--profile <dir>] [--json]",
     "  y7nt plugin disable <slug> [--profile <dir>] [--json]",
     "  y7nt plugin install <path.zip|manifest.json|dir|official/<id>> [--mirror direct|gh-proxy|ghfast|ghproxy-net|<url>] [--no-auto-fallback-mirror] [--registry <url>] [--profile <dir>] [--json]",
+    "  y7nt plugin update [<id>|--all] [--mirror direct|gh-proxy|ghfast|ghproxy-net|<url>] [--no-auto-fallback-mirror] [--registry <url>] [--profile <dir>] [--json]",
     "  y7nt plugin remove <slug> [--profile <dir>] [--delete-data] [--immediate] [--json]",
+    "  y7nt market list [--source official|community] [--mirror direct|gh-proxy|ghfast|ghproxy-net|<url>] [--no-auto-fallback-mirror] [--registry <url>] [--category <cat>] [--json]",
     "  y7nt link --app-dir <resources/app> --entry <entry.js> [--profile <dir>]",
     "  y7nt unlink --app-dir <resources/app>",
     "  y7nt migrate --from <dir> [--to <dir>] [--skip-redirect-pic] [--dry-run]",
@@ -810,6 +846,35 @@ export async function runCli(
           }
           return 0;
         }
+        if (sub === "update") {
+          const targetId = positionals[1];
+          const res = await updatePlugins({
+            id: flags.get("all") ? undefined : targetId,
+            all: Boolean(flags.get("all")) || !targetId,
+            profile: profileDir,
+            mirror:
+              typeof flags.get("mirror") === "string"
+                ? (flags.get("mirror") as string)
+                : undefined,
+            autoFallbackMirror: flags.get("auto-fallback-mirror") !== false,
+            registry:
+              typeof flags.get("registry") === "string"
+                ? (flags.get("registry") as string)
+                : undefined,
+            allowInsecureHttp: Boolean(flags.get("allow-insecure-http")),
+          });
+          for (const item of res.items) {
+            if (item.escalationWarning) {
+              io.stderr(item.escalationWarning);
+            }
+          }
+          if (flags.get("json")) {
+            io.stdout(JSON.stringify(res, null, 2));
+          } else {
+            io.stdout(formatPluginUpdateResult(res));
+          }
+          return res.ok ? 0 : 1;
+        }
         if (sub === "remove") {
           const slug = positionals[1];
           if (!slug) {
@@ -835,9 +900,43 @@ export async function runCli(
           return 0;
         }
         io.stderr(
-          `Unknown plugin subcommand: "${sub}". Expected list, audit, permissions, grant, revoke, enable, disable, install, or remove.`,
+          `Unknown plugin subcommand: "${sub}". Expected list, audit, permissions, grant, revoke, enable, disable, install, update, or remove.`,
         );
         return 1;
+      }
+
+      case "market": {
+        const sub = positionals[0] ?? "list";
+        if (sub !== "list") {
+          io.stderr(`Unknown market subcommand: "${sub}". Expected list.`);
+          return 1;
+        }
+        const res = await listMarketPlugins({
+          source:
+            typeof flags.get("source") === "string"
+              ? (flags.get("source") as string)
+              : undefined,
+          mirror:
+            typeof flags.get("mirror") === "string"
+              ? (flags.get("mirror") as string)
+              : undefined,
+          autoFallbackMirror: flags.get("auto-fallback-mirror") !== false,
+          registry:
+            typeof flags.get("registry") === "string"
+              ? (flags.get("registry") as string)
+              : undefined,
+          category:
+            typeof flags.get("category") === "string"
+              ? (flags.get("category") as string)
+              : undefined,
+          allowInsecureHttp: Boolean(flags.get("allow-insecure-http")),
+        });
+        if (flags.get("json")) {
+          io.stdout(JSON.stringify(res, null, 2));
+        } else {
+          io.stdout(formatMarketList(res));
+        }
+        return 0;
       }
 
       case "link": {

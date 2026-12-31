@@ -59,7 +59,9 @@ import {
   type CompatPluginRecord,
   type LiteLoaderConfigFile,
   type MarketIpcBridge,
+  type PendingRestartPluginEntry,
   type SettingsPermissionGrantSummary,
+  type SettingsPermissionStatus,
   type SettingsPermissionTier,
   type SettingsVNextPluginEntry,
 } from "./launcher/compat-loader";
@@ -493,8 +495,210 @@ export function startLiveLauncher(
   const vnextById = new Map<string, DiscoveredVNextPlugin>(
     discoveredVNext.map((entry) => [entry.manifest.id, entry]),
   );
+  const pendingRestartVNextIds = new Set<string>();
+  interface PendingRestartV4Record {
+    record: CompatPluginRecord;
+    category?: string;
+    replaces?: string[];
+    rawPermissions: string[];
+  }
+  const pendingRestartV4 = new Map<string, PendingRestartV4Record>();
   const bundledVNextIds = new Set<string>();
   let compatPluginsRef: readonly CompatPluginRecord[] = [];
+
+  const findInstalledPluginDir = (
+    pluginId: string,
+    installDirHint?: string,
+  ): string | undefined => {
+    if (
+      installDirHint &&
+      existsSync(join(installDirHint, "manifest.json")) &&
+      isPathWithinRoots(installDirHint, [host.profile.plugins])
+    ) {
+      return resolve(installDirHint);
+    }
+    const directDir = join(host.profile.plugins, pluginId);
+    if (
+      existsSync(join(directDir, "manifest.json")) &&
+      isPathWithinRoots(directDir, [host.profile.plugins])
+    ) {
+      return resolve(directDir);
+    }
+    if (!existsSync(host.profile.plugins)) return undefined;
+    const targetLower = pluginId.toLowerCase();
+    try {
+      for (const dirent of readdirSync(host.profile.plugins, { withFileTypes: true })) {
+        if (!dirent.isDirectory()) continue;
+        const candidateDir = join(host.profile.plugins, dirent.name);
+        const manifestPath = join(candidateDir, "manifest.json");
+        if (!existsSync(manifestPath)) continue;
+        try {
+          const parsed = JSON.parse(readFileSync(manifestPath, "utf8")) as Record<string, unknown>;
+          const candidateId =
+            typeof parsed.id === "string"
+              ? parsed.id.trim()
+              : typeof parsed.slug === "string"
+                ? parsed.slug.trim()
+                : "";
+          if (candidateId.toLowerCase() === targetLower) {
+            return resolve(candidateDir);
+          }
+        } catch {
+          // Ignore malformed manifest while scanning
+        }
+      }
+    } catch {
+      return undefined;
+    }
+    return undefined;
+  };
+
+  const registerPendingRestartPlugin = (info: {
+    id: string;
+    installDir?: string;
+    source?: string;
+    format?: "vnext" | "v4";
+  }): void => {
+    const pluginDir = findInstalledPluginDir(info.id, info.installDir);
+    if (!pluginDir) {
+      logBoot(
+        "WARN",
+        `Installed plugin "${info.id}" manifest.json not found in plugins dir`,
+      );
+      return;
+    }
+    const manifestPath = join(pluginDir, "manifest.json");
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(readFileSync(manifestPath, "utf8")) as unknown;
+    } catch (err) {
+      logBoot(
+        "WARN",
+        `Failed to parse manifest.json for newly installed plugin "${info.id}": ${formatErrorDetail(err)}`,
+      );
+      return;
+    }
+    if (isVNextManifestObject(parsed)) {
+      const validation = validateManifest(parsed, {
+        hostVersion: Y7NT_VERSION,
+        nodeVersion: process.versions.node,
+        electronVersion: process.versions.electron,
+        mode: host.mode,
+        platform: hostPlatform,
+      });
+      if (!validation.valid || !validation.manifest) {
+        logBoot(
+          "WARN",
+          `Newly installed vNext plugin "${info.id}" failed manifest validation: ${validation.errors.join("; ")}`,
+        );
+        return;
+      }
+      const nextEntry: DiscoveredVNextPlugin = {
+        manifest: validation.manifest,
+        pluginDir,
+      };
+      vnextById.set(validation.manifest.id, nextEntry);
+      pendingRestartVNextIds.add(validation.manifest.id);
+      pendingRestartV4.delete(validation.manifest.id);
+      logBoot(
+        "INFO",
+        `Registered pending-restart vNext plugin "${validation.manifest.id}@${validation.manifest.version}"`,
+      );
+      return;
+    }
+
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const rec = parsed as Record<string, unknown>;
+      const slug =
+        typeof rec.slug === "string" && rec.slug.trim().length > 0
+          ? rec.slug.trim()
+          : info.id;
+      const name =
+        typeof rec.name === "string" && rec.name.trim().length > 0
+          ? rec.name.trim()
+          : slug;
+      const version =
+        typeof rec.version === "string" && rec.version.trim().length > 0
+          ? rec.version.trim()
+          : "0.0.0";
+      const type =
+        typeof rec.type === "string" && rec.type.trim().length > 0
+          ? rec.type.trim()
+          : "extension";
+      const description =
+        typeof rec.description === "string" ? rec.description : undefined;
+      const rawPermissions = Array.isArray(rec.permissions)
+        ? rec.permissions.filter((p): p is string => typeof p === "string" && p.trim().length > 0)
+        : [];
+      const replaces = Array.isArray(rec.replaces)
+        ? rec.replaces.filter((r): r is string => typeof r === "string" && r.trim().length > 0)
+        : undefined;
+      const category =
+        typeof rec.category === "string" && rec.category.trim().length > 0
+          ? rec.category.trim()
+          : undefined;
+      const platform = Array.isArray(rec.platform)
+        ? rec.platform.filter((p): p is string => typeof p === "string")
+        : [hostPlatform];
+      const authors = Array.isArray(rec.authors)
+        ? (rec.authors as Array<{ name: string; link?: string }>)
+        : undefined;
+      const repository =
+        rec.repository && typeof rec.repository === "object" && !Array.isArray(rec.repository)
+          ? (rec.repository as { repo?: string; branch?: string })
+          : undefined;
+      const dependencies = Array.isArray(rec.dependencies)
+        ? rec.dependencies.filter((d): d is string => typeof d === "string")
+        : undefined;
+      const injects =
+        rec.injects && typeof rec.injects === "object" && !Array.isArray(rec.injects)
+          ? (rec.injects as { main?: string; preload?: string; renderer?: string })
+          : undefined;
+      const resolveInj = (rel?: string): string | null =>
+        rel ? resolve(pluginDir, rel) : null;
+
+      pendingRestartV4.set(slug, {
+        record: {
+          manifest: {
+            manifest_version: 4,
+            type,
+            name,
+            slug,
+            version,
+            platform,
+            ...(description !== undefined ? { description } : {}),
+            ...(typeof rec.thumb === "string" || rec.thumb === null ? { thumb: rec.thumb } : {}),
+            ...(typeof rec.thumbnail === "string" || rec.thumbnail === null
+              ? { thumbnail: rec.thumbnail }
+              : {}),
+            ...(authors ? { authors } : {}),
+            ...(repository ? { repository } : {}),
+            ...(dependencies ? { dependencies } : {}),
+            ...(rawPermissions.length > 0 ? { permissions: rawPermissions } : {}),
+            ...(injects ? { injects } : {}),
+          },
+          path: {
+            plugin: pluginDir,
+            data: join(host.profile.data, slug),
+            injects: {
+              main: resolveInj(injects?.main),
+              preload: resolveInj(injects?.preload),
+              renderer: resolveInj(injects?.renderer),
+            },
+          },
+          disabled: false,
+          incompatible: false,
+        },
+        ...(category ? { category } : {}),
+        ...(replaces && replaces.length > 0 ? { replaces } : {}),
+        rawPermissions,
+      });
+      logBoot(
+        "INFO",
+        `Registered pending-restart v4 plugin "${slug}@${version}"`,
+      );
+    }
+  };
 
   const resolveMarketBridge = (): MarketIpcBridge | undefined => {
     if (marketServiceCache !== undefined) {
@@ -841,10 +1045,11 @@ export function startLiveLauncher(
         (host.runtime?.plugins.list() ?? []).map((s) => [s.id, s]),
       );
       const out: SettingsVNextPluginEntry[] = [];
-      for (const entry of discoveredVNext) {
+      for (const entry of vnextById.values()) {
         const { manifest, pluginDir } = entry;
         const evalRes = permissionManager.evaluate(manifest);
         const runtimeSnap = statusById.get(manifest.id);
+        const isPendingRestart = pendingRestartVNextIds.has(manifest.id);
         let thumbUrl: string | undefined;
         if (manifest.icon) {
           const candidateThumb = resolve(pluginDir, manifest.icon);
@@ -862,6 +1067,7 @@ export function startLiveLauncher(
           ...(manifest.description ? { description: manifest.description } : {}),
           disabled: disabledSlugs.has(manifest.id),
           pluginPath: pluginDir,
+          ...(isPendingRestart ? { installed: true, pendingRestart: true } : {}),
           ...(manifest.category ? { category: manifest.category } : {}),
           ...(manifest.replaces && manifest.replaces.length > 0
             ? { replaces: [...manifest.replaces] }
@@ -887,6 +1093,74 @@ export function startLiveLauncher(
       return out;
     };
 
+    const buildPendingRestartV4Entries = (
+      disabledSlugs: ReadonlySet<string>,
+    ): PendingRestartPluginEntry[] => {
+      const out: PendingRestartPluginEntry[] = [];
+      for (const pending of pendingRestartV4.values()) {
+        const rec = pending.record;
+        const slug = rec.manifest.slug;
+        const grantRec = permissionManager.getGrant(slug);
+        const grantedList = grantRec ? [...grantRec.granted] : [];
+        const grantedSet = new Set(grantedList);
+        const requested = [...pending.rawPermissions];
+        const missing = requested.filter((p) => !grantedSet.has(p));
+        const tier = highestPermissionTier(requested);
+        let status: SettingsPermissionStatus = "approved";
+        if (tier !== "safe" && missing.length > 0) {
+          status = grantedList.length > 0 ? "pending-reapproval" : "pending-approval";
+        }
+        const rawThumb =
+          typeof rec.manifest.thumb === "string" && rec.manifest.thumb.length > 0
+            ? rec.manifest.thumb
+            : typeof rec.manifest.thumbnail === "string" && rec.manifest.thumbnail.length > 0
+              ? rec.manifest.thumbnail
+              : undefined;
+        let thumbUrl: string | undefined;
+        if (rawThumb) {
+          const candidateThumb = resolve(rec.path.plugin, rawThumb);
+          if (
+            existsSync(candidateThumb) &&
+            isPathWithinRoots(candidateThumb, [rec.path.plugin])
+          ) {
+            thumbUrl = pathToLocalUrl(candidateThumb);
+          }
+        }
+        out.push({
+          id: slug,
+          slug,
+          name: rec.manifest.name,
+          version: rec.manifest.version,
+          description: rec.manifest.description ?? "",
+          type: rec.manifest.type,
+          disabled: disabledSlugs.has(slug),
+          incompatible: false,
+          replacedByShim: false,
+          virtual: false,
+          pendingDelete: false,
+          pluginPath: rec.path.plugin,
+          pluginFormat: "v4",
+          installed: true,
+          pendingRestart: true,
+          permissionTier: tier,
+          permissionStatus: status,
+          requestedPermissions: requested,
+          grantedPermissions: grantedList,
+          missingPermissions: missing,
+          addedPermissions: [],
+          ...(pending.category ? { category: pending.category } : {}),
+          ...(pending.replaces && pending.replaces.length > 0
+            ? { replaces: [...pending.replaces] }
+            : {}),
+          ...(rec.manifest.authors ? { authors: rec.manifest.authors } : {}),
+          ...(rec.manifest.repository ? { repository: rec.manifest.repository } : {}),
+          ...(rec.manifest.dependencies ? { dependencies: rec.manifest.dependencies } : {}),
+          ...(thumbUrl ? { thumb: thumbUrl } : {}),
+        });
+      }
+      return out;
+    };
+
     const buildPermissionsSummary = (
       v4Plugins: readonly CompatPluginRecord[],
     ): { kernelGrantsActive: boolean; grants: SettingsPermissionGrantSummary[] } => {
@@ -898,7 +1172,8 @@ export function startLiveLauncher(
       for (const [id, rec] of Object.entries(grantsMap)) {
         if (!rec.granted || rec.granted.length === 0) continue;
         const vnextName = vnextById.get(id)?.manifest.name;
-        const name = vnextName ?? v4NameBySlug.get(id) ?? id;
+        const pendingV4Name = pendingRestartV4.get(id)?.record.manifest.name;
+        const name = vnextName ?? pendingV4Name ?? v4NameBySlug.get(id) ?? id;
         grants.push({
           id,
           name,
@@ -937,10 +1212,16 @@ export function startLiveLauncher(
       addCleanup,
       getVNextPlugins: () =>
         buildVNextSettingsEntries(compatBridge.getDisabledSlugs()),
+      getPendingRestartV4Plugins: () =>
+        buildPendingRestartV4Entries(compatBridge.getDisabledSlugs()),
+      onPluginInstalled: registerPendingRestartPlugin,
       getPermissionsSummary: buildPermissionsSummary,
       onGrantPermissions: async (id, permissions, version) => {
         const entry = vnextById.get(id);
-        const targetVersion = version ?? entry?.manifest.version ?? "0.0.0";
+        const pendingV4 = pendingRestartV4.get(id);
+        const isPendingRestart = pendingRestartVNextIds.has(id) || Boolean(pendingV4);
+        const targetVersion =
+          version ?? entry?.manifest.version ?? pendingV4?.record.manifest.version ?? "0.0.0";
         const record = permissionManager.grant(id, permissions, targetVersion);
         const grantsKernel = permissions.some(
           (p) => classifyPermissionTier(p) === "kernel",
@@ -951,8 +1232,8 @@ export function startLiveLauncher(
             !bundledVNextIds.has(id),
         );
         const canActivateMain = activateKernel || !grantsKernel;
-        const requiresRestart = !canActivateMain || needsBundleRebuild;
-        if (canActivateMain && entry && host.runtime?.plugins) {
+        const requiresRestart = isPendingRestart || !canActivateMain || needsBundleRebuild;
+        if (!isPendingRestart && canActivateMain && entry && host.runtime?.plugins) {
           const disabledSlugs = compatBridge.getDisabledSlugs();
           if (!disabledSlugs.has(id)) {
             const evalRes = permissionManager.evaluate(entry.manifest);

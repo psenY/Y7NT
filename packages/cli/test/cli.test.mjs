@@ -42,6 +42,10 @@ const {
   runDoctor,
   scaffoldPlugin,
   unlinkLauncher,
+  compareSemver,
+  updatePlugins,
+  listMarketPlugins,
+  parseMarketRegistryPayload,
 } = await import(cliBundlePath);
 
 describe("cli/init", () => {
@@ -66,11 +70,11 @@ describe("cli/init", () => {
       const uiManifest = JSON.parse(readFileSync(join(uiDir, "manifest.json"), "utf8"));
       assert.deepEqual(uiManifest.mode, ["gui"]);
 
-      // Version templates must track current 0.10.1 / TypeScript ^7.1.2 (not stale 0.1.0 / ^5.7.0)
-      assert.equal(botManifest.engines.y7nt, ">=0.10.1");
-      assert.equal(uiManifest.engines.y7nt, ">=0.10.1");
+      // Version templates must track current 0.10.2 / TypeScript ^7.1.2 (not stale 0.1.0 / ^5.7.0)
+      assert.equal(botManifest.engines.y7nt, ">=0.10.2");
+      assert.equal(uiManifest.engines.y7nt, ">=0.10.2");
       const botPkg = JSON.parse(readFileSync(join(botDir, "package.json"), "utf8"));
-      assert.equal(botPkg.devDependencies["@y7nt/sdk"], "^0.10.1");
+      assert.equal(botPkg.devDependencies["@y7nt/sdk"], "^0.10.2");
       assert.equal(botPkg.devDependencies.typescript, "^7.1.2");
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
@@ -376,10 +380,10 @@ describe("cli/version-and-flags", () => {
     const io = { stdout: (l) => out.push(l), stderr: (l) => err.push(l) };
 
     assert.equal(await runCli(["--version"], io), 0);
-    assert.equal(out[0], "0.10.1");
+    assert.equal(out[0], "0.10.2");
     out.length = 0;
     assert.equal(await runCli(["-v"], io), 0);
-    assert.equal(out[0], "0.10.1");
+    assert.equal(out[0], "0.10.2");
 
     // Invalid boolean literal on a boolean flag returns exit 1 with clear error
     err.length = 0;
@@ -470,7 +474,7 @@ describe("cli/doctor-live-and-status", () => {
       const statusRaw = out.join("\n");
       assert.equal(statusRaw.includes(secretToken), false, "status JSON must NEVER leak routerToken");
       const statusJson = JSON.parse(statusRaw);
-      assert.equal(statusJson.y7ntVersion, "0.10.1");
+      assert.equal(statusJson.y7ntVersion, "0.10.2");
       assert.equal(statusJson.securityProfile, "bot");
       assert.equal(statusJson.plugins.total, 2);
       assert.equal(statusJson.router.reachable, true);
@@ -1434,6 +1438,355 @@ describe("cli/m1-permissions-and-official-install", () => {
     } finally {
       server.close();
       rmSync(profileDir, { recursive: true, force: true });
+    }
+  });
+
+  it("updates installed vNext plugins via mock HTTP with SHA-256 verification, permission escalation notice, up-to-date handling, and missing-ID exit 1", async () => {
+    const http = await import("node:http");
+    const crypto = await import("node:crypto");
+    const profileDir = mkdtempSync(join(tmpdir(), "y7nt-cli-update-"));
+
+    // Verify compareSemver helper
+    assert.equal(compareSemver("0.1.0", "0.2.0"), -1);
+    assert.equal(compareSemver("0.2.0", "0.2.0"), 0);
+    assert.equal(compareSemver("0.3.0", "0.2.0"), 1);
+    assert.equal(compareSemver("0.2.0-beta.1", "0.2.0"), -1);
+    assert.equal(compareSemver("v1.0.0", "1.0.0"), 0);
+    assert.equal(compareSemver("not-semver", "1.0.0"), null);
+
+    // Install v0.1.0 of demo-up (Tier 0) and v0.2.0 of demo-current (already up to date)
+    mkdirSync(join(profileDir, "plugins", "demo-up"), { recursive: true });
+    writeFileSync(
+      join(profileDir, "plugins", "demo-up", "manifest.json"),
+      JSON.stringify({
+        manifestVersion: 2,
+        id: "demo-up",
+        name: "Demo Up",
+        version: "0.1.0",
+        permissions: ["fs:plugin-data"],
+      }),
+      "utf8",
+    );
+    writeFileSync(join(profileDir, "plugins", "demo-up", "index.mjs"), "export const v = 1;\n", "utf8");
+
+    mkdirSync(join(profileDir, "plugins", "demo-current"), { recursive: true });
+    writeFileSync(
+      join(profileDir, "plugins", "demo-current", "manifest.json"),
+      JSON.stringify({
+        manifestVersion: 2,
+        id: "demo-current",
+        name: "Demo Current",
+        version: "0.2.0",
+        permissions: ["ipc:observe"],
+      }),
+      "utf8",
+    );
+
+    // Build v0.2.0 zip that escalates to Tier 1 (network:external) + Tier 2 (native:listener)
+    const v2Manifest = JSON.stringify({
+      manifestVersion: 2,
+      id: "demo-up",
+      name: "Demo Up",
+      version: "0.2.0",
+      permissions: ["fs:plugin-data", "network:external", "native:listener"],
+    });
+    const v2Zip = buildStoredZipBuffer([
+      ["demo-up-0.2.0/manifest.json", v2Manifest],
+      ["demo-up-0.2.0/index.mjs", "export const v = 2;\n"],
+    ]);
+    const validSha = crypto.createHash("sha256").update(v2Zip).digest("hex");
+
+    let mode = "valid";
+    const server = http.createServer((req, res) => {
+      const addr = server.address();
+      if (req.url === "/registry.json") {
+        const sha = mode === "bad-sha" ? "f".repeat(64) : validSha;
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            schemaVersion: 1,
+            plugins: [
+              {
+                id: "demo-up",
+                name: "Demo Up",
+                version: "0.2.0",
+                zipUrl: `http://127.0.0.1:${addr.port}/demo-up-0.2.0.zip`,
+                sha256: sha,
+              },
+              {
+                id: "demo-current",
+                name: "Demo Current",
+                version: "0.2.0",
+                zipUrl: `http://127.0.0.1:${addr.port}/unused.zip`,
+                sha256: "0".repeat(64),
+              },
+            ],
+          }),
+        );
+        return;
+      }
+      if (req.url === "/demo-up-0.2.0.zip") {
+        res.writeHead(200, { "content-type": "application/zip" });
+        res.end(v2Zip);
+        return;
+      }
+      res.writeHead(404);
+      res.end("not found");
+    });
+
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address();
+    const regUrl = `http://127.0.0.1:${addr.port}/registry.json`;
+    const out = [];
+    const err = [];
+    const io = { stdout: (l) => out.push(l), stderr: (l) => err.push(l) };
+
+    try {
+      // Help lists plugin update & market list
+      assert.equal(await runCli(["help"], io), 0);
+      const helpText = out.join("\n");
+      assert.ok(helpText.includes("y7nt plugin update"));
+      assert.ok(helpText.includes("y7nt market list"));
+
+      // Missing plugin ID exits 1
+      out.length = 0;
+      err.length = 0;
+      const missingCode = await runCli(
+        ["plugin", "update", "does-not-exist", "--registry", regUrl, "--profile", profileDir],
+        io,
+      );
+      assert.equal(missingCode, 1);
+      assert.ok(err.some((l) => l.includes("not installed")));
+
+      // Tampered SHA-256 fails closed and leaves existing v0.1.0 untouched
+      mode = "bad-sha";
+      out.length = 0;
+      err.length = 0;
+      const badCode = await runCli(
+        ["plugin", "update", "demo-up", "--registry", regUrl, "--profile", profileDir],
+        io,
+      );
+      assert.equal(badCode, 1);
+      assert.ok(err.some((l) => l.includes("SHA-256 verification failed")));
+      const stillV1 = JSON.parse(readFileSync(join(profileDir, "plugins", "demo-up", "manifest.json"), "utf8"));
+      assert.equal(stillV1.version, "0.1.0");
+
+      // Valid update with --all updates demo-up, leaves demo-current up-to-date, and emits 需重新授权 warning
+      mode = "valid";
+      out.length = 0;
+      err.length = 0;
+      const okCode = await runCli(
+        ["plugin", "update", "--all", "--registry", regUrl, "--profile", profileDir, "--json"],
+        io,
+      );
+      assert.equal(okCode, 0, err.join("\n"));
+      const parsed = JSON.parse(out.join("\n"));
+      assert.equal(parsed.ok, true);
+      assert.equal(parsed.checkedCount, 2);
+      assert.equal(parsed.updatedCount, 1);
+      assert.equal(parsed.upToDateCount, 1);
+      assert.equal(parsed.usedMirror, "direct");
+
+      const updatedItem = parsed.items.find((i) => i.id === "demo-up");
+      assert.equal(updatedItem.status, "updated");
+      assert.equal(updatedItem.previousVersion, "0.1.0");
+      assert.equal(updatedItem.targetVersion, "0.2.0");
+      assert.equal(updatedItem.sha256, validSha);
+      assert.equal(updatedItem.requiresReapproval, true);
+      assert.deepEqual(updatedItem.addedPermissions, ["network:external", "native:listener"]);
+      assert.ok(updatedItem.escalationWarning.includes("需重新授权"));
+      assert.ok(err.some((l) => l.includes("需重新授权")));
+
+      const currentItem = parsed.items.find((i) => i.id === "demo-current");
+      assert.equal(currentItem.status, "up-to-date");
+
+      // On disk version is now 0.2.0
+      const nowV2 = JSON.parse(readFileSync(join(profileDir, "plugins", "demo-up", "manifest.json"), "utf8"));
+      assert.equal(nowV2.version, "0.2.0");
+      assert.equal(readFileSync(join(profileDir, "plugins", "demo-up", "index.mjs"), "utf8"), "export const v = 2;\n");
+
+      // Re-running update reports "already up to date" gracefully
+      out.length = 0;
+      err.length = 0;
+      const upToDateCode = await runCli(
+        ["plugin", "update", "--all", "--registry", regUrl, "--profile", profileDir],
+        io,
+      );
+      assert.equal(upToDateCode, 0);
+      assert.ok(out.join("\n").toLowerCase().includes("already up to date"));
+
+      // Verify mirror fallback works for plugin update registry check
+      const origFetch = globalThis.fetch;
+      const seenUrls = [];
+      globalThis.fetch = async (url) => {
+        const s = String(url);
+        seenUrls.push(s);
+        if (s.startsWith("https://raw.githubusercontent.com/")) {
+          return new Response("down", { status: 503 });
+        }
+        if (s.startsWith("https://ghfast.top/https://raw.githubusercontent.com/")) {
+          return new Response(
+            JSON.stringify({
+              schemaVersion: 1,
+              plugins: [{ id: "demo-up", version: "0.2.0", sha256: validSha, zipUrl: "https://github.com/psenY/Y7NT-Plugins/releases/download/v0.2.0/x.zip" }],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response("unexpected", { status: 500 });
+      };
+      try {
+        const fbRes = await updatePlugins({
+          id: "demo-up",
+          profile: profileDir,
+          mirror: "direct",
+          autoFallbackMirror: true,
+        });
+        assert.equal(fbRes.ok, true);
+        assert.equal(fbRes.usedMirror, "ghfast");
+        assert.equal(fbRes.upToDateCount, 1);
+      } finally {
+        globalThis.fetch = origFetch;
+      }
+    } finally {
+      server.close();
+      rmSync(profileDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("cli/market-list", () => {
+  it("lists official and community registries with mirror presets, category filter, and no fake safe badges", async () => {
+    const officialPayload = {
+      schemaVersion: 1,
+      plugins: [
+        {
+          id: "y7nt-devtools",
+          name: "开发者工具",
+          version: "0.2.0",
+          category: "dev",
+          securityProfile: "safe",
+          permissions: ["ipc:observe"],
+          replaces: [],
+        },
+        {
+          id: "y7nt-anti-recall",
+          name: "防撤回",
+          version: "0.2.0",
+          category: "privacy",
+          securityProfile: "safe",
+          permissions: ["ipc:transform"],
+          replaces: ["anti_recall"],
+        },
+        {
+          id: "y7nt-bot-onebot11",
+          name: "OneBot v11",
+          version: "0.2.0",
+          category: "bot",
+          securityProfile: "bot",
+          permissions: ["native:service", "router:http"],
+          replaces: ["OneBotApi-JS"],
+        },
+      ],
+    };
+
+    const communityPayload = [
+      {
+        slug: "LLOneBot",
+        name: "LLOneBot",
+        version: "4.0.0",
+        type: "extension",
+        repo: "LLOneBot/LLOneBot",
+        replaces: [],
+      },
+      {
+        name: "Clean Theme",
+        repo: "example/clean-theme",
+        type: "theme",
+        version: "1.2.3",
+      },
+    ];
+
+    // Direct parser checks
+    const parsedOfficial = parseMarketRegistryPayload(officialPayload, "official");
+    assert.equal(parsedOfficial.find((p) => p.id === "y7nt-devtools").tier, undefined);
+    assert.equal(parsedOfficial.find((p) => p.id === "y7nt-anti-recall").tier, "elevated");
+    assert.equal(parsedOfficial.find((p) => p.id === "y7nt-bot-onebot11").tier, "kernel");
+
+    const origFetch = globalThis.fetch;
+    const seenUrls = [];
+    globalThis.fetch = async (url) => {
+      const s = String(url);
+      seenUrls.push(s);
+      if (s.includes("psenY/Y7NT-Plugins")) {
+        return new Response(JSON.stringify(officialPayload), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (s.includes("LiteLoaderQQNT-Plugin-List")) {
+        return new Response(JSON.stringify(communityPayload), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response("not found", { status: 404 });
+    };
+
+    const out = [];
+    const err = [];
+    const io = { stdout: (l) => out.push(l), stderr: (l) => err.push(l) };
+
+    try {
+      // 1. Official registry via gh-proxy preset (text output)
+      const offCode = await runCli(["market", "list", "--source", "official", "--mirror", "gh-proxy"], io);
+      assert.equal(offCode, 0, err.join("\n"));
+      const offText = out.join("\n");
+      assert.ok(seenUrls.some((u) => u.startsWith("https://gh-proxy.com/https://raw.githubusercontent.com/psenY/Y7NT-Plugins/")));
+      assert.ok(offText.includes("Mirror : gh-proxy"));
+      assert.ok(offText.includes("y7nt-devtools v0.2.0"));
+      assert.ok(offText.includes("y7nt-anti-recall v0.2.0"));
+      assert.ok(offText.includes("[tier:elevated]"));
+      assert.ok(offText.includes("replaces=[anti_recall]"));
+      assert.ok(offText.includes("[tier:kernel]"));
+      assert.equal(offText.includes("安全"), false, "must NOT display fake 安全 badge");
+      assert.equal(offText.includes("tier:safe"), false, "must NOT display tier:safe badge");
+
+      // 2. Official registry with --category filter + --json
+      out.length = 0;
+      const catCode = await runCli(
+        ["market", "list", "--source", "official", "--mirror", "ghproxy-net", "--category", "privacy", "--json"],
+        io,
+      );
+      assert.equal(catCode, 0);
+      const catJson = JSON.parse(out.join("\n"));
+      assert.equal(catJson.usedMirror, "ghproxy-net");
+      assert.equal(catJson.totalCount, 1);
+      assert.equal(catJson.entries[0].id, "y7nt-anti-recall");
+      assert.equal(catJson.entries[0].tier, "elevated");
+      assert.deepEqual(catJson.entries[0].replaces, ["anti_recall"]);
+
+      // 3. Community registry via ghfast preset
+      out.length = 0;
+      const comRes = await listMarketPlugins({ source: "community", mirror: "ghfast" });
+      assert.equal(comRes.source, "community");
+      assert.equal(comRes.usedMirror, "ghfast");
+      assert.equal(comRes.totalCount, 2);
+      assert.equal(comRes.entries[0].tier, undefined);
+      assert.ok(seenUrls.some((u) => u.startsWith("https://ghfast.top/https://raw.githubusercontent.com/LiteLoaderQQNT/")));
+
+      const comCode = await runCli(["market", "list", "--source", "community", "--mirror", "direct", "--json"], io);
+      assert.equal(comCode, 0);
+      const comJson = JSON.parse(out.join("\n"));
+      assert.equal(comJson.usedMirror, "direct");
+      assert.equal(comJson.entries.length, 2);
+
+      // 4. Invalid --source exits 1
+      err.length = 0;
+      assert.equal(await runCli(["market", "list", "--source", "unknown"], io), 1);
+      assert.ok(err.some((l) => l.includes("Invalid --source")));
+    } finally {
+      globalThis.fetch = origFetch;
     }
   });
 });

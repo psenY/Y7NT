@@ -6,6 +6,34 @@
 
 ## [Unreleased]
 
+## [0.10.2] - 2026-12-31
+
+视觉全面焕新、商店按钮状态机完善、暗/亮不透明主题令牌与 CLI 商店/更新命令维护版本。已通过 **`247` 项自动化测试**（`237` 工作区 + `10` 示例，`0` 失败）。
+
+### Added
+- **悬浮 Toast 通知栈与主题同步（`settings-ui.ts`, `settings-ui-styles.ts`）：** 新增右上角悬浮 Toast 通知栈（最多 3 条、悬停暂停、点击关闭、`prefers-reduced-motion` 适配），配合暗/亮不透明主题令牌（暗色表面 `#23262b`、高亮文本 `#f0f2f5`、显式 `opacity:1` 与 `y7nt-toast-in` 入场动画防半透明叠底）并随面板实时同步暗/亮主题。
+- **商店完整按钮状态机（`settings-ui.ts`, `launcher.ts`, `compat-loader.ts`）：** 完整覆盖 `安装` / `安装中` / `待授权` / `待重启` / `更新 vX.Y.Z` / `✓ 已安装` 状态转换，并在安装完成后即时回写 `pendingRestart: true`。
+- **CLI 新增 `y7nt plugin update` 与 `y7nt market list`（`@y7nt/cli`）：** 支持命令行浏览官方仓库/社区列表（含分类筛选、镜像预设与自动回退）以及一键检查并更新已安装插件。
+
+### Changed
+- **商店缓存策略收紧（`@y7nt/plugin-market`）：** 将默认缓存 TTL 从 `6 h` 降至 **`15 min`**，强制刷新（`force: true` / `refresh()`）时附带 `cache: "no-store"` 并剥离 `If-None-Match` 以彻底绕过缓存，同时透传 `usedMirror` / `fallbackUsed` / `checkedAt` / `offlineFallback`。
+- **分类文案调整（`settings-ui.ts`）：** 将商店/插件分类标签 `精华` 调整为 `日常`。
+- **版本同步：** 根包、全部 **7 个工作区包**（含内部 `@y7nt/*` 依赖与 `package-lock.json`）、`Y7NT_VERSION`、`Y7NT_UI_VERSION` 与 `@y7nt/plugin-market` manifest 统一升级至 **`0.10.2`**。
+
+### Fixed
+- **设置面板视觉与布局修复（`settings-ui.ts`, `settings-ui-styles.ts`）：**
+  - 修复商店设置卡片出现约 260px 空白的布局 bug；
+  - 优化 `<select>` 在暗/亮模式下的对比度与开关控件右对齐；
+  - 增加顶部留白（`padding:20px 20px 32px`），防止内容边缘被裁切；
+  - 修复暗色模式下授权弹窗出现白底白字的问题（补全 Shadow DOM 与 `.y7nt-modal-body` 的完整暗色令牌及 `setting-modal.y7nt-theme-dark` 覆盖）。
+- **状态展示与交互细节修复（`settings-ui.ts`）：**
+  - 修复 Hero 区域矛盾徽标；
+  - 当 `!hasToken`（无 Token）时禁用复制 Token 按钮；
+  - `pending-approval` 状态下隐藏 `已启用` 徽标；
+  - 修复 `主题` 分类计数遗漏 vNext 主题插件的问题；
+  - 切换设置标签页时自动将滚动位置重置至顶部（`scrollTop = 0`）。
+- **设置面板与测试：** 序列化 `settings-ui` 实测 **`124,754 B` raw / `34,902 B` gz**，全部 **`247`** 项自动化测试通过（`237` 工作区 + `10` 示例）。
+
 ## [0.10.1] - 2026-12-31
 
 Wave B 体验、安全透明度、跨仓库兼容性与全文档中文化维护版本。已通过 **`237` 项自动化测试**（`227` 工作区 + `10` 示例，`0` 失败）。

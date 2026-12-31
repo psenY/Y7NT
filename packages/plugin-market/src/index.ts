@@ -55,6 +55,7 @@ import {
   readJsonFile,
   resolveMirrorPrefix,
   validateHttpUrl,
+  type DualRegistryResult,
   type FetchDualRegistryOptions,
   type FetchRegistrySourceOptions,
   type MirrorCandidate,
@@ -80,7 +81,6 @@ import type {
   MarketCheckUpdatesResult,
   MarketInstallResult,
   MarketListFilter,
-  MarketListResult,
   MarketRegistryEntry,
   MarketSettings,
   MarketUpdateInfo,
@@ -144,6 +144,7 @@ export {
 };
 
 export type {
+  DualRegistryResult,
   FetchRegistrySourceOptions,
   FetchDualRegistryOptions,
   MirrorCandidate,
@@ -182,8 +183,8 @@ export interface MarketInstallOptions {
 }
 
 export interface MarketService {
-  list(filter?: MarketListFilter): Promise<MarketListResult>;
-  refresh(filter?: Omit<MarketListFilter, "force">): Promise<MarketListResult>;
+  list(filter?: MarketListFilter): Promise<DualRegistryResult>;
+  refresh(filter?: Omit<MarketListFilter, "force">): Promise<DualRegistryResult>;
   install(
     entryOrId: string | MarketRegistryEntry,
     options?: MarketInstallOptions,
@@ -217,7 +218,7 @@ export function createMarketService(options: MarketServiceOptions): MarketServic
     fetchImpl: options.fetchImpl,
   });
 
-  async function list(filter?: MarketListFilter): Promise<MarketListResult> {
+  async function list(filter?: MarketListFilter): Promise<DualRegistryResult> {
     const settings = updater.getSettings();
     const raw = await fetchDualRegistry({
       profileDir: options.profileDir,
@@ -236,7 +237,7 @@ export function createMarketService(options: MarketServiceOptions): MarketServic
 
   async function refresh(
     filter?: Omit<MarketListFilter, "force">,
-  ): Promise<MarketListResult> {
+  ): Promise<DualRegistryResult> {
     return list({ ...filter, force: true });
   }
 
@@ -428,7 +429,7 @@ export const manifest: ManifestVNext = {
   manifestVersion: 2,
   id: "y7nt.plugin-market",
   name: "Y7NT Plugin Market",
-  version: "0.10.1",
+  version: "0.10.2",
   description:
     "Dual-source plugin market with ETag caching, mirror proxy support, daily official update checks, and safe ZIP installation.",
   license: "MIT",

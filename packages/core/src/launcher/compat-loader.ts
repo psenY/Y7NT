@@ -68,6 +68,8 @@ export interface SettingsVNextPluginEntry {
   description?: string;
   disabled: boolean;
   pluginPath: string;
+  installed?: boolean;
+  pendingRestart?: boolean;
   category?: string;
   replaces?: string[];
   thumb?: string;
@@ -82,6 +84,36 @@ export interface SettingsVNextPluginEntry {
   author?: string | { name: string; url?: string; email?: string };
   homepage?: string;
   error?: string;
+}
+
+export interface PendingRestartPluginEntry {
+  id: string;
+  slug: string;
+  name: string;
+  version: string;
+  description: string;
+  type: string;
+  disabled: boolean;
+  incompatible: boolean;
+  replacedByShim: boolean;
+  virtual: boolean;
+  pendingDelete: boolean;
+  pluginPath: string;
+  pluginFormat: "vnext" | "v4";
+  installed: true;
+  pendingRestart: true;
+  permissionTier: SettingsPermissionTier;
+  permissionStatus: SettingsPermissionStatus;
+  requestedPermissions: string[];
+  grantedPermissions: string[];
+  missingPermissions: string[];
+  addedPermissions: string[];
+  category?: string;
+  replaces?: string[];
+  authors?: Array<{ name: string; link?: string }>;
+  repository?: { repo?: string; branch?: string };
+  dependencies?: string[];
+  thumb?: string;
 }
 
 export interface SettingsPermissionGrantSummary {
@@ -1367,6 +1399,13 @@ export interface CompatLoaderBridgeOptions {
   addCleanup: (fn: () => void) => void;
   parseManifestV4?: (raw: unknown, sourcePath?: string) => CompatPluginRecord["manifest"];
   getVNextPlugins?: () => SettingsVNextPluginEntry[];
+  getPendingRestartV4Plugins?: () => PendingRestartPluginEntry[];
+  onPluginInstalled?: (info: {
+    id: string;
+    installDir?: string;
+    source?: string;
+    format?: "vnext" | "v4";
+  }) => void;
   getPermissionsSummary?: (
     v4Plugins: readonly CompatPluginRecord[],
   ) => SettingsPermissionsSummary;
@@ -1855,6 +1894,8 @@ export function installCompatLoaderBridge(
         pendingDelete: Object.prototype.hasOwnProperty.call(liveDeleting, vnext.id),
         pluginPath: vnext.pluginPath,
         pluginFormat: "vnext" as const,
+        ...(vnext.installed ? { installed: true } : {}),
+        ...(vnext.pendingRestart ? { pendingRestart: true } : {}),
         permissionTier: vnext.permissionTier,
         permissionStatus: vnext.permissionStatus,
         ...(vnext.requestedPermissions ? { requestedPermissions: [...vnext.requestedPermissions] } : {}),
@@ -1880,9 +1921,31 @@ export function installCompatLoaderBridge(
       });
     }
 
+    const pendingV4Entries = options.getPendingRestartV4Plugins?.() ?? [];
+    const pendingV4BySlug = new Map<string, PendingRestartPluginEntry>();
+    for (const p of pendingV4Entries) {
+      pendingV4BySlug.set(p.slug, p);
+    }
+
     for (const rec of discoveryPlugins) {
       const skipped = isSkippedCompatPlugin(rec);
       if (rec.manifest.slug === "ipc_interceptor") hasIpcShimEntry = true;
+      const pendingOverride = pendingV4BySlug.get(rec.manifest.slug);
+      if (pendingOverride) {
+        pendingV4BySlug.delete(rec.manifest.slug);
+        const conflictList = conflictsByPluginId.get(pendingOverride.slug);
+        list.push({
+          ...pendingOverride,
+          disabled: skipped ? false : liveDisabled.has(pendingOverride.slug),
+          replacedByShim: skipped,
+          pendingDelete: Object.prototype.hasOwnProperty.call(
+            liveDeleting,
+            pendingOverride.slug,
+          ),
+          ...(conflictList && conflictList.size > 0 ? { conflicts: [...conflictList] } : {}),
+        });
+        continue;
+      }
       const rawThumb =
         typeof rec.manifest.thumb === "string" && rec.manifest.thumb.length > 0
           ? rec.manifest.thumb
@@ -1927,6 +1990,17 @@ export function installCompatLoaderBridge(
               avgMs: perfStat.avgMs,
             }
           : {}),
+      });
+    }
+
+    for (const pendingV4 of pendingV4BySlug.values()) {
+      if (pendingV4.slug === "ipc_interceptor") hasIpcShimEntry = true;
+      const conflictList = conflictsByPluginId.get(pendingV4.slug);
+      list.push({
+        ...pendingV4,
+        disabled: liveDisabled.has(pendingV4.slug),
+        pendingDelete: Object.prototype.hasOwnProperty.call(liveDeleting, pendingV4.slug),
+        ...(conflictList && conflictList.size > 0 ? { conflicts: [...conflictList] } : {}),
       });
     }
 
@@ -2002,6 +2076,62 @@ export function installCompatLoaderBridge(
           error: `Invalid manifest.json (${manifestPath}): ${err instanceof Error ? err.message : String(err)}`,
         };
       }
+      if (isVNextManifestObject(rawManifest)) {
+        const rec = rawManifest as Record<string, unknown>;
+        const id = typeof rec.id === "string" ? rec.id.trim() : "";
+        if (!isSafePluginSlug(id)) {
+          return { ok: false, error: "Invalid or unsafe plugin id in manifest.json" };
+        }
+        const name = typeof rec.name === "string" ? rec.name.trim() : "";
+        if (!name) {
+          return { ok: false, error: "Manifest missing non-empty string 'name'" };
+        }
+        const version = typeof rec.version === "string" ? rec.version.trim() : "";
+        if (!version) {
+          return { ok: false, error: "Manifest missing non-empty string 'version'" };
+        }
+        const destDir = resolve(profile.plugins, id);
+        if (!isPathWithinRoots(destDir, [profile.plugins])) {
+          return { ok: false, error: "Target plugin directory escapes plugins root" };
+        }
+        mkdirSync(profile.plugins, { recursive: true });
+
+        const nonce = `${process.pid}-${randomBytes(6).toString("hex")}`;
+        stageDir = join(profile.plugins, `.${id}.staging-${nonce}`);
+        backupDir = join(profile.plugins, `.${id}.backup-${nonce}`);
+        copyDirSkippingSymlinks(sourceRoot, stageDir);
+
+        if (existsSync(destDir)) {
+          renameSync(destDir, backupDir);
+          movedToBackup = true;
+        }
+        renameSync(stageDir, destDir);
+        stageDir = undefined;
+
+        if (movedToBackup && existsSync(backupDir)) {
+          try {
+            rmSync(backupDir, { recursive: true, force: true });
+          } catch {
+            // Best-effort backup cleanup
+          }
+          movedToBackup = false;
+        }
+
+        try {
+          options.onPluginInstalled?.({ id, installDir: destDir, format: "vnext" });
+        } catch {
+          // Non-fatal pending-restart registry refresh error
+        }
+
+        return {
+          ok: true,
+          slug: id,
+          name,
+          version,
+          restartRequired: true,
+        };
+      }
+
       const manifest = options.parseManifestV4
         ? options.parseManifestV4(rawManifest, manifestPath)
         : validateManifestV4ForInstall(rawManifest, manifestPath);
@@ -2058,6 +2188,12 @@ export function installCompatLoaderBridge(
             },
           },
         };
+      }
+
+      try {
+        options.onPluginInstalled?.({ id: slug, installDir: destDir, format: "v4" });
+      } catch {
+        // Non-fatal pending-restart registry refresh error
       }
 
       return {
@@ -2419,14 +2555,106 @@ export function installCompatLoaderBridge(
         return { ok: false, error: err instanceof Error ? err.message : String(err) };
       }
     };
+    const normalizeMarketListResult = async (
+      raw: unknown,
+      bridge: MarketIpcBridge,
+    ): Promise<unknown> => {
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+        return raw;
+      }
+      const rec = raw as Record<string, unknown>;
+      if (rec.ok === false) {
+        return raw;
+      }
+      const official =
+        rec.official && typeof rec.official === "object" && !Array.isArray(rec.official)
+          ? (rec.official as Record<string, unknown>)
+          : undefined;
+      const community =
+        rec.community && typeof rec.community === "object" && !Array.isArray(rec.community)
+          ? (rec.community as Record<string, unknown>)
+          : undefined;
+
+      const usedMirror =
+        typeof rec.usedMirror === "string"
+          ? rec.usedMirror
+          : typeof official?.usedMirror === "string"
+            ? official.usedMirror
+            : typeof community?.usedMirror === "string"
+              ? community.usedMirror
+              : "";
+
+      let fallbackUsed: boolean;
+      if (typeof rec.fallbackUsed === "boolean") {
+        fallbackUsed = rec.fallbackUsed;
+      } else if (
+        typeof official?.fallbackUsed === "boolean" ||
+        typeof community?.fallbackUsed === "boolean"
+      ) {
+        fallbackUsed = Boolean(official?.fallbackUsed || community?.fallbackUsed);
+      } else {
+        let configuredPrimary = "";
+        try {
+          const settings = await bridge.getSettings();
+          if (settings && typeof settings === "object" && !Array.isArray(settings)) {
+            const s = settings as Record<string, unknown>;
+            configuredPrimary =
+              typeof s.mirrorPreset === "string" && s.mirrorPreset !== "custom"
+                ? s.mirrorPreset
+                : typeof s.mirrorPrefix === "string" && s.mirrorPrefix.trim().length > 0
+                  ? `${s.mirrorPrefix.trim().replace(/\/+$/, "")}/`
+                  : "direct";
+          }
+        } catch {
+          configuredPrimary = "";
+        }
+        fallbackUsed = Boolean(
+          configuredPrimary &&
+            ((typeof official?.usedMirror === "string" &&
+              official.usedMirror.length > 0 &&
+              official.usedMirror !== configuredPrimary) ||
+              (typeof community?.usedMirror === "string" &&
+                community.usedMirror.length > 0 &&
+                community.usedMirror !== configuredPrimary)),
+        );
+      }
+
+      const officialFetchedAt =
+        typeof official?.fetchedAt === "number" && Number.isFinite(official.fetchedAt)
+          ? official.fetchedAt
+          : 0;
+      const communityFetchedAt =
+        typeof community?.fetchedAt === "number" && Number.isFinite(community.fetchedAt)
+          ? community.fetchedAt
+          : 0;
+      const checkedAt =
+        typeof rec.checkedAt === "number" && Number.isFinite(rec.checkedAt)
+          ? rec.checkedAt
+          : Math.max(officialFetchedAt, communityFetchedAt);
+
+      const offlineFallback =
+        typeof rec.offlineFallback === "boolean"
+          ? rec.offlineFallback
+          : Boolean(official?.offlineFallback || community?.offlineFallback);
+
+      return {
+        ...rec,
+        entries: Array.isArray(rec.entries) ? rec.entries : [],
+        usedMirror,
+        fallbackUsed,
+        checkedAt,
+        offlineFallback,
+      };
+    };
+
     addHandle("y7nt:market:list", (_ev, opts) =>
-      callMarket((m) => m.list(opts)),
+      callMarket(async (m) => normalizeMarketListResult(await m.list(opts), m)),
     );
     addHandle("y7nt:market:refresh", (_ev, opts) =>
-      callMarket((m) => m.refresh(opts)),
+      callMarket(async (m) => normalizeMarketListResult(await m.refresh(opts), m)),
     );
     addHandle("y7nt:market:install", (_ev, idOrEntry, opts) =>
-      callMarket((m) => {
+      callMarket(async (m) => {
         const canonicalId =
           typeof idOrEntry === "string"
             ? idOrEntry.trim()
@@ -2439,7 +2667,30 @@ export function installCompatLoaderBridge(
         if (!canonicalId || !isSafePluginSlug(canonicalId)) {
           return { ok: false, error: "Invalid plugin id" };
         }
-        return m.install(canonicalId, opts);
+        const res = await m.install(canonicalId, opts);
+        if (
+          res &&
+          typeof res === "object" &&
+          !Array.isArray(res) &&
+          (res as { ok?: unknown }).ok === true
+        ) {
+          const rec = res as { id?: unknown; installDir?: unknown; source?: unknown };
+          const installedId =
+            typeof rec.id === "string" && isSafePluginSlug(rec.id.trim())
+              ? rec.id.trim()
+              : canonicalId;
+          const installDir =
+            typeof rec.installDir === "string" && rec.installDir.trim().length > 0
+              ? rec.installDir.trim()
+              : undefined;
+          const source = typeof rec.source === "string" ? rec.source : undefined;
+          try {
+            options.onPluginInstalled?.({ id: installedId, installDir, source });
+          } catch {
+            // Non-fatal pending-restart registry refresh error
+          }
+        }
+        return res;
       }),
     );
     addHandle("y7nt:market:checkUpdates", (_ev, opts) =>

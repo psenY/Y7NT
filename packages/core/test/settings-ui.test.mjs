@@ -845,8 +845,8 @@ describe("settings-ui/injector-and-hooks", () => {
     });
   }
 
-  it("uses Y7NT_UI_VERSION = 0.10.1 and reads dynamic bootMeta.version", async () => {
-    assert.equal(Y7NT_UI_VERSION, "0.10.1");
+  it("uses Y7NT_UI_VERSION = 0.10.2 and reads dynamic bootMeta.version", async () => {
+    assert.equal(Y7NT_UI_VERSION, "0.10.2");
 
     const env = createMockDomEnv({
       hash: "",
@@ -1638,7 +1638,7 @@ describe("preload-bundle/v061-blank-pool-and-pending-registry", () => {
     const env = createMockDomEnv({
       hash: "#/setting/settings/common",
       pathname: "/renderer/index.html",
-      bootMeta: { version: "0.10.1", installVueHelper: false },
+      bootMeta: { version: "0.10.2", installVueHelper: false },
     });
     const dom = env.buildSettingsDom();
 
@@ -2371,7 +2371,7 @@ describe("settings-ui/m1-3tab-permissions-and-market", () => {
       ok: true,
       mode: "gui",
       safeMode: false,
-      version: "0.10.1",
+      version: "0.10.2",
       profile: "C:\\test-profile",
       versions: { node: "22.0.0", electron: "40.0.0" },
       plugins: [
@@ -2432,7 +2432,7 @@ describe("settings-ui/m1-3tab-permissions-and-market", () => {
     ];
 
     const y7ntBridge = {
-      version: "0.10.1",
+      version: "0.10.2",
       mode: "gui",
       invoke: async (ch, ...args) => {
         calls.push({ ch, args });
@@ -2557,5 +2557,542 @@ describe("settings-ui/m1-3tab-permissions-and-market", () => {
 
     view.querySelector('[data-source="community-v4"]').click();
     assert.equal(view.querySelectorAll(".y7nt-badge-ok").length, 0, "community-v4 store card must not have green '安全' badge");
+  });
+});
+
+describe("settings-ui/wave1-overhaul", () => {
+  it("guards CSS regressions (.y7nt-market-mirror, .y7nt-market-row, select contrast, toast stack, reduced motion) and renames 精华 -> 日常", () => {
+    const src = serializeSettingsUiSource();
+    // 1. .y7nt-market-mirror MUST NOT use flex: 1 1 260px (caused 260px empty void inside flex-direction:column!)
+    const mirrorRule = src.match(/\.y7nt-market-mirror\{[^}]+\}/);
+    assert.ok(mirrorRule, ".y7nt-market-mirror rule must exist");
+    assert.equal(/flex\s*:\s*1\s+1\s+260px/i.test(mirrorRule[0]), false, ".y7nt-market-mirror must not contain flex:1 1 260px");
+    assert.ok(mirrorRule[0].includes("justify-content:space-between"));
+    assert.ok(mirrorRule[0].includes("flex:0 0 auto"));
+
+    // 2. Switch rows aligned right
+    const rowRule = src.match(/\.y7nt-market-row\{[^}]+\}/);
+    assert.ok(rowRule, ".y7nt-market-row rule must exist");
+    assert.ok(rowRule[0].includes("justify-content:space-between"));
+    assert.ok(rowRule[0].includes("width:100%"));
+
+    // 3. Form controls have visible border and color-scheme
+    assert.ok(src.includes("color-scheme:light dark"));
+    assert.ok(src.includes(".y7nt-toast-stack{position:fixed"));
+    assert.ok(src.includes("prefers-reduced-motion:reduce"));
+
+    // 4. Category pill renamed 精华 -> 日常
+    assert.equal(src.includes('"精华"'), false, "category label '精华' must be removed");
+    assert.equal(src.includes("'精华'"), false, "category label '精华' must be removed");
+    assert.ok(src.includes("日常"), "category label '日常' must be present");
+
+    // 5. Forbidden APIs absent
+    assert.equal(/XMLHttpRequest/i.test(src), false);
+    assert.equal(/\.sendSync\s*\(/.test(src), false);
+    assert.equal(/\bsetInterval\s*\(/.test(src), false);
+  });
+
+  it("renders floating toasts with role=status, caps at 3, click dismisses with .is-leaving, hover pauses, and auto-dismisses via timer", async () => {
+    const timers = new Map();
+    let nextTimerId = 1;
+    let fakeNow = 1000;
+    const env = createMockDomEnv({ hash: "", pathname: "/setting/settings/common" });
+    env.sandbox.Date = { now: () => fakeNow };
+    env.sandbox.setTimeout = (fn, ms) => {
+      const id = nextTimerId++;
+      timers.set(id, { fn, ms, cancelled: false });
+      return id;
+    };
+    env.sandbox.clearTimeout = (id) => {
+      const rec = timers.get(id);
+      if (rec) rec.cancelled = true;
+      timers.delete(id);
+    };
+
+    const marketSettingsCalls = [];
+    env.sandbox.y7nt.invoke = async (ch, ...args) => {
+      if (ch === "y7nt:market:getSettings") return { ok: true, settings: { autoCheckUpdates: true, mirrorPreset: "direct", mirrorPrefix: "", autoFallbackMirror: true } };
+      if (ch === "y7nt:market:setSettings") { marketSettingsCalls.push(args[0]); return { ok: true, settings: args[0] }; }
+      if (ch === "y7nt:market:list" || ch === "y7nt:market:refresh") return { ok: true, entries: [] };
+      if (ch === "y7nt:market:checkUpdates") return { ok: true, updates: [] };
+      return { ok: true };
+    };
+
+    vm.runInNewContext(serializeSettingsUiSource(), env.sandbox);
+    const dom = env.buildSettingsDom();
+    env.sandbox.__y7ntRendererRegistry.mountSettingsNow();
+    await new Promise((r) => setImmediate(r));
+
+    const marketTab = dom.settingTab.querySelector('.y7nt-nav-bar .nav-item[data-slug="y7nt-market"]');
+    marketTab.click();
+    await new Promise((r) => setImmediate(r));
+
+    // Trigger 4 transient toasts via saving mirror settings / clicking refresh
+    const view = dom.mainContent.querySelector(".y7nt-setting-view");
+    assert.ok(view.textContent.includes("日常"), "market tab must render 日常 category pill");
+    assert.equal(view.textContent.includes("精华"), false, "market tab must not render 精华 category pill");
+    assert.ok(view.querySelector(".y7nt-market-controls"), "market mirror controls cluster must exist");
+    assert.equal(view.querySelectorAll(".y7nt-market-row").length, 2, "both switch rows must use .y7nt-market-row");
+
+    const saveBtn = [...view.querySelectorAll("button")].find((b) => b.textContent === "保存");
+    saveBtn.click();
+    await new Promise((r) => setImmediate(r));
+    saveBtn.click();
+    await new Promise((r) => setImmediate(r));
+    saveBtn.click();
+    await new Promise((r) => setImmediate(r));
+
+    const stack = env.document.body.querySelector(".y7nt-toast-stack");
+    assert.ok(stack, "floating toast stack must be mounted on document.body");
+    assert.equal(stack.querySelectorAll(".y7nt-toast").length, 3);
+    assert.equal(stack.querySelectorAll(".y7nt-toast")[0].getAttribute("role"), "status");
+
+    // 4th toast caps visible count at 3 (evicts oldest)
+    saveBtn.click();
+    await new Promise((r) => setImmediate(r));
+    assert.equal(stack.querySelectorAll(".y7nt-toast").length, 3, "toast stack must cap visible toasts at 3");
+
+    // Click dismisses immediately with .is-leaving
+    const firstToast = stack.querySelectorAll(".y7nt-toast")[0];
+    firstToast.click();
+    assert.equal(firstToast.classList.contains("is-leaving"), true, "clicked toast must receive .is-leaving");
+
+    // Hover pauses timer and mouseleave resumes with remaining time
+    const secondToast = stack.querySelectorAll(".y7nt-toast")[1];
+    fakeNow += 1500;
+    const countBeforeHover = timers.size;
+    secondToast.dispatchEvent({ type: "mouseenter" });
+    assert.ok(timers.size < countBeforeHover, "mouseenter must pause toast timer");
+    secondToast.dispatchEvent({ type: "mouseleave" });
+    assert.equal(timers.size, countBeforeHover, "mouseleave must resume toast timer");
+    const resumedTimer = [...timers.values()].find((t) => t.ms > 180 && t.ms < 3800);
+    assert.ok(resumedTimer && resumedTimer.ms <= 2400 && resumedTimer.ms >= 2200, "resumed timer must use remaining ms");
+
+    // Firing all timers auto-dismisses all remaining toasts
+    for (const entry of [...timers.values()]) {
+      if (!entry.cancelled) entry.fn();
+    }
+    for (const entry of [...timers.values()]) {
+      if (!entry.cancelled) entry.fn();
+    }
+    assert.equal(stack.querySelectorAll(".y7nt-toast").length, 0, "auto-dismiss timers must remove toasts cleanly");
+    assert.ok(marketSettingsCalls.length >= 4);
+  });
+
+  it("drives truthful store button state machine: 安装 -> 安装中... -> 待授权 (opens modal) -> 待重启, plus 更新 v0.2.0 and ✓ 已安装", async () => {
+    const env = createMockDomEnv({ hash: "", pathname: "/setting/settings/common" });
+    let resolveInstall;
+    const mockState = {
+      y7ntVersion: Y7NT_UI_VERSION,
+      mode: "gui",
+      securityProfile: "safe",
+      versions: { electron: "40.2.0", chrome: "144.0.0", node: "24.0.0" },
+      profile: "C:\\mock\\profile",
+      permissions: { kernelGrantsActive: false, grants: [] },
+      conflicts: [],
+      plugins: [
+        {
+          slug: "up-to-date",
+          name: "Up To Date",
+          version: "1.0.0",
+          pluginFormat: "vnext",
+          permissionTier: "safe",
+          permissionStatus: "approved",
+          disabled: false,
+        },
+        {
+          slug: "needs-update",
+          name: "Needs Update",
+          version: "0.1.0",
+          pluginFormat: "vnext",
+          permissionTier: "safe",
+          permissionStatus: "approved",
+          disabled: false,
+        },
+      ],
+    };
+    const entries = [
+      {
+        source: "official",
+        id: "fresh-tier1",
+        name: "Fresh Tier1",
+        version: "1.0.0",
+        category: "essentials",
+        tier: "elevated",
+        permissions: ["network:external"],
+      },
+      {
+        source: "official",
+        id: "up-to-date",
+        name: "Up To Date",
+        version: "1.0.0",
+        category: "utility",
+        tier: "safe",
+      },
+      {
+        source: "official",
+        id: "needs-update",
+        name: "Needs Update",
+        version: "0.2.0",
+        category: "privacy",
+        tier: "safe",
+      },
+    ];
+
+    env.sandbox.y7nt.settings.getState = async () => mockState;
+    env.sandbox.y7nt.invoke = async (ch, ...args) => {
+      if (ch === "y7nt:market:list" || ch === "y7nt:market:refresh") return { ok: true, entries };
+      if (ch === "y7nt:market:getSettings") return { ok: true, settings: { autoCheckUpdates: true, mirrorPreset: "direct", mirrorPrefix: "", autoFallbackMirror: true } };
+      if (ch === "y7nt:market:checkUpdates") return { ok: true, updates: [] };
+      if (ch === "y7nt:market:install") {
+        return new Promise((resolve) => {
+          resolveInstall = resolve;
+        });
+      }
+      if (ch === "y7nt:settings:grantPermissions") {
+        const id = args[0];
+        const found = mockState.plugins.find((p) => p.slug === id);
+        if (found) {
+          found.permissionStatus = "approved";
+          found.missingPermissions = [];
+          found.pendingRestart = true;
+        }
+        return { ok: true, requiresRestart: true };
+      }
+      return { ok: true };
+    };
+
+    vm.runInNewContext(serializeSettingsUiSource(), env.sandbox);
+    const dom = env.buildSettingsDom();
+    env.sandbox.__y7ntRendererRegistry.mountSettingsNow();
+    await new Promise((r) => setImmediate(r));
+
+    const marketTab = dom.settingTab.querySelector('.y7nt-nav-bar .nav-item[data-slug="y7nt-market"]');
+    marketTab.click();
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+
+    const view = dom.mainContent.querySelector(".y7nt-setting-view");
+    const getCardBtn = (id) => view.querySelector(`[data-market-id="${id}"] button`);
+
+    // 1. Up-to-date installed -> disabled "✓ 已安装"
+    const upToDateBtn = getCardBtn("up-to-date");
+    assert.equal(upToDateBtn.textContent, "✓ 已安装");
+    assert.equal(upToDateBtn.disabled, true);
+
+    // 2. Installed v0.1.0 with v0.2.0 available -> "更新 v0.2.0" + "已装 v0.1.0" chip
+    const updCard = view.querySelector('[data-market-id="needs-update"]');
+    const updBtn = getCardBtn("needs-update");
+    assert.equal(updBtn.textContent, "更新 v0.2.0");
+    assert.equal(Boolean(updBtn.disabled), false);
+    assert.ok(updCard.textContent.includes("已装 v0.1.0"));
+
+    // 3. Not installed -> "安装" -> "安装中..." -> "待授权" -> click opens modal -> approve -> "待重启"
+    const freshBtn = getCardBtn("fresh-tier1");
+    assert.equal(freshBtn.textContent, "安装");
+    assert.equal(Boolean(freshBtn.disabled), false);
+    freshBtn.click();
+
+    const busyBtn = getCardBtn("fresh-tier1");
+    assert.equal(busyBtn.textContent, "安装中...");
+    assert.equal(busyBtn.disabled, true);
+
+    // Resolve install with Tier 1 approval required
+    resolveInstall({
+      ok: true,
+      id: "fresh-tier1",
+      version: "1.0.0",
+      requiresApproval: true,
+      permissionTier: "elevated",
+      requiredPermissions: ["network:external"],
+    });
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+
+    const permModal = dom.mainContent.querySelector('[data-modal="permissions"]');
+    assert.equal(permModal.hasAttribute("is-active"), true, "auto-opens modal after Tier 1 install");
+    // Cancel modal -> button MUST show amber "待授权" and clicking it re-opens modal!
+    const cancelModalBtn = [...permModal.querySelectorAll("button")].find((b) => b.textContent === "取消");
+    cancelModalBtn.click();
+    assert.equal(permModal.hasAttribute("is-active"), false);
+
+    const pendingAuthBtn = getCardBtn("fresh-tier1");
+    assert.equal(pendingAuthBtn.textContent, "待授权");
+    assert.equal(Boolean(pendingAuthBtn.disabled), false);
+    assert.equal(pendingAuthBtn.classList.contains("y7nt-btn-warn"), true);
+    pendingAuthBtn.click();
+    assert.equal(permModal.hasAttribute("is-active"), true, "clicking 待授权 opens approval modal");
+
+    // Approve in modal -> button flips to disabled amber-outline "待重启"!
+    const confirmBtn = permModal.querySelector('[data-perm-confirm="1"]');
+    confirmBtn.click();
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+
+    const pendingRestartBtn = getCardBtn("fresh-tier1");
+    assert.equal(pendingRestartBtn.textContent, "待重启");
+    assert.equal(pendingRestartBtn.disabled, true);
+    assert.equal(pendingRestartBtn.classList.contains("y7nt-btn-warn-outline"), true);
+    assert.equal(pendingRestartBtn.getAttribute("title"), "已安装，重启 QQ 后生效");
+  });
+});
+
+describe("settings-ui/wave2-refinements", () => {
+  it("keeps toast and modal backgrounds solid/opaque with explicit light & dark tokens and crisp warn-outline/installed contrast", () => {
+    const src = serializeSettingsUiSource();
+
+    // 1. .y7nt-toast background has NO rgba transparency and defines solid light/dark rules
+    const toastRule = src.match(/\.y7nt-toast\{[^}]+\}/);
+    assert.ok(toastRule, ".y7nt-toast rule must exist");
+    const toastBg = toastRule[0].match(/background(?:-color)?:([^;}]+)/);
+    assert.ok(toastBg && !/rgba\(/i.test(toastBg[1]), `.y7nt-toast background must be opaque (no rgba): ${toastBg?.[1]}`);
+    assert.ok(src.includes('.y7nt-toast-stack.y7nt-theme-dark'), "toast dark class override must exist");
+    assert.ok(src.includes('[q-theme="dark"] .y7nt-toast-stack'), "toast q-theme=dark override must exist");
+    assert.ok(src.includes("#23262b") && src.includes("#eef1f5"), "solid dark surface & text colors must be defined");
+
+    // 2. .y7nt-modal-body and SettingModal Shadow DOM re-define full token set with dark overrides
+    const modalBodyRules = [...src.matchAll(/\.y7nt-modal-body\{[^}]+\}/g)].map((m) => m[0]);
+    const modalBodyRule = modalBodyRules.find((r) => r.includes("--s:"));
+    assert.ok(modalBodyRule, ".y7nt-modal-body token rule must exist");
+    for (const tok of ["--s:", "--si:", "--i:", "--i2:", "--bd:", "--bds:", "--dg:", "--dgb:", "--wa:", "--wab:"]) {
+      assert.ok(modalBodyRule.includes(tok), `.y7nt-modal-body must define ${tok}`);
+    }
+    assert.ok(src.includes(":host-context([q-theme="), "SettingModal Shadow DOM must handle q-theme dark");
+    assert.ok(src.includes("setting-modal.y7nt-theme-dark .y7nt-modal-body"), "slotted modal body dark override must exist");
+    assert.ok(src.includes("color:#b45309"), "light mode warn-outline must use #b45309");
+    assert.ok(src.includes("color:#fbbf24"), "dark mode warn-outline must use #fbbf24");
+    assert.ok(src.includes("color:#15803d"), "light mode installed button must use #15803d");
+    assert.ok(src.includes("color:#4ade80"), "dark mode installed button must use #4ade80");
+  });
+
+  it("syncs toast and modal theme class + computed tokens from panel across dark/light switches", async () => {
+    const env = createMockDomEnv({ hash: "", pathname: "/setting/settings/common" });
+    const styleProps = (obj) => {
+      const map = new Map();
+      obj.setProperty = (k, v) => map.set(k, v);
+      obj.getPropertyValue = (k) => map.get(k) || "";
+      obj._map = map;
+      return obj;
+    };
+    const origCreateEl = env.document.createElement;
+    env.document.createElement = (tag) => {
+      const el = origCreateEl(tag);
+      styleProps(el.style);
+      return el;
+    };
+
+    let activeTheme = "dark";
+    env.document.documentElement.setAttribute("q-theme", activeTheme);
+    env.sandbox.getComputedStyle = () => ({
+      getPropertyValue: (k) => {
+        const darkMap = {
+          "--s": "rgba(127,127,127,0.07)",
+          "--si": "#2c3037",
+          "--i": "#eef1f5",
+          "--i2": "#a5adb8",
+          "--bd": "#3a404a",
+          "--bds": "#4c5461",
+          "--dg": "#f87171",
+          "--dgb": "rgba(248,113,113,0.42)",
+          "--wa": "#fbbf24",
+          "--wab": "rgba(251,191,36,0.42)",
+        };
+        const lightMap = {
+          "--s": "#ffffff",
+          "--si": "#f3f4f6",
+          "--i": "#1a1d21",
+          "--i2": "#5c6470",
+          "--bd": "#d0d5dd",
+          "--bds": "#b8c0cc",
+          "--dg": "#dc2626",
+          "--dgb": "rgba(220,38,38,0.36)",
+          "--wa": "#b45309",
+          "--wab": "rgba(180,83,9,0.36)",
+        };
+        return (activeTheme === "dark" ? darkMap : lightMap)[k] || "";
+      },
+    });
+    env.sandbox.y7nt.invoke = async (ch) => {
+      if (ch === "y7nt:market:getSettings") return { ok: true, settings: { autoCheckUpdates: true, mirrorPreset: "direct", mirrorPrefix: "", autoFallbackMirror: true } };
+      if (ch === "y7nt:market:setSettings") return { ok: true, settings: { autoCheckUpdates: true, mirrorPreset: "direct", mirrorPrefix: "", autoFallbackMirror: true } };
+      if (ch === "y7nt:market:list") return { ok: true, entries: [] };
+      if (ch === "y7nt:market:checkUpdates") return { ok: true, updates: [] };
+      return { ok: true };
+    };
+
+    vm.runInNewContext(serializeSettingsUiSource(), env.sandbox);
+    const dom = env.buildSettingsDom();
+    env.sandbox.__y7ntRendererRegistry.mountSettingsNow();
+    await new Promise((r) => setImmediate(r));
+
+    const marketTab = dom.settingTab.querySelector('.y7nt-nav-bar .nav-item[data-slug="y7nt-market"]');
+    marketTab.click();
+    await new Promise((r) => setImmediate(r));
+
+    const view = dom.mainContent.querySelector(".y7nt-setting-view");
+    const saveBtn = [...view.querySelectorAll("button")].find((b) => b.textContent === "保存");
+    saveBtn.click();
+    await new Promise((r) => setImmediate(r));
+
+    const stack = env.document.body.querySelector(".y7nt-toast-stack");
+    assert.ok(stack, "toast stack must exist");
+    assert.equal(stack.classList.contains("y7nt-theme-dark"), true);
+    assert.equal(stack.style.getPropertyValue("--s"), "#23262b", "translucent --s must be upgraded to solid dark #23262b");
+    assert.equal(stack.style.getPropertyValue("--i"), "#eef1f5");
+    assert.equal(stack.style.getPropertyValue("--bds"), "#4c5461");
+
+    // Switch live to light mode and trigger another toast + open modal
+    activeTheme = "light";
+    env.document.documentElement.setAttribute("q-theme", activeTheme);
+    saveBtn.click();
+    await new Promise((r) => setImmediate(r));
+    assert.equal(stack.classList.contains("y7nt-theme-light"), true);
+    assert.equal(stack.classList.contains("y7nt-theme-dark"), false);
+    assert.equal(stack.style.getPropertyValue("--s"), "#ffffff");
+    assert.equal(stack.style.getPropertyValue("--i"), "#1a1d21");
+
+    const permModal = dom.mainContent.querySelector('[data-modal="permissions"]');
+    permModal.setActive(true);
+    assert.equal(permModal.classList.contains("y7nt-theme-light"), true);
+    assert.equal(permModal.style.getPropertyValue("--s"), "#ffffff");
+    activeTheme = "dark";
+    env.document.documentElement.setAttribute("q-theme", activeTheme);
+    permModal.update();
+    assert.equal(permModal.classList.contains("y7nt-theme-dark"), true);
+    assert.equal(permModal.style.getPropertyValue("--t-bg"), "#23262b");
+  });
+
+  it("fixes hero contradictory pills, disables copy token when !hasToken, hides 已启用 on pending-approval, counts vNext theme under 主题, and resets scrollTop on tab switch", async () => {
+    const env = createMockDomEnv({ hash: "", pathname: "/setting/settings/common" });
+    let mockState = {
+      y7ntVersion: Y7NT_UI_VERSION,
+      mode: "gui",
+      securityProfile: "safe",
+      wrapperHooked: false,
+      sessionAttached: false,
+      routerUrl: "",
+      hasRouterToken: false,
+      versions: { electron: "40.2.0", chrome: "144.0.0", node: "24.0.0" },
+      profile: "C:\\mock\\profile",
+      permissions: { kernelGrantsActive: true, grants: [] },
+      conflicts: [],
+      plugins: [
+        {
+          slug: "y7nt-style-studio",
+          name: "样式工坊",
+          version: "0.2.0",
+          pluginFormat: "vnext",
+          category: "theme",
+          permissionTier: "safe",
+          permissionStatus: "approved",
+          disabled: false,
+        },
+        {
+          slug: "y7nt-anti-recall",
+          name: "防撤回",
+          version: "0.2.0",
+          pluginFormat: "vnext",
+          category: "privacy",
+          permissionTier: "elevated",
+          permissionStatus: "approved",
+          disabled: false,
+        },
+        {
+          slug: "y7nt-bot-onebot11",
+          name: "OneBot v11",
+          version: "0.2.0",
+          pluginFormat: "vnext",
+          category: "bot",
+          permissionTier: "kernel",
+          permissionStatus: "pending-approval",
+          requestedPermissions: ["native:service"],
+          missingPermissions: ["native:service"],
+          disabled: false,
+        },
+        {
+          slug: "y7nt-reauth",
+          name: "Reauth Demo",
+          version: "0.2.0",
+          pluginFormat: "vnext",
+          category: "utility",
+          permissionTier: "elevated",
+          permissionStatus: "pending-reapproval",
+          requestedPermissions: ["network:external"],
+          disabled: false,
+        },
+      ],
+    };
+    env.sandbox.y7nt.settings.getState = async () => mockState;
+    env.sandbox.y7nt.invoke = async (ch) => {
+      if (ch === "y7nt:market:getSettings") return { ok: true, settings: { autoCheckUpdates: true, mirrorPreset: "direct", mirrorPrefix: "", autoFallbackMirror: true } };
+      if (ch === "y7nt:market:list") return { ok: true, entries: [] };
+      if (ch === "y7nt:market:checkUpdates") return { ok: true, updates: [] };
+      return { ok: true };
+    };
+
+    vm.runInNewContext(serializeSettingsUiSource(), env.sandbox);
+    const dom = env.buildSettingsDom();
+    env.sandbox.__y7ntRendererRegistry.mountSettingsNow();
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+
+    const infoTab = dom.settingTab.querySelector('.y7nt-nav-bar .nav-item[data-slug="y7nt"]');
+    const pluginsTab = dom.settingTab.querySelector('.y7nt-nav-bar .nav-item[data-slug="y7nt-plugins"]');
+    const marketTab = dom.settingTab.querySelector('.y7nt-nav-bar .nav-item[data-slug="y7nt-market"]');
+    const view = dom.mainContent.querySelector(".y7nt-setting-view");
+
+    // 1. Hero pill: safe + kernelGrantsActive + !wrapperHooked => single honest pill (NO "零内核触碰")
+    infoTab.click();
+    const heroText = view.querySelector(".y7nt-hero").textContent;
+    assert.equal(heroText.includes("零内核触碰"), false, "hero must not contradict kernelGrantsActive with 零内核触碰");
+    assert.ok(heroText.includes("内核权限已授权 · 重启后生效"));
+
+    // 2. Copy Token button disabled when !hasRouterToken
+    const copyBtn = [...view.querySelectorAll("button")].find((b) => b.textContent.includes("复制 Token"));
+    assert.ok(copyBtn);
+    assert.equal(copyBtn.disabled, true, "复制 Token must be disabled when !hasRouterToken");
+    assert.equal(copyBtn.getAttribute("title"), "当前处于安全模式，无本地 Router Token");
+
+    // Switch to kernelHooked state and verify pill switches to 内核模式 · 已授权插件
+    mockState = { ...mockState, securityProfile: "bot", wrapperHooked: true, hasRouterToken: true };
+    const refreshBtn = [...view.querySelectorAll("button")].find((b) => b.textContent.includes("刷新"));
+    refreshBtn.click();
+    await new Promise((r) => setImmediate(r));
+    assert.ok(view.querySelector(".y7nt-hero").textContent.includes("内核模式 · 已授权插件"));
+    assert.equal(copyBtn.disabled, false, "复制 Token must re-enable when hasRouterToken is true");
+
+    // 3. Scroll reset on tab switch
+    view.scrollTop = 420;
+    dom.mainContent.scrollTop = 180;
+    pluginsTab.click();
+    assert.equal(view.scrollTop, 0, "switching to 插件管理 must reset settingView.scrollTop");
+    assert.equal(dom.mainContent.scrollTop, 0, "switching to 插件管理 must reset ancestor scrollTop");
+
+    // 4. pending-approval and pending-reapproval hide green 已启用 badge
+    const onebotCard = view.querySelector('[data-slug="y7nt-bot-onebot11"]');
+    assert.ok(onebotCard.textContent.includes("待授权"));
+    assert.ok(onebotCard.textContent.includes("内核权限"));
+    assert.equal(onebotCard.textContent.includes("已启用"), false, "pending-approval card must not show 已启用");
+
+    const reauthCard = view.querySelector('[data-slug="y7nt-reauth"]');
+    assert.ok(reauthCard.textContent.includes("需重审"));
+    assert.ok(reauthCard.textContent.includes("扩展权限"));
+    assert.equal(reauthCard.textContent.includes("已启用"), false, "pending-reapproval card must not show 已启用");
+
+    // 5. vNext category="theme" counts under 主题, other vNext plugins count under 扩展
+    const themePill = view.querySelector('.y7nt-filter-pill[data-filter="theme"]');
+    const extPill = view.querySelector('.y7nt-filter-pill[data-filter="extension"]');
+    assert.equal(themePill.querySelector(".y7nt-filter-count").textContent, "1", "样式工坊 must count under 主题");
+    assert.equal(extPill.querySelector(".y7nt-filter-count").textContent, "3", "other 3 vNext plugins must count under 扩展");
+    themePill.click();
+    const themeCards = view.querySelectorAll(".y7nt-plugin-card");
+    assert.equal(themeCards.length, 1);
+    assert.equal(themeCards[0].getAttribute("data-slug"), "y7nt-style-studio");
+
+    // 6. Scroll reset switching to 插件商店
+    view.scrollTop = 310;
+    marketTab.click();
+    assert.equal(view.scrollTop, 0, "switching to 插件商店 must reset settingView.scrollTop");
   });
 });

@@ -37,7 +37,7 @@ export const DEFAULT_OFFICIAL_REGISTRY_URL =
 export const DEFAULT_COMMUNITY_REGISTRY_URL =
   "https://raw.githubusercontent.com/LiteLoaderQQNT/LiteLoaderQQNT-Plugin-List/v4/plugins.json";
 
-export const DEFAULT_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+export const DEFAULT_CACHE_TTL_MS = 15 * 60 * 1000;
 export const DEFAULT_FETCH_TIMEOUT_MS = 15_000;
 export const MAX_REGISTRY_REDIRECTS = 5;
 export const MAX_REGISTRY_JSON_BYTES = 10 * 1024 * 1024;
@@ -698,6 +698,7 @@ async function fetchJsonWithRedirects(
     allowInsecureHttp: boolean;
     fetchImpl: typeof fetch;
     mirrorPrefix?: string;
+    force?: boolean;
   },
 ): Promise<Response> {
   let currentUrl = validateHttpUrl(initialUrl, options.allowInsecureHttp).toString();
@@ -705,12 +706,14 @@ async function fetchJsonWithRedirects(
   let redirects = 0;
 
   while (true) {
-    const res = await options.fetchImpl(currentUrl, {
+    const fetchInit: RequestInit = {
       method: "GET",
       headers: currentHeaders,
       redirect: "manual",
       signal: AbortSignal.timeout(options.timeoutMs),
-    });
+      ...(options.force ? { cache: "no-store" } : {}),
+    };
+    const res = await options.fetchImpl(currentUrl, fetchInit);
 
     if (!isRedirectStatus(res.status)) {
       return res;
@@ -755,15 +758,16 @@ export async function fetchRegistrySource(
   const primaryEffectiveUrl = applyMirrorPrefix(canonicalUrl, primary.prefix);
   validateHttpUrl(primaryEffectiveUrl, allowInsecureHttp);
 
-  const cache = readCacheFile(options.profileDir);
-  const cached = cache.sources[options.source];
+  const isForce = Boolean(options.force);
+  const cache = isForce ? undefined : readCacheFile(options.profileDir);
+  const cached = cache?.sources[options.source];
   const cacheMatchesCanonical =
     cached !== undefined &&
     ((cached.canonicalUrl ?? cached.url) === canonicalUrl ||
       cached.url === primaryEffectiveUrl);
 
   if (
-    !options.force &&
+    !isForce &&
     cacheMatchesCanonical &&
     now - cached.fetchedAt < ttlMs &&
     now >= cached.fetchedAt
@@ -797,15 +801,18 @@ export async function fetchRegistrySource(
     lastEffectiveUrl = effectiveUrl;
     lastMirrorLabel = candidate.label;
 
-    const cachedEtag = cacheMatchesCanonical
-      ? (cached.etags?.[effectiveUrl] ??
-        (cached.url === effectiveUrl ? cached.etag : undefined))
-      : undefined;
+    const cachedEtag =
+      !isForce && cacheMatchesCanonical
+        ? (cached.etags?.[effectiveUrl] ??
+          (cached.url === effectiveUrl ? cached.etag : undefined))
+        : undefined;
 
     const headers: Record<string, string> = {
       Accept: "application/json",
     };
-    if (cachedEtag) {
+    if (isForce) {
+      headers["Cache-Control"] = "no-cache";
+    } else if (cachedEtag) {
       headers["If-None-Match"] = cachedEtag;
     }
 
@@ -815,9 +822,10 @@ export async function fetchRegistrySource(
         allowInsecureHttp,
         fetchImpl,
         mirrorPrefix: candidate.prefix,
+        force: isForce,
       });
 
-      if (response.status === 304 && cacheMatchesCanonical) {
+      if (!isForce && response.status === 304 && cacheMatchesCanonical) {
         const nextEtag = response.headers.get("etag") ?? cachedEtag;
         const nextEtags: Record<string, string> = { ...(cached.etags ?? {}) };
         if (nextEtag) {
@@ -832,7 +840,7 @@ export async function fetchRegistrySource(
           payload: cached.payload,
         };
         writeCacheSource(options.profileDir, options.source, refreshedRecord);
-        return {
+        const result: MarketSourceFetchResult & { fallbackUsed?: boolean } = {
           source: options.source,
           url: effectiveUrl,
           entries: parseRegistryPayload(cached.payload, options.source),
@@ -842,7 +850,9 @@ export async function fetchRegistrySource(
           notModified: true,
           offlineFallback: false,
           usedMirror: candidate.label,
+          fallbackUsed: candidate.label !== primary.label,
         };
+        return result;
       }
 
       if (!response.ok) {
@@ -858,9 +868,8 @@ export async function fetchRegistrySource(
         options.source,
       );
       const etag = response.headers.get("etag") ?? undefined;
-      const nextEtags: Record<string, string> = cacheMatchesCanonical
-        ? { ...(cached.etags ?? {}) }
-        : {};
+      const nextEtags: Record<string, string> =
+        !isForce && cacheMatchesCanonical ? { ...(cached.etags ?? {}) } : {};
       if (etag) {
         nextEtags[effectiveUrl] = etag;
       }
@@ -874,7 +883,7 @@ export async function fetchRegistrySource(
       };
       writeCacheSource(options.profileDir, options.source, record);
 
-      return {
+      const result: MarketSourceFetchResult & { fallbackUsed?: boolean } = {
         source: options.source,
         url: effectiveUrl,
         entries: parseRegistryPayload(payload, options.source),
@@ -884,7 +893,9 @@ export async function fetchRegistrySource(
         notModified: false,
         offlineFallback: false,
         usedMirror: candidate.label,
+        fallbackUsed: candidate.label !== primary.label,
       };
+      return result;
     } catch (err) {
       lastError = err instanceof Error ? err.message : String(err);
       if (!isFallbackEligibleError(err)) {
@@ -893,23 +904,33 @@ export async function fetchRegistrySource(
     }
   }
 
-  if (cacheMatchesCanonical) {
-    return {
+  const fallbackCached = isForce
+    ? readCacheFile(options.profileDir).sources[options.source]
+    : cached;
+  const fallbackMatchesCanonical =
+    fallbackCached !== undefined &&
+    ((fallbackCached.canonicalUrl ?? fallbackCached.url) === canonicalUrl ||
+      fallbackCached.url === primaryEffectiveUrl);
+
+  if (fallbackMatchesCanonical && fallbackCached) {
+    const result: MarketSourceFetchResult & { fallbackUsed?: boolean } = {
       source: options.source,
       url: lastEffectiveUrl,
-      entries: parseRegistryPayload(cached.payload, options.source),
+      entries: parseRegistryPayload(fallbackCached.payload, options.source),
       etag:
-        cached.etags?.[primaryEffectiveUrl] ??
-        (cached.url === primaryEffectiveUrl ? cached.etag : undefined),
-      fetchedAt: cached.fetchedAt,
+        fallbackCached.etags?.[primaryEffectiveUrl] ??
+        (fallbackCached.url === primaryEffectiveUrl ? fallbackCached.etag : undefined),
+      fetchedAt: fallbackCached.fetchedAt,
       fromCache: true,
       notModified: false,
       offlineFallback: true,
       usedMirror: lastMirrorLabel,
+      fallbackUsed: lastMirrorLabel !== primary.label,
       error: lastError,
     };
+    return result;
   }
-  return {
+  const result: MarketSourceFetchResult & { fallbackUsed?: boolean } = {
     source: options.source,
     url: lastEffectiveUrl,
     entries: [],
@@ -918,8 +939,17 @@ export async function fetchRegistrySource(
     notModified: false,
     offlineFallback: false,
     usedMirror: lastMirrorLabel,
+    fallbackUsed: lastMirrorLabel !== primary.label,
     error: lastError,
   };
+  return result;
+}
+
+export interface DualRegistryResult extends MarketListResult {
+  usedMirror?: string;
+  fallbackUsed?: boolean;
+  checkedAt?: number;
+  offlineFallback?: boolean;
 }
 
 export interface FetchDualRegistryOptions {
@@ -935,7 +965,7 @@ export interface FetchDualRegistryOptions {
 
 export async function fetchDualRegistry(
   options: FetchDualRegistryOptions,
-): Promise<MarketListResult> {
+): Promise<DualRegistryResult> {
   const [official, community] = await Promise.all([
     fetchRegistrySource({
       profileDir: options.profileDir,
@@ -983,11 +1013,22 @@ export async function fetchDualRegistry(
     );
   }
 
+  const officialMeta = official as MarketSourceFetchResult & { fallbackUsed?: boolean };
+  const communityMeta = community as MarketSourceFetchResult & { fallbackUsed?: boolean };
+  const usedMirror = officialMeta.usedMirror ?? communityMeta.usedMirror ?? "";
+  const fallbackUsed = Boolean(officialMeta.fallbackUsed || communityMeta.fallbackUsed);
+  const checkedAt = Math.max(official.fetchedAt || 0, community.fetchedAt || 0);
+  const offlineFallback = Boolean(official.offlineFallback || community.offlineFallback);
+
   return {
     entries: mergeRegistryEntries(official.entries, community.entries),
     official,
     community,
     warnings,
+    usedMirror,
+    fallbackUsed,
+    checkedAt,
+    offlineFallback,
   };
 }
 

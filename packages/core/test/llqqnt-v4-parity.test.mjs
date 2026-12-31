@@ -562,7 +562,7 @@ describe("llqqnt-v4-parity/store-metadata-shell-and-hooks", () => {
 
 describe("llqqnt-v4-parity/preload-and-renderer-order", () => {
   const baseData = {
-    versions: { y7nt: "0.10.1", qqnt: "9.9.33" },
+    versions: { y7nt: "0.10.2", qqnt: "9.9.33" },
     os: { platform: "win32" },
     package: {
       liteloader: { name: "LiteLoaderQQNT", version: "4.0.0", repository: { url: "https://github.com/LiteLoaderQQNT/LiteLoaderQQNT" } },
@@ -576,7 +576,7 @@ describe("llqqnt-v4-parity/preload-and-renderer-order", () => {
     const bundle = buildLivePreloadBundleCode({
       liteLoaderData: baseData,
       mode: "gui",
-      y7ntVersion: "0.10.1",
+      y7ntVersion: "0.10.2",
       installVueHelper: false,
       settingsUiUrl: "y7nt://internal/settings-ui.js",
       plugins: [
@@ -644,7 +644,7 @@ describe("llqqnt-v4-parity/preload-and-renderer-order", () => {
     const bundle = buildLivePreloadBundleCode({
       liteLoaderData: baseData,
       mode: "gui",
-      y7ntVersion: "0.10.1",
+      y7ntVersion: "0.10.2",
       installVueHelper: true,
       vueHookSource,
       settingsUiUrl: "y7nt://internal/settings-ui.js",
