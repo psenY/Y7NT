@@ -288,7 +288,7 @@ describe("@y7nt/sdk schema and testing mocks", () => {
       id: "safe-ui",
       name: "Safe UI",
       version: "1.0.0",
-      engines: { y7nt: ">=0.9.0" },
+      engines: { y7nt: ">=0.10.0" },
       mode: ["gui"],
       platforms: ["win32"],
       entry: { renderer: "./r.js" },

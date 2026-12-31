@@ -297,12 +297,12 @@ export const manifest: ManifestVNext = {
   manifestVersion: 2,
   id: "y7nt.plugin-market",
   name: "Y7NT Plugin Market",
-  version: "0.9.0",
+  version: "0.10.0",
   description:
     "Dual-source plugin market with ETag caching, mirror proxy support, daily official update checks, and safe ZIP installation.",
   license: "MIT",
   engines: {
-    y7nt: ">=0.9.0",
+    y7nt: ">=0.10.0",
     node: ">=22.0.0",
   },
   mode: ["gui", "headless"],

@@ -6,6 +6,45 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-31
+
+Milestones 1–3 release: **3-tier Permission Manager**, **dual-track Manifest vNext + LLQQNT v4 loader**, **built-in `@y7nt/plugin-market`**, **3-tab Settings UI**, CLI permission/store tooling, and companion official plugin repository **[`psenY/Y7NT-Plugins`](https://github.com/psenY/Y7NT-Plugins)** (**6 Manifest vNext plugins**, led by **`y7nt-bot-onebot11`**). Verified with **`230` automated tests** (`220` workspace + `10` examples, `0` failures).
+
+### Added
+- **3-Tier Permission Manager (`@y7nt/sdk`, `@y7nt/core`, `@y7nt/cli`):**
+  - Classified permissions into **Tier 0 `safe`** (`fs:plugin-data`, `storage:global`, `window:observe`, `preload:register`, `scheme:register`, `ipc:observe`), **Tier 1 `elevated`** (`ipc:transform`, `window:control`, `network:external`, `router:http`, `router:ws`, `storage:account`), and **Tier 2 `kernel`** (`native:read`, `native:listener`, `native:service`).
+  - Added `PermissionManager` (`packages/core/src/runtime/permission-manager.ts`) persisting atomic grants to `<profile>/configs/y7nt-permissions.json` (`schemaVersion: 1`) with safe plugin-ID validation, `pending-approval` gating, and automatic **`pending-reapproval`** when a plugin upgrade requests new elevated or kernel permissions.
+  - Added `classifyManifestTier()`, `classifyPermissionTier()`, `getRequiredApprovalPermissions()`, and `getPermissionDescription()` helpers plus Milestone 1 Manifest vNext fields (`category`, `replaces`, `securityProfile`, `configSchema` enhancements) in `@y7nt/sdk`.
+- **Dual-Track vNext + v4 Loader & Selective Kernel Activation (`@y7nt/core`):**
+  - Launcher and `compat-loader.ts` discover both native Manifest vNext (`manifestVersion: 2`) and legacy LiteLoaderQQNT `manifest_version: 4` plugins side by side.
+  - **Selective kernel activation:** Tier 2 `kernel` plugins keep default `securityProfile: "safe"` untouched until explicitly authorized, activating native kernel access only for approved plugins.
+  - **`replaces` conflict detection:** Flags installed legacy/conflicting plugins replaced by a vNext plugin and supports one-click disablement from the Settings UI and safe opt-in replacement during market installation.
+  - **Declarative `configSchema` UI:** Renders plugin settings forms dynamically in the Settings UI from Manifest vNext `configSchema` definitions (with `secret` masking and prototype-pollution guards).
+- **Built-in Plugin Market (`@y7nt/plugin-market` — 7th workspace package):**
+  - Dual-source registry client supporting the **official `psenY/Y7NT-Plugins` registry** (`registry.json`) and the **community LiteLoaderQQNT v4 registry**, with HTTPS enforcement (loopback allowed for tests), redirect caps (`5`), ETag/TTL disk caching (`y7nt-market-cache.json`, `6 h` default), and optional HTTPS GitHub **mirror prefix** rewriting.
+  - **Daily silent official update checks** (`24 h` interval, unref'd single-shot scheduling) persisted in `y7nt-market.json`.
+  - Safe ZIP installer with mandatory **SHA-256 verification** against official registry checksums, Zip-Slip / symlink rejection, atomic staged swap, and `replaces` conflict gating.
+- **3-Tab Settings UI (`packages/core/src/electron/settings-ui.ts`, `settings-ui-styles.ts`):**
+  - Expanded from 2 pages to **3 tabs**: **`Y7NT 信息`**, **`插件管理`**, and **`插件商店`**.
+  - Added permission badges & approval/revoke modals (safe/elevated/kernel descriptions), `replaces` conflict warning + one-click disable, declarative `configSchema` rendering, store browsing/search/mirror/update checks, and one-click official install.
+  - Measured size after ES2020 tokenizer compaction: **`107,797 B` raw / `29,128 B` gz** (`cold 32.85 ms`, `cached 0.0010 ms`).
+- **CLI Permission & Official Store Commands (`@y7nt/cli`):**
+  - Added `y7nt plugin permissions <id>`, `y7nt plugin grant <id> [--all | --perm <p>]`, and `y7nt plugin revoke <id> [--all | --perm <p>]`.
+  - Extended `y7nt plugin install` to accept **`official/<id>`** with `--mirror <url>` and `--registry <url>` flags (plus SHA-256 verification and post-install permission approval reminders).
+  - Updated `y7nt status` and `y7nt plugin list` to report active elevated/kernel permission grant counts and IDs.
+- **Companion Official Plugin Repository — `psenY/Y7NT-Plugins` (6 Manifest vNext Plugins):**
+  - **`y7nt-bot-onebot11`** (`bot` / `kernel`) — **Primary recommended Bot protocol plugin** implementing **OneBot v11** (replacing Milky as the default recommendation).
+  - **`y7nt-essentials`** (`safe` / `elevated`) — Core daily desktop enhancements.
+  - **`y7nt-anti-recall`** (`safe` / `elevated`) — Anti-recall protection.
+  - **`y7nt-style-studio`** (`safe` / `safe` Tier 0) — Theme & visual customization studio.
+  - **`y7nt-devtools`** (`safe` / `safe` Tier 0) — Safe developer inspection tools.
+  - **`y7nt-utilities`** (`safe` / `elevated`) — On-demand QR decode, opt-in translation, and safe quick-save helpers.
+
+### Changed
+- Shifted primary Bot protocol recommendation in docs to **OneBot v11 (`y7nt-bot-onebot11`)**; `@y7nt/bot-milky` (**Milky v1.3.0**, 42 actions, 12 events) remains maintained as an optional legacy/compatibility protocol package.
+- Updated `y7nt init` templates and runtime/UI version constants (`Y7NT_VERSION`, `Y7NT_UI_VERSION`), root and all **7 workspace packages** (plus internal `@y7nt/*` pins and `package-lock.json`) to **`0.10.0`**.
+- Updated `audit:compliance`, `build.mjs`, and `typecheck.mjs` to cover all 7 workspace packages including `@y7nt/plugin-market`.
+
 ## [0.9.0] - 2026-12-31
 
 Consolidates Waves 2–6 hardening, features, reliability polish, and CI integration (**210 tests total**: `200` workspace + `10` examples, `0` failures).

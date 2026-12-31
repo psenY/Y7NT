@@ -1,8 +1,31 @@
-# Bot SDK & Milky v1.3.0 Reference
+# Bot SDK Reference (OneBot v11 Primary & Milky v1.3.0 Compat)
 
-Y7NT treats Bots as **first-class plugins** running on the same native kernel hub and host server as GUI extensions. [`@y7nt/bot-milky`](../packages/bot-milky) is the clean-room MIT reference implementation of the **[Milky v1.3.0](https://github.com/SaltifyDev/milky)** protocol.
+Y7NT treats Bots as **first-class plugins** running on the same native kernel hub and host server as GUI extensions.
 
-> **Security Profile Requirement:** `@y7nt/bot-milky` and the local HTTP/WS router are **not mounted** under the default GUI `securityProfile: "safe"`. Enable Bot mode explicitly with `securityProfile: "bot"`, `mode: "headless"`, `enableMilky: true`, `Y7NT_SECURITY_PROFILE=bot`, or `Y7NT_ENABLE_MILKY=1`.
+> **Recommended Bot Protocol (`v0.10.0`):** For new Bot deployments, Y7NT recommends **OneBot v11** via the official **`y7nt-bot-onebot11`** plugin in **[`psenY/Y7NT-Plugins`](https://github.com/psenY/Y7NT-Plugins)** (`category: "bot"`, Tier 2 `kernel` permission, install with `y7nt plugin install official/y7nt-bot-onebot11` and approve with `y7nt plugin grant y7nt-bot-onebot11 --all`).
+>
+> The in-tree [`@y7nt/bot-milky`](../packages/bot-milky) package (clean-room MIT implementation of **[Milky v1.3.0](https://github.com/SaltifyDev/milky)**) remains maintained as an **optional legacy/compatibility protocol adapter**.
+
+> **Security Profile & Permission Requirement:** Bot plugins and the local HTTP/SSE/WS router are **not mounted** under the default GUI `securityProfile: "safe"` with unapproved kernel permissions. In `v0.10.0`, Tier 2 `kernel` plugins (`native:read`, `native:listener`, `native:service`) use **selective kernel activation** after explicit approval (`y7nt plugin grant <id> --all` or Settings UI modal); alternatively, opt into global Bot mode with `securityProfile: "bot"`, `mode: "headless"`, `enableMilky: true`, `Y7NT_SECURITY_PROFILE=bot`, or `Y7NT_ENABLE_MILKY=1`.
+
+## Primary Bot Plugin: OneBot v11 (`y7nt-bot-onebot11`)
+
+Installed from the built-in **`插件商店`** tab (`@y7nt/plugin-market`, SHA-256 verified) or via CLI:
+
+```bash
+y7nt plugin install official/y7nt-bot-onebot11
+y7nt plugin permissions y7nt-bot-onebot11
+y7nt plugin grant y7nt-bot-onebot11 --all
+```
+
+Key characteristics:
+- Packaged as a clean-room MIT **Manifest vNext (`manifestVersion: 2`)** plugin in `psenY/Y7NT-Plugins`.
+- Declares `securityProfile: "bot"` and Tier 2 `kernel` permissions so default GUI users stay isolated in `safe` mode unless explicitly granted.
+- Integrates with the standard OneBot v11 ecosystem (Koishi, NoneBot2, AstrBot, etc.) directly over Y7NT's native kernel hub and authenticated local router.
+
+---
+
+## Optional Compat Protocol: Milky v1.3.0 (`@y7nt/bot-milky`)
 
 ## Mount Paths & Authentication
 

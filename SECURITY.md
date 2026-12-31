@@ -17,8 +17,8 @@ This repository strictly prohibits:
 
 | Version | Supported |
 | ------- | --------- |
-| `0.9.x` (current line) | Yes |
-| `< 0.9.0` | No — upgrade to `0.9.x` |
+| `0.10.x` (current line) | Yes |
+| `< 0.10.0` | No — upgrade to `0.10.x` |
 
 ## Security Model: `safe` vs `bot` Profiles
 
@@ -28,6 +28,23 @@ Y7NT minimizes its attack and detection surface by defaulting desktop GUI profil
 - **`bot` (explicit opt-in / headless):** Enabled only via `options.securityProfile: "bot"`, `Y7NT_SECURITY_PROFILE=bot`, explicit bot intent flags (`mode: "headless"`, `enableMilky: true`, `dlopenTarget`, `Y7NT_ENABLE_NATIVE=1`, `Y7NT_ENABLE_MILKY=1`, `Y7NT_DAEMON=1`), or saved `<profile>/configs/y7nt-config.json`.
 
 See [docs/security-and-performance.md](docs/security-and-performance.md) for the full comparison matrix and risk statement.
+
+## 3-Tier Permission Manager & Official Store Verification
+
+Y7NT `v0.10.0` gates sensitive plugin capabilities behind a persistent **3-tier Permission Manager** (`<profile>/configs/y7nt-permissions.json`, `schemaVersion: 1`) with atomic temp+rename writes and safe plugin-ID validation:
+
+| Tier | Permissions | Enforcement |
+| --- | --- | --- |
+| **Tier 0 — `safe`** | `fs:plugin-data`, `storage:global`, `window:observe`, `preload:register`, `scheme:register`, `ipc:observe` | Granted automatically in default `safe` mode |
+| **Tier 1 — `elevated`** | `ipc:transform`, `window:control`, `network:external`, `router:http`, `router:ws`, `storage:account` | Explicit user approval required (`pending-approval` until granted) |
+| **Tier 2 — `kernel`** | `native:read`, `native:listener`, `native:service` | Explicit high-risk approval required; **selective kernel activation** keeps `safe` mode intact until authorized |
+
+- **Upgrade re-approval:** If an updated plugin declares any new `elevated` or `kernel` permission not present in the previous grant record, status flips to `pending-reapproval` until the user explicitly approves again (via the 3-tab Settings UI or `y7nt plugin grant <id>`).
+- **Revocation:** Users can inspect and revoke permissions at any time via the Settings UI or `y7nt plugin permissions|grant|revoke <id>`.
+- **Official Plugin Store (`@y7nt/plugin-market`) SHA-256 verification:**
+  - Downloads from the official `psenY/Y7NT-Plugins` registry (`registry.json`) are **verified against the registry's SHA-256 checksum** before installation; mismatched or missing hashes fail closed.
+  - Non-loopback registry and archive URLs must use **`https://`** (redirects capped at `5`), with optional HTTPS mirror prefix rewriting.
+  - Community and official archives share the hardened Zip-Slip / symlink / size-cap extraction pipeline and block installation when a **`replaces` conflict** exists unless explicitly confirmed.
 
 ## Runtime Security Defenses
 

@@ -38,25 +38,32 @@ y7nt config list|get|set|reset [--profile <y7nt-profile-dir>] [--json]
 # 5. Inspect redacted tail of logs/y7nt-boot.log (strips Bearer/token/authorization patterns)
 y7nt logs [--profile <y7nt-profile-dir>] [--lines N] [--level INFO|WARN|ERROR] [--json]
 
-# 6. Plugin lifecycle management & read-only compatibility/perf audit
+# 6. Plugin lifecycle management, permissions, official store & read-only audit
 y7nt plugin list [--profile <dir>] [--json]
 y7nt plugin audit [--profile <dir>] [--json]
+y7nt plugin permissions <id> [--profile <dir>] [--json]
+y7nt plugin grant <id> [--all | --perm <p>] [--profile <dir>] [--json]
+y7nt plugin revoke <id> [--all | --perm <p>] [--profile <dir>] [--json]
 y7nt plugin enable <slug> [--profile <dir>] [--json]
 y7nt plugin disable <slug> [--profile <dir>] [--json]
-y7nt plugin install <path.zip|manifest.json|dir> [--profile <dir>] [--json]
+y7nt plugin install <path.zip|manifest.json|dir|official/<id>> [--mirror <url>] [--registry <url>] [--profile <dir>] [--json]
 y7nt plugin remove <slug> [--profile <dir>] [--delete-data] [--immediate] [--json]
 ```
 
 > `y7nt plugin remove` queues deletion in `data/LiteLoader/config.json` (`deleting_plugins`) by default; pass `--immediate` to remove right away and `--delete-data` to clear plugin data and cache.
 
-## Managing Plugins in the 2-Page Settings UI
+## Managing Plugins in the 3-Tab Settings UI
 
-Open **Y7NT → 插件管理** in QQNT Settings:
+Open **Y7NT → 插件管理** or **Y7NT → 插件商店** in QQNT Settings:
 
+- **`插件商店` (official + community store):** Browse both the official `psenY/Y7NT-Plugins` catalog and the LiteLoaderQQNT v4 community list, configure an optional HTTPS mirror prefix, trigger update checks, and install official plugins with SHA-256 verification.
+- **`replaces` conflict UX:** When a Manifest vNext plugin declares `replaces: ["legacy-slug"]` and that legacy plugin is installed, Y7NT flags the conflict and offers **one-click disablement** directly from the UI (or blocks market installation until confirmed).
+- **3-tier permission approval:** Approve or revoke `elevated` / `kernel` permissions directly via modal dialogs (`pending-approval` / `pending-reapproval` badges appear whenever new sensitive permissions are requested).
+- **Declarative `configSchema` forms:** vNext plugins declaring `configSchema` render native Settings controls automatically without custom HTML injection.
 - **Drag-and-drop install:** Drop a `.zip` archive or `manifest.json` directly onto the plugin list dropzone (`.y7nt-dropzone`) to install via `installPluginFromFile()` with atomic staging and rollback.
 - **Keyboard navigation:** Press `/` (outside text inputs) to focus plugin search; press `Esc` to close an open confirmation modal or clear the search box.
 - **Accessible modals:** `SettingModal` sets `role="dialog"`, `aria-modal="true"`, closes on `Escape`, and restores previous focus.
-- **Rich plugin cards:** Displays `thumb` (with `thumbnail` alias fallback), `authors`, allowlisted `http(s):` `repository` links, `dependencies` chips, and pre-throttle slow-call warnings (`慢调用 N/5` before hitting the 5-call circuit breaker).
+- **Rich plugin cards:** Displays `thumb` (with `thumbnail` alias fallback), `authors`, allowlisted `http(s):` `repository` links, `dependencies` chips, permission tier badges, and pre-throttle slow-call warnings (`慢调用 N/5` before hitting the 5-call circuit breaker).
 - **Sanitized diagnostics:** In **Y7NT 信息**, click **`复制诊断信息`** to copy a sanitized JSON snapshot (versions, `securityProfile`, bundle metrics, event-loop lag, plugin list — tokens and account IDs stripped).
 
 ## Running Existing `manifest_version: 4` Plugins Programmatically

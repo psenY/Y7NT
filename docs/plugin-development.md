@@ -2,7 +2,7 @@
 
 This guide covers building native Y7NT plugins against **Manifest vNext** and **`@y7nt/sdk`**.
 
-To scaffold a starter plugin targeting `>=0.9.0` and `typescript: "^7.1.2"`, run:
+To scaffold a starter plugin targeting `>=0.10.0` and `typescript: "^7.1.2"`, run:
 
 ```bash
 y7nt init my-hello-plugin --ui   # or --bot
@@ -20,7 +20,7 @@ Every Y7NT plugin declares a Manifest vNext descriptor (`manifestVersion: 2`):
   "version": "1.0.0",
   "description": "Minimal Y7NT plugin example",
   "engines": {
-    "y7nt": ">=0.9.0",
+    "y7nt": ">=0.10.0",
     "node": ">=22.0.0"
   },
   "mode": ["gui", "headless"],
@@ -54,11 +54,17 @@ For both Manifest vNext `id` values and LiteLoaderQQNT v4 `slug` values, Y7NT en
 - Must **not** contain `..`, `/`, `\`, NUL bytes, or equal `.` / `..`.
 - Invalid slugs are rejected during discovery, config access, archive installation, deletion, and CLI `y7nt plugin` commands.
 
-## 2. Security Profiles: `safe` vs `bot`
+## 2. Security Profiles & 3-Tier Permissions
 
-Understand which host capabilities are active under each profile so your plugin degrades gracefully:
+Understand how the **3-tier Permission Manager** (`configs/y7nt-permissions.json`) and security profiles govern capabilities so your plugin degrades gracefully:
 
-| Capability | `safe` (GUI Default) | `bot` (Opt-In / Headless) |
+| Tier | Permissions | Behavior |
+| --- | --- | --- |
+| **Tier 0 — `safe`** | `fs:plugin-data`, `storage:global`, `window:observe`, `preload:register`, `scheme:register`, `ipc:observe` | Automatically granted in default `safe` mode |
+| **Tier 1 — `elevated`** | `ipc:transform`, `window:control`, `network:external`, `router:http`, `router:ws`, `storage:account` | Explicit approval required (`pending-approval` / `pending-reapproval` on upgrade) |
+| **Tier 2 — `kernel`** | `native:read`, `native:listener`, `native:service` | High-risk approval required; **selective kernel activation** keeps `safe` mode intact until approved |
+
+| Capability | `safe` (GUI Default) | `bot` (Opt-In / Headless / Approved `kernel`) |
 | --- | --- | --- |
 | GUI / Electron preload / `local://` / `y7nt://` | Available | Available |
 | `ctx.electron.ipc` (targeted per-channel) | Available | Available |
@@ -66,7 +72,12 @@ Understand which host capabilities are active under each profile so your plugin 
 | Local HTTP/SSE/WS router (`ctx.router`) | **Disabled (0 TCP ports)** | Available (`127.0.0.1`, Bearer auth, optional `sse?`) |
 | `@y7nt/bot-milky` / `@y7nt/daemon` bridge | **Not mounted / skipped** | Available when enabled |
 
-GUI extensions should work without touching `ctx.native` or `ctx.router`. Bot plugins should declare `mode: ["headless"]` (or instruct users to enable `securityProfile: "bot"`).
+Optional Manifest vNext fields added in `v0.10.0`:
+- `category`: `"store" | "essentials" | "privacy" | "theme" | "devtools" | "utility" | "bot"`
+- `replaces`: array of legacy/conflicting plugin IDs (surfaces one-click disablement in Settings UI and gates `@y7nt/plugin-market` installs)
+- `securityProfile`: `"safe" | "bot"`
+
+GUI extensions should work without touching `ctx.native` or `ctx.router`. Bot plugins should declare `mode: ["headless"]` (or `securityProfile: "bot"` and guide users to approve permissions via `y7nt plugin grant <id> --all` or the Settings UI).
 
 ## 3. Main Entrypoint & Lifecycle
 
@@ -186,7 +197,7 @@ if (ctx.mode === "gui") {
 }
 ```
 
-Diagnostics built into the 2-page Settings UI help you troubleshoot performance and bug reports without leaking user secrets:
+Diagnostics built into the **3-tab Settings UI** (`Y7NT 信息` / `插件管理` / `插件商店`) help you troubleshoot performance and bug reports without leaking user secrets:
 - **Slow-call warnings:** Plugin cards display `慢调用 N/5` before hitting the automatic 5-consecutive-slow-call (`> 25 ms`) circuit breaker (30 s cooldown).
 - **`复制诊断信息`:** Located in **Y7NT 信息**, exports a sanitized JSON report containing versions, `securityProfile`, bundle metrics, event-loop lag, and plugin summaries while recursively stripping tokens, secrets, cookies, authorization headers, and `uin`/`uid`/account IDs.
 

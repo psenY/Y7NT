@@ -1,6 +1,6 @@
 # Compatibility Matrix
 
-> Reflects Y7NT **`v0.9.0`**, live `wrapper.node` support, split-process daemon, official 89-plugin registry audit, 3 runnable `examples/`, **4-job Node 22+24 × Ubuntu+Windows CI**, and automated test coverage (**`210` tests**: `200` workspace + `10` examples).
+> Reflects Y7NT **`v0.10.0`**, **7 workspace packages** (incl. `@y7nt/plugin-market`), **3-tier Permission Manager**, **dual-track vNext+v4 loader**, **3-tab Settings UI (`107,797 B` raw / `29,128 B` gz)**, companion **`psenY/Y7NT-Plugins`** (**6 official Manifest vNext plugins**, led by **`y7nt-bot-onebot11`**), official 89-plugin registry audit, 3 runnable `examples/`, **4-job Node 22+24 × Ubuntu+Windows CI**, and automated test coverage (**`230` tests**: `220` workspace + `10` examples).
 
 ## Runtime & Platform Support
 
@@ -13,16 +13,17 @@
 | **Linux (`linux`)** | x64 / arm64 | Supported (POSIX UDS `0o700`/`0o600`, `python3 zipfile` + 9-col `unzip -Z -l` fallback) |
 | **macOS (`darwin`)** | x64 / arm64 | Design supported (POSIX UDS & `resolveRealPathWithAncestors`) |
 
-## Packages & Feature Matrix
+## Packages & Feature Matrix (7 Workspace Packages)
 
 | Package | License | External Runtime Deps | Key Coverage |
 | --- | --- | --- | --- |
-| `@y7nt/sdk` | MIT | `0` | Manifest vNext schema, `SseConnection`/`SseRouteOptions`/optional `sse?`, daemon wire types, mock harness tests |
-| `@y7nt/core` | MIT | `0` | Boot, `safe`/`bot` profiles, Native Kernel Hook (`onSessionOffline`, `raw-protocol`), zero-wildcard IPC + `IpcPacketPredicate`, HTTP/SSE/WS router (`timingSafeEqual` SHA-256, `413` streaming limit, WS ping/pong), prototype-pollution schema guards, slimmed preload (`9,870 B` empty / `32,390 B` live 7-plugin), compacted 2-page Settings UI (`82,306 B` raw / `22,181 B` gz), resilient thin daemon bridge |
+| `@y7nt/sdk` | MIT | `0` | Manifest vNext schema (`category`, `replaces`, `securityProfile`), 3-tier permission helpers, `SseConnection`/`SseRouteOptions`/optional `sse?`, daemon wire types, mock harness tests |
+| `@y7nt/core` | MIT | `0` | Boot, `safe`/`bot` profiles, 3-tier `PermissionManager`, dual-track vNext+v4 loader, selective kernel activation, `replaces` conflict checks, declarative `configSchema` UI, Native Kernel Hook, zero-wildcard IPC + `IpcPacketPredicate`, HTTP/SSE/WS router, compacted **3-tab Settings UI (`107,797 B` raw / `29,128 B` gz)**, resilient thin daemon bridge |
+| `@y7nt/plugin-market` | MIT | `0` | Dual-source registry (official `psenY/Y7NT-Plugins` + community LLQQNT v4), ETag/TTL cache, HTTPS mirror proxy, daily silent update checks, `replaces` conflict gating, SHA-256-verified ZIP installer |
 | `@y7nt/compat-liteloader-v4` | MIT | `0` | Manifest v4, `isSafePluginSlug`, `compareSemver` dedup, topology warnings, `Range`/`HEAD`/extended MIME `local://`, `ipc_interceptor`, `ShadowRoot` `vue-hook` |
-| `@y7nt/bot-milky` | MIT | `0` | **42 actions** across 5 categories, 10 segments, **12 deduplicated events**, **SSE `/event`**, WS ping/pong/backpressure, UIN→`uid` resolution, hardened Webhooks, unload ref-count |
+| `@y7nt/bot-milky` | MIT | `0` | Optional compat **Milky v1.3.0**: **42 actions** across 5 categories, 10 segments, **12 deduplicated events**, **SSE `/event`**, WS ping/pong/backpressure, UIN→`uid` resolution, hardened Webhooks |
 | `@y7nt/daemon` | MIT | `0` | Named-Pipe/UDS (`0o700`/`0o600`), `timingSafeEqual` auth, `maxMetaBytes`/`maxConnections`, `FRAME_BINARY`/`FRAME_FILE_REF`, multi-QQ routing, HMR |
-| `@y7nt/cli` | MIT | `0` | `init`, `doctor --profile`, `status`, `config`, `logs` (redacted), `plugin list\|enable\|disable\|install\|remove\|audit`, `link`/`unlink`, `migrate`, `launch --zero-disk`, `daemon start\|status\|stop` (real `configs/` & `logs/` paths) |
+| `@y7nt/cli` | MIT | `0` | `init`, `doctor --profile`, `status`, `config`, `logs` (redacted), `plugin list\|enable\|disable\|permissions\|grant\|revoke\|install [official/<id>]\|remove\|audit`, `link`/`unlink`, `migrate`, `launch --zero-disk`, `daemon start\|status\|stop` |
 | `examples/` | MIT | `0` | 3 runnable starters (`hello-gui-plugin`, `echo-bot-milky`, `native-event-plugin`) + `npm run test:examples` (**10/10**) |
 
 ## Official 89-Plugin LiteLoaderQQNT Registry Audit
@@ -73,14 +74,26 @@ Latest verified result (15 local plugins, `readOnly=true`, **`0` `BLOCKED_BY_Y7N
 | Legacy `sendSync` / sync XHR callers | Blocked | Preload exposes frozen async APIs only; migrate to `await LiteLoader.api.*` |
 | Copyleft deps (`qwqnt-ipc-interceptor`) | Replaced | Host provides clean-room MIT `ipc_interceptor` service |
 
+## Official Plugin Compatibility (`psenY/Y7NT-Plugins`)
+
+| Plugin ID | Category | Permission Tier | Status |
+| --- | --- | --- | --- |
+| **`y7nt-bot-onebot11`** | `bot` | `kernel` (opt-in) | Primary recommended **OneBot v11** Bot plugin |
+| `y7nt-essentials` | `essentials` | `elevated` | Official Manifest vNext (`0.1.0`) |
+| `y7nt-anti-recall` | `privacy` | `elevated` | Official Manifest vNext (`0.1.0`) |
+| `y7nt-style-studio` | `theme` | `safe` (Tier 0) | Official Manifest vNext (`0.1.0`) |
+| `y7nt-devtools` | `devtools` | `safe` (Tier 0) | Official Manifest vNext (`0.1.0`) |
+| `y7nt-utilities` | `utility` | `elevated` | Official Manifest vNext (`0.1.0`) |
+
 ## Bot Protocol Compatibility
 
 | Protocol | Version | Status | Notes |
 | --- | --- | --- | --- |
-| **Milky** | `v1.3.0` | Reference plugin (`@y7nt/bot-milky`) | **42 actions** across 5 categories; 10 segments; **12 deduplicated events**; **SSE `/event`** + hardened WS ping/pong/backpressure; Bearer auth; hardened Webhooks |
+| **OneBot** | `v11` | **Primary recommended (`y7nt-bot-onebot11`)** | Official Manifest vNext plugin in `psenY/Y7NT-Plugins`; Tier 2 `kernel` permission, SHA-256 verified |
+| **Milky** | `v1.3.0` | Optional compat (`@y7nt/bot-milky`) | **42 actions** across 5 categories; 10 segments; **12 deduplicated events**; **SSE `/event`** + hardened WS ping/pong/backpressure; Bearer auth; hardened Webhooks |
 | **Custom Protocols** | Any | Supported via `@y7nt/sdk` | Build directly on `ctx.native.hub` + `ctx.router` |
 
-## Known Limitations (`v0.9.0`)
+## Known Limitations (`v0.10.0`)
 
 - Native `wrapper.node` method signatures may vary across QQNT builds; `@y7nt/bot-milky` returns typed `MilkyError(-501, 501)` when an underlying service method is absent rather than crashing the host.
 - `y7nt launch --zero-disk` is **experimental**: it sets child-scoped `NODE_OPTIONS` only and never modifies global environment variables or `app_launcher/index.js`.

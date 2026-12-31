@@ -1,6 +1,6 @@
 {
   "name": "@y7nt/daemon",
-  "version": "0.9.0",
+  "version": "0.10.0",
   "description": "Out-of-process Named-Pipe / UDS daemon hosting Y7NT Layer 3 runtime, multi-QQ bridge registry, and zero-QQ-restart HMR",
   "license": "MIT",
   "type": "module",
@@ -9,9 +9,9 @@
   "types": "./dist/index.d.ts",
   "files": ["dist", "LICENSE"],
   "dependencies": {
-    "@y7nt/sdk": "0.9.0",
-    "@y7nt/core": "0.9.0",
-    "@y7nt/bot-milky": "0.9.0"
+    "@y7nt/sdk": "0.10.0",
+    "@y7nt/core": "0.10.0",
+    "@y7nt/bot-milky": "0.10.0"
   },
   "exports": {
     ".": {

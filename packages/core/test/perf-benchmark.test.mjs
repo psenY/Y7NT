@@ -655,7 +655,7 @@ describe("perf/bounded-structures-and-warm-boot", () => {
     try {
       const opts = {
         cacheDir: dir,
-        metadata: { generatedAt: "2026-01-01T00:00:00.000Z", hostVersion: "0.9.0" },
+        metadata: { generatedAt: "2026-01-01T00:00:00.000Z", hostVersion: "0.10.0" },
         entries: [{ id: "p1", source: "globalThis.__x = 1;" }],
       };
       const first = writePreloadBundle(opts);
@@ -673,14 +673,14 @@ describe("perf/bounded-structures-and-warm-boot", () => {
   it("preload-bundle skips image-viewer/devtools, defers batch 0 when hidden, and cleans up route listeners on pagehide", () => {
     const bundle = buildLivePreloadBundleCode({
       liteLoaderData: {
-        versions: { y7nt: "0.9.0" },
+        versions: { y7nt: "0.10.0" },
         os: { platform: "win32" },
         package: { liteloader: { name: "LL", version: "1.0.0" }, qqnt: { version: "9.9.0" } },
         path: { root: "", profile: "", data: "", plugins: "" },
         plugins: {},
       },
       mode: "gui",
-      y7ntVersion: "0.9.0",
+      y7ntVersion: "0.10.0",
       installVueHelper: false,
       settingsUiUrl: "y7nt://internal/settings-ui.js",
       perfBoost: true,
