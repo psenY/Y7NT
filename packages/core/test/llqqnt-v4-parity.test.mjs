@@ -167,7 +167,8 @@ function writePlugin(pluginsDir, folder, manifest, files = {}) {
   for (const [rel, content] of Object.entries(files)) {
     const full = join(dir, rel);
     mkdirSync(join(full, ".."), { recursive: true });
-    writeFileSync(full, content, "utf8");
+    if (Buffer.isBuffer(content)) writeFileSync(full, content);
+    else writeFileSync(full, content, "utf8");
   }
   return dir;
 }
@@ -555,7 +556,7 @@ describe("llqqnt-v4-parity/store-metadata-shell-and-hooks", () => {
 
 describe("llqqnt-v4-parity/preload-and-renderer-order", () => {
   const baseData = {
-    versions: { y7nt: "0.7.0", qqnt: "9.9.33" },
+    versions: { y7nt: "0.8.0", qqnt: "9.9.33" },
     os: { platform: "win32" },
     package: {
       liteloader: { name: "LiteLoaderQQNT", version: "4.0.0", repository: { url: "https://github.com/LiteLoaderQQNT/LiteLoaderQQNT" } },
@@ -569,7 +570,7 @@ describe("llqqnt-v4-parity/preload-and-renderer-order", () => {
     const bundle = buildLivePreloadBundleCode({
       liteLoaderData: baseData,
       mode: "gui",
-      y7ntVersion: "0.7.0",
+      y7ntVersion: "0.8.0",
       installVueHelper: false,
       settingsUiUrl: "y7nt://internal/settings-ui.js",
       plugins: [
@@ -637,7 +638,7 @@ describe("llqqnt-v4-parity/preload-and-renderer-order", () => {
     const bundle = buildLivePreloadBundleCode({
       liteLoaderData: baseData,
       mode: "gui",
-      y7ntVersion: "0.7.0",
+      y7ntVersion: "0.8.0",
       installVueHelper: true,
       vueHookSource,
       settingsUiUrl: "y7nt://internal/settings-ui.js",
@@ -692,5 +693,176 @@ describe("llqqnt-v4-parity/preload-and-renderer-order", () => {
     const p3Pos = chainCode.indexOf("local:///p3.js");
     assert.ok(p1Pos > 0 && p2Pos > p1Pos && p3Pos > p2Pos, "imports must be chained in exact topological order");
     assert.ok(chainCode.includes("p=p.then("), "must sequence imports via promise chaining");
+  });
+});
+
+describe("llqqnt-v4-parity/v08-registry-89-fixes", () => {
+  it("resolves thumbnail manifest alias (thumb wins), keeps main-process LiteLoader.api mutable, satisfies semver >= 1.2.0, exposes allowServiceWorkers on local://, and preserves webContents._events", async () => {
+    const profileDir = makeTempDir("y7nt-par-v08-");
+    const pluginsDir = join(profileDir, "plugins");
+    const dataDir = join(profileDir, "data");
+    mkdirSync(join(dataDir, "LiteLoader"), { recursive: true });
+    writeFileSync(
+      join(dataDir, "LiteLoader", "config.json"),
+      JSON.stringify({ enable_plugins: true, disabled_plugins: [], deleting_plugins: {} }),
+      "utf8",
+    );
+
+    const tinyPng = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=",
+      "base64",
+    );
+
+    // Plugin using non-standard `thumbnail` only
+    writePlugin(
+      pluginsDir,
+      "thumb-alias-only",
+      {
+        manifest_version: 4,
+        type: "extension",
+        name: "Thumb Alias Only",
+        slug: "thumb-alias-only",
+        version: "1.0.0",
+        thumbnail: "./assets/alias.png",
+        platform: ["win32", "linux", "darwin"],
+        injects: { renderer: "./renderer.js" },
+      },
+      {
+        "renderer.js": "export const ok = true;",
+        "assets/alias.png": tinyPng,
+      },
+    );
+
+    // Plugin with both `thumb` and `thumbnail` (`thumb` must win)
+    writePlugin(
+      pluginsDir,
+      "thumb-both",
+      {
+        manifest_version: 4,
+        type: "extension",
+        name: "Thumb Both",
+        slug: "thumb-both",
+        version: "1.0.0",
+        thumb: "./assets/canonical.png",
+        thumbnail: "./assets/legacy.png",
+        platform: ["win32", "linux", "darwin"],
+        injects: { renderer: "./renderer.js" },
+      },
+      {
+        "renderer.js": "export const ok = true;",
+        "assets/canonical.png": tinyPng,
+        "assets/legacy.png": tinyPng,
+      },
+    );
+
+    // Framework plugin mimicking CheckUpdateModule mutating globalThis.LiteLoader.api
+    writePlugin(
+      pluginsDir,
+      "check-update-mock",
+      {
+        manifest_version: 4,
+        type: "framework",
+        name: "CheckUpdateMock",
+        slug: "LiteLoaderQQNT_CheckUpdateModule",
+        version: "1.0.0",
+        platform: ["win32", "linux", "darwin"],
+        injects: { main: "./main.js" },
+      },
+      {
+        "main.js": `
+          const ll = globalThis.LiteLoader;
+          ll.api.registerCompFunc = () => "registered";
+          ll.api.useMirrors = () => true;
+          ll.api.setMinLoaderVer = () => true;
+          ll.api.checkUpdate = async () => false;
+          ll.api.downloadUpdate = async () => false;
+          ll.api.showRelaunchDialog = () => {};
+          module.exports = {};
+        `,
+      },
+    );
+
+    const mock = createMockElectron();
+    const fakeCache = { electron: { exports: mock.electronModule } };
+    const fakeRequire = (id) => (id === "electron" ? fakeCache.electron.exports : require(id));
+    fakeRequire.resolve = (id) => (id === "electron" ? "electron" : require.resolve(id));
+    fakeRequire.cache = fakeCache;
+
+    const handle = startLiveLauncher({
+      process: {
+        execPath: "C:\\Program Files\\Tencent\\QQNT\\QQ.exe",
+        argv: ["QQ.exe"],
+        processType: "browser",
+      },
+      profileOverride: profileDir,
+      resourcesPath: profileDir,
+      securityProfile: "safe",
+      chainToQQ: false,
+      enableMilky: false,
+      requireFn: fakeRequire,
+    });
+
+    try {
+      await handle.ready;
+
+      // 1. Raw manifest keys preserved on LiteLoader.plugins
+      const aliasManifest = handle.liteLoader.plugins["thumb-alias-only"].manifest;
+      assert.equal(aliasManifest.thumbnail, "./assets/alias.png");
+      assert.equal(aliasManifest.thumb, undefined);
+
+      const bothManifest = handle.liteLoader.plugins["thumb-both"].manifest;
+      assert.equal(bothManifest.thumb, "./assets/canonical.png");
+      assert.equal(bothManifest.thumbnail, "./assets/legacy.png");
+
+      // 2. Preload bundle renderer entries resolve `thumbnail` fallback and prefer `thumb`
+      const bundleCode = readFileSync(handle.bundlePath, "utf8");
+      const match = bundleCode.match(/var __rendererEntries = (\[.*?\]);/s);
+      assert.ok(match, "__rendererEntries must be present in preload bundle");
+      const entries = JSON.parse(match[1]);
+      const aliasEntry = entries.find((e) => e.slug === "thumb-alias-only");
+      const bothEntry = entries.find((e) => e.slug === "thumb-both");
+      assert.ok(aliasEntry?.thumb.startsWith("local:///") && aliasEntry.thumb.endsWith("/assets/alias.png"));
+      assert.ok(bothEntry?.thumb.startsWith("local:///") && bothEntry.thumb.endsWith("/assets/canonical.png"));
+
+      // 3. Main-process globalThis.LiteLoader & LiteLoader.api are mutable/extensible
+      assert.equal(Object.isFrozen(globalThis.LiteLoader), false);
+      assert.equal(Object.isFrozen(globalThis.LiteLoader.api), false);
+      assert.equal(globalThis.LiteLoader.api.registerCompFunc(), "registered");
+      assert.equal(typeof globalThis.LiteLoader.api.useMirrors, "function");
+      assert.equal(typeof globalThis.LiteLoader.api.setMinLoaderVer, "function");
+      assert.equal(typeof globalThis.LiteLoader.api.checkUpdate, "function");
+      assert.equal(typeof globalThis.LiteLoader.api.downloadUpdate, "function");
+      assert.equal(typeof globalThis.LiteLoader.api.showRelaunchDialog, "function");
+
+      // 4. LiteLoader.versions.liteloader satisfies semver >= 1.2.0
+      const llVer = String(globalThis.LiteLoader.versions.liteloader);
+      const majorMatch = llVer.match(/^(\d+)\.(\d+)\.(\d+)/);
+      assert.ok(majorMatch, `expected semver-like version, got ${llVer}`);
+      assert.ok(Number(majorMatch[1]) >= 4, `expected major >= 4, got ${llVer}`);
+
+      // 5. allowServiceWorkers: true present on LOCAL_SCHEME_PRIVILEGES
+      const localSpec = handle.host.electron.schemes.listSchemes().find((s) => s.scheme === "local");
+      assert.ok(localSpec, "local scheme must be registered");
+      assert.equal(localSpec.privileges.allowServiceWorkers, true);
+
+      // 6. webContents._events["-ipc-message"] remains intact & wrappable after attachWebContents
+      const el = fakeRequire("electron");
+      const win = new el.BrowserWindow({ title: "WcEvents", url: "app://./renderer/index.html#/main" });
+      const seen = [];
+      win.webContents.on("-ipc-message", (_ev, ch, payload) => {
+        seen.push({ ch, payload });
+      });
+      const origSlot = win.webContents._events["-ipc-message"];
+      assert.equal(typeof origSlot, "function");
+      win.webContents._events["-ipc-message"] = function (ev, ch, payload) {
+        return origSlot.call(this, ev, ch, `wrapped:${payload}`);
+      };
+      win.webContents.emit("-ipc-message", { sender: win.webContents }, "TEST_CH", "hi");
+      assert.deepEqual(seen, [{ ch: "TEST_CH", payload: "wrapped:hi" }]);
+      win.close();
+    } finally {
+      await handle.dispose();
+      rmSync(profileDir, { recursive: true, force: true });
+    }
   });
 });

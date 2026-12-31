@@ -748,11 +748,12 @@ describe("settings-ui/injector-and-hooks", () => {
       assert.equal(env.sandbox.__y7ntRendererRegistry.getSettingsMountState().observerActive, false);
       assert.equal(env.sandbox.__y7ntRendererRegistry.getSettingsMountState().mounted, true);
 
-      // Y7NT tab MUST be first, lite-tools second
+      // Y7NT 信息 tab MUST be first, 插件管理 second, lite-tools third
       const navItems = dom.settingTab.querySelectorAll(".y7nt-nav-bar .nav-item");
-      assert.equal(navItems.length, 2);
+      assert.equal(navItems.length, 3);
       assert.equal(navItems[0].getAttribute("data-slug"), "y7nt");
-      assert.equal(navItems[1].getAttribute("data-slug"), "lite-tools");
+      assert.equal(navItems[1].getAttribute("data-slug"), "y7nt-plugins");
+      assert.equal(navItems[2].getAttribute("data-slug"), "lite-tools");
       assert.ok(liteToolsView && liteToolsView.classList.contains("lite-tools"));
 
       // Re-entry across route changes must NOT duplicate nav bars or tabs
@@ -761,20 +762,20 @@ describe("settings-ui/injector-and-hooks", () => {
       env.emitWindow("nav:navigatesuccess");
       env.sandbox.__y7ntRendererRegistry.mountSettingsNow();
       assert.equal(dom.settingTab.querySelectorAll(".y7nt-nav-bar").length, 1);
-      assert.equal(dom.settingTab.querySelectorAll(".y7nt-nav-bar .nav-item").length, 2);
+      assert.equal(dom.settingTab.querySelectorAll(".y7nt-nav-bar .nav-item").length, 3);
 
-      // Click Y7NT tab -> hides native, shows y7nt view, updates title & active class
+      // Click Y7NT 信息 tab -> hides native, shows y7nt info view, updates title & active class
       navItems[0].click();
       const y7ntView = dom.mainContent.querySelector(".y7nt-setting-view");
       assert.equal(dom.nativeView.style.display, "none");
       assert.equal(y7ntView.style.display, "block");
-      assert.equal(dom.titleText.textContent, "Y7NT");
+      assert.equal(dom.titleText.textContent, "Y7NT 信息");
       assert.equal(navItems[0].classList.contains("nav-item-active"), true);
       assert.equal(dom.nativeItem.classList.contains("nav-item-active"), false);
 
       // Token is NOT fetched until explicit Copy Token click
       assert.equal(env.getTokenRequestedCount(), 0);
-      const copyBtn = [...y7ntView.querySelectorAll("setting-button")].find((b) =>
+      const copyBtn = [...y7ntView.querySelectorAll("button")].find((b) =>
         b.textContent.includes("复制 Token"),
       );
       assert.ok(copyBtn, "Copy Token button must exist");
@@ -783,28 +784,39 @@ describe("settings-ui/injector-and-hooks", () => {
       assert.equal(env.getTokenRequestedCount(), 1);
       assert.deepEqual(env.clipboardWrites, ["SECRET_MOCK_TOKEN_123"]);
 
-      // Toggle lite-tools switch -> persists + shows restart banner
-      const pluginSection = y7ntView.querySelector('setting-section[data-title="插件管理"]');
-      const switches = pluginSection.querySelectorAll("setting-switch");
+      // Click 插件管理 tab -> switches view and updates title cleanly
+      navItems[1].click();
+      assert.equal(dom.titleText.textContent, "插件管理");
+      assert.equal(navItems[1].classList.contains("nav-item-active"), true);
+      assert.equal(navItems[0].classList.contains("nav-item-active"), false);
+
+      // Toggle lite-tools switch -> persists + updates live counts + shows restart banner on BOTH pages
+      const switches = y7ntView.querySelectorAll("setting-switch");
       assert.ok(switches.length >= 3, "must render switch for all plugins (enabled + disabled)");
       switches[1].click(); // lite-tools
       await new Promise((r) => setImmediate(r));
       assert.deepEqual(env.toggledCalls, [{ slug: "lite-tools", enabled: false }]);
-      const banner = y7ntView.querySelector(".y7nt-banner");
-      assert.equal(banner.classList.contains("is-visible"), true);
+      const pluginsBanner = y7ntView.querySelector(".y7nt-banner");
+      assert.equal(pluginsBanner.classList.contains("is-visible"), true);
+      assert.equal(y7ntView.querySelector(".y7nt-stat-strip").textContent.includes("待重启 1"), true);
 
       // File install uses window.y7nt.getPathForFile(file)
-      const fileInput = y7ntView.querySelector("input");
+      const fileInput = y7ntView.querySelector('input[type="file"]') || [...y7ntView.querySelectorAll("input")].find((el) => el.type === "file");
       assert.ok(fileInput);
       fileInput.files = [{ name: "demo.zip" }];
       fileInput.dispatchEvent({ type: "change", target: fileInput });
       await new Promise((r) => setImmediate(r));
       assert.deepEqual(env.installCalls, ["resolved:demo.zip"]);
 
+      // Switching back to Y7NT 信息 shows synced restart banner
+      navItems[0].click();
+      assert.equal(dom.titleText.textContent, "Y7NT 信息");
+      assert.equal(y7ntView.querySelector(".y7nt-banner").classList.contains("is-visible"), true);
+
       // Switch to lite-tools tab
-      navItems[1].click();
+      navItems[2].click();
       assert.equal(dom.titleText.textContent, "Lite Tools");
-      assert.equal(navItems[1].classList.contains("nav-item-active"), true);
+      assert.equal(navItems[2].classList.contains("nav-item-active"), true);
 
       // Switch back to native QQ tab
       dom.nativeItem.click();
@@ -827,12 +839,12 @@ describe("settings-ui/injector-and-hooks", () => {
         },
       });
       assert.ok(lateView, "late-loaded plugin must receive onSettingWindowCreated immediately");
-      assert.equal(dom.settingTab.querySelectorAll(".y7nt-nav-bar .nav-item").length, 3);
+      assert.equal(dom.settingTab.querySelectorAll(".y7nt-nav-bar .nav-item").length, 4);
     });
   }
 
-  it("uses Y7NT_UI_VERSION = 0.7.0 and reads dynamic bootMeta.version", async () => {
-    assert.equal(Y7NT_UI_VERSION, "0.7.0");
+  it("uses Y7NT_UI_VERSION = 0.8.0 and reads dynamic bootMeta.version", async () => {
+    assert.equal(Y7NT_UI_VERSION, "0.8.0");
 
     const env = createMockDomEnv({
       hash: "",
@@ -872,16 +884,21 @@ describe("settings-ui/injector-and-hooks", () => {
       await new Promise((r) => setImmediate(r));
 
       const y7ntTab = dom.settingTab.querySelector('.y7nt-nav-bar .nav-item[data-slug="y7nt"]');
+      const pluginsTab = dom.settingTab.querySelector('.y7nt-nav-bar .nav-item[data-slug="y7nt-plugins"]');
       assert.ok(y7ntTab);
+      assert.ok(pluginsTab);
 
       y7ntTab.click();
-      assert.equal(dom.settingTitle.textContent, "Y7NT");
+      assert.equal(dom.settingTitle.textContent, "Y7NT 信息");
+
+      pluginsTab.click();
+      assert.equal(dom.settingTitle.textContent, "插件管理");
 
       dom.nativeItem.click();
       assert.equal(dom.settingTitle.textContent, "通用");
 
       y7ntTab.click();
-      assert.equal(dom.settingTitle.textContent, "Y7NT");
+      assert.equal(dom.settingTitle.textContent, "Y7NT 信息");
     });
   }
 
@@ -988,8 +1005,8 @@ describe("settings-ui/injector-and-hooks", () => {
     const view = dom.mainContent.querySelector(".y7nt-setting-view");
 
     // Verify policy card sections and labels
-    assert.ok(view.querySelector('setting-section[data-title="性能与安全策略"]'));
-    assert.ok(view.querySelector('setting-section[data-title="实时性能监控"]'));
+    assert.equal(view.textContent.includes("性能与安全策略"), true);
+    assert.equal(view.textContent.includes("插件延迟排行"), true);
     assert.equal(view.textContent.includes("1.2 / 4.5 / 18.9 ms"), true);
     assert.equal(view.textContent.includes("9.0 KB"), true);
     assert.equal(view.textContent.includes("lite-tools"), true);
@@ -1280,7 +1297,7 @@ describe("preload-bundle/lazy-settings-and-perf-boost", () => {
     const byteSize = Buffer.byteLength(bundle, "utf8");
     assert.ok(byteSize < 15 * 1024, `Expected lazy preload bundle < 15 KB, got ${byteSize} bytes`);
     assert.equal(bundle.includes("y7nt-settings-style"), false, "must NOT inline settings-ui CSS");
-    assert.equal(bundle.includes("Y7NT 插件管理与状态"), false, "must NOT inline settings-ui HTML");
+    assert.equal(bundle.includes("Y7NT 信息"), false, "must NOT inline settings-ui HTML");
     assert.equal(/XMLHttpRequest/i.test(bundle), false);
     assert.equal(/\.sendSync\s*\(/.test(bundle), false);
     assert.equal(/\bsetInterval\s*\(/.test(bundle), false);
@@ -1619,7 +1636,7 @@ describe("preload-bundle/v061-blank-pool-and-pending-registry", () => {
     const env = createMockDomEnv({
       hash: "#/setting/settings/common",
       pathname: "/renderer/index.html",
-      bootMeta: { version: "0.7.0", installVueHelper: false },
+      bootMeta: { version: "0.8.0", installVueHelper: false },
     });
     const dom = env.buildSettingsDom();
 
@@ -1649,6 +1666,109 @@ describe("preload-bundle/v061-blank-pool-and-pending-registry", () => {
     assert.equal(env.sandbox.__y7ntRendererRegistry.__y7ntStub, undefined);
     assert.equal(env.sandbox.__y7ntPendingPlugins.length, 0);
     assert.ok(earlyView, "early buffered plugin must receive onSettingWindowCreated after drain");
-    assert.equal(dom.settingTab.querySelectorAll(".y7nt-nav-bar .nav-item").length, 2);
+    assert.equal(dom.settingTab.querySelectorAll(".y7nt-nav-bar .nav-item").length, 3);
+  });
+
+  it("supports 插件管理 search, segmented filter pills, no-match empty state, 清除筛选, and refined delete modal", async () => {
+    const env = createMockDomEnv({ hash: "", pathname: "/setting/settings/common" });
+    vm.runInNewContext(serializeSettingsUiSource(), env.sandbox);
+    const dom = env.buildSettingsDom();
+    env.sandbox.__y7ntRendererRegistry.mountSettingsNow();
+    await new Promise((r) => setImmediate(r));
+
+    const pluginsTab = dom.settingTab.querySelector('.y7nt-nav-bar .nav-item[data-slug="y7nt-plugins"]');
+    const infoTab = dom.settingTab.querySelector('.y7nt-nav-bar .nav-item[data-slug="y7nt"]');
+    assert.ok(pluginsTab && infoTab);
+    pluginsTab.click();
+    const view = dom.mainContent.querySelector(".y7nt-setting-view");
+
+    // Initial stats: 3 installed (ipc_interceptor, lite-tools, disabled-demo), 2 enabled, 1 disabled, 0 pending
+    const statText = () => view.querySelector(".y7nt-stat-strip").textContent;
+    assert.equal(statText().includes("已安装 3"), true);
+    assert.equal(statText().includes("已启用 2"), true);
+    assert.equal(statText().includes("已禁用 1"), true);
+    assert.equal(statText().includes("待重启 0"), true);
+    assert.equal(view.querySelectorAll(".y7nt-plugin-card").length, 3);
+
+    // Filter pills: 全部 / 已启用 / 已禁用 / 主题 / 扩展
+    const clickFilter = (key) => view.querySelector(`.y7nt-filter-pill[data-filter="${key}"]`).click();
+    clickFilter("enabled");
+    assert.equal(view.querySelectorAll(".y7nt-plugin-card").length, 2);
+    assert.equal(view.querySelector('.y7nt-filter-pill[data-filter="enabled"]').getAttribute("aria-pressed"), "true");
+
+    clickFilter("disabled");
+    assert.equal(view.querySelectorAll(".y7nt-plugin-card").length, 1);
+    assert.equal(view.querySelector(".y7nt-plugin-card").getAttribute("data-slug"), "disabled-demo");
+
+    clickFilter("theme");
+    assert.equal(view.querySelectorAll(".y7nt-plugin-card").length, 1);
+    assert.equal(view.querySelector(".y7nt-plugin-card").getAttribute("data-slug"), "disabled-demo");
+
+    clickFilter("extension");
+    assert.equal(view.querySelectorAll(".y7nt-plugin-card").length, 1);
+    assert.equal(view.querySelector(".y7nt-plugin-card").getAttribute("data-slug"), "lite-tools");
+
+    clickFilter("all");
+    assert.equal(view.querySelectorAll(".y7nt-plugin-card").length, 3);
+
+    // Live case-insensitive search across name/slug/description
+    const searchInput = view.querySelector(".y7nt-search-input");
+    const clearBtn = view.querySelector(".y7nt-search-clear");
+    searchInput.value = "ENHANCE";
+    searchInput.dispatchEvent({ type: "input", target: searchInput });
+    assert.equal(clearBtn.classList.contains("is-visible"), true);
+    assert.equal(view.querySelectorAll(".y7nt-plugin-card").length, 1);
+    assert.equal(view.querySelector(".y7nt-plugin-card").getAttribute("data-slug"), "lite-tools");
+
+    // No-match empty state + 清除筛选 button
+    searchInput.value = "zzz-no-such-plugin";
+    searchInput.dispatchEvent({ type: "input", target: searchInput });
+    assert.equal(view.querySelectorAll(".y7nt-plugin-card").length, 0);
+    assert.equal(view.textContent.includes("未找到匹配的插件"), true);
+    const resetBtn = [...view.querySelectorAll("button")].find((b) => b.textContent.includes("清除筛选"));
+    assert.ok(resetBtn, "清除筛选 button must be rendered on no-match state");
+    resetBtn.click();
+    assert.equal(searchInput.value, "");
+    assert.equal(clearBtn.classList.contains("is-visible"), false);
+    assert.equal(view.querySelectorAll(".y7nt-plugin-card").length, 3);
+
+    // Refined delete modal: arms warning row on data switch, cancel closes, confirm calls deletePlugin
+    const liteCard = view.querySelector('.y7nt-plugin-card[data-slug="lite-tools"]');
+    const delBtn = [...liteCard.querySelectorAll("button")].find((b) => b.textContent.includes("删除"));
+    assert.ok(delBtn);
+    delBtn.click();
+    const modal = view.querySelector("setting-modal");
+    assert.equal(modal.getActive(), true);
+    const modalRow = modal.querySelector(".y7nt-modal-row");
+    const modalSwitch = modalRow.querySelector("setting-switch");
+    assert.equal(modalRow.classList.contains("is-armed"), false);
+    modalSwitch.click();
+    assert.equal(modalRow.classList.contains("is-armed"), true);
+
+    // Cancel clears without deleting
+    const cancelBtn = [...modal.querySelectorAll("button")].find((b) => b.textContent.includes("取消"));
+    cancelBtn.click();
+    assert.equal(modal.getActive(), false);
+    assert.equal(env.deleteCalls.length, 0);
+
+    // Reopen, toggle data removal ON, confirm delete
+    delBtn.click();
+    assert.equal(modal.getActive(), true);
+    assert.equal(modalRow.classList.contains("is-armed"), false);
+    modalSwitch.click();
+    const confirmBtn = [...modal.querySelectorAll("button")].find((b) => b.textContent.includes("确认删除"));
+    confirmBtn.click();
+    await new Promise((r) => setImmediate(r));
+    assert.deepEqual(env.deleteCalls, [{ slug: "lite-tools", deleteData: true }]);
+    assert.equal(statText().includes("待重启 1"), true);
+    assert.equal(view.querySelector(".y7nt-banner").classList.contains("is-visible"), true);
+
+    // Refresh button on Y7NT 信息 syncs both pages
+    infoTab.click();
+    const refreshBtn = [...view.querySelectorAll("button")].find((b) => b.textContent.includes("刷新"));
+    assert.ok(refreshBtn);
+    refreshBtn.click();
+    await new Promise((r) => setImmediate(r));
+    assert.equal(view.querySelector(".y7nt-banner").classList.contains("is-visible"), true);
   });
 });

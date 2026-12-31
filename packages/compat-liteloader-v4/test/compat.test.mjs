@@ -562,6 +562,90 @@ test("local://root/, local://profile/, binary virtualAssets, and allowMediaOutsi
         ),
       (err) => err instanceof compat.LocalProtocolError && err.statusCode === 403,
     );
+
+    // Explicit platform: "linux" checks so Windows runs also cover the POSIX code path
+    const linuxOpts = {
+      allowedRoots: ["/tmp/y7nt-profile"],
+      rootDir: "/tmp/y7nt-root",
+      profileDir: "/tmp/y7nt-profile",
+      platform: "linux",
+    };
+    assert.equal(
+      compat.resolveLocalProtocolUrl("local://root/src/hello.txt", linuxOpts),
+      "/tmp/y7nt-root/src/hello.txt",
+    );
+    assert.equal(
+      compat.resolveLocalProtocolUrl("local://profile/data/p.txt", linuxOpts),
+      "/tmp/y7nt-profile/data/p.txt",
+    );
+    assert.equal(
+      compat.resolveLocalProtocolUrl(
+        "local:///tmp/my%20plugins/a%23b%20100%25%20%E4%B8%AD%E6%96%87.css",
+        { allowedRoots: ["/tmp/my plugins"], platform: "linux" },
+      ),
+      "/tmp/my plugins/a#b 100% 中文.css",
+    );
+    assert.throws(
+      () => compat.resolveLocalProtocolUrl("local://", linuxOpts),
+      (err) => err instanceof compat.LocalProtocolError && err.statusCode === 400,
+    );
+    assert.throws(
+      () => compat.resolveLocalProtocolUrl("local:///tmp/outside/wallpaper.png", { ...linuxOpts, allowMediaOutsideRoots: false }),
+      (err) => err instanceof compat.LocalProtocolError && err.statusCode === 403,
+    );
+    assert.equal(
+      compat.resolveLocalProtocolUrl("local:///tmp/outside/wallpaper.png", { ...linuxOpts, allowMediaOutsideRoots: true }),
+      "/tmp/outside/wallpaper.png",
+    );
+    const linuxMediaHandler = compat.createLocalProtocolHandler({
+      ...linuxOpts,
+      virtualAssets,
+      allowMediaOutsideRoots: true,
+    });
+    // Raw `../` traversal must be rejected by resolveLocalProtocolUrl (WHATWG `new Request()` collapses unencoded `..`)
+    for (const rawBlocked of [
+      "local://root/../../secret.txt",
+      "local:///tmp/outside/sub/../wallpaper.png",
+    ]) {
+      assert.throws(
+        () => compat.resolveLocalProtocolUrl(rawBlocked, { ...linuxOpts, allowMediaOutsideRoots: true }),
+        (err) => err instanceof compat.LocalProtocolError && err.statusCode === 403,
+        `expected 403 for linux resolveLocalProtocolUrl(${rawBlocked})`,
+      );
+    }
+    for (const blocked of [
+      "local://root/..%2f..%2fsecret.txt",
+      "local:///tmp/outside/secret.txt",
+      "local:///tmp/outside/evil.js",
+      "local:///tmp/outside/config.json",
+      "local:///tmp/outside/page.html",
+      "local:///tmp/outside/sub/..%2fwallpaper.png",
+      "local:///tmp/outside/sub/..%5cwallpaper.png",
+    ]) {
+      assert.throws(
+        () => compat.resolveLocalProtocolUrl(blocked, { ...linuxOpts, allowMediaOutsideRoots: true }),
+        (err) => err instanceof compat.LocalProtocolError && err.statusCode === 403,
+        `expected 403 for linux resolveLocalProtocolUrl(${blocked})`,
+      );
+      assert.equal(
+        (await linuxMediaHandler(new Request(blocked))).status,
+        403,
+        `expected 403 for linux handler(${blocked})`,
+      );
+    }
+
+    // Matching win32 encoded-separator traversal check for cross-platform parity
+    assert.throws(
+      () =>
+        compat.resolveLocalProtocolUrl("local:///C:/outside/sub/..%2fwallpaper.png", {
+          allowedRoots: ["C:\\profile"],
+          rootDir: "C:\\root",
+          profileDir: "C:\\profile",
+          allowMediaOutsideRoots: true,
+          platform: "win32",
+        }),
+      (err) => err instanceof compat.LocalProtocolError && err.statusCode === 403,
+    );
   } finally {
     rmSync(rootDir, { recursive: true, force: true });
     rmSync(profileDir, { recursive: true, force: true });
@@ -620,10 +704,25 @@ test("preload shim forwards plugin.delete(slug, flags, now), plugin.disable(slug
   ]);
 });
 
-test("manifest v4 preserves permissions array", () => {
+test("manifest v4 preserves permissions array and raw thumbnail alias key", () => {
   const parsed = compat.parseManifestV4({
     ...LITE_TOOLS_MANIFEST,
     permissions: ["vue-hook", "  "],
   });
   assert.deepEqual(parsed.permissions, ["vue-hook"]);
+
+  const withThumbnailOnly = compat.parseManifestV4({
+    ...HK_THEME_MANIFEST,
+    thumbnail: "./assets/preview.png",
+  });
+  assert.equal(withThumbnailOnly.thumbnail, "./assets/preview.png");
+  assert.equal(withThumbnailOnly.thumb, undefined);
+
+  const withBoth = compat.parseManifestV4({
+    ...HK_THEME_MANIFEST,
+    thumb: "./assets/canonical.png",
+    thumbnail: "./assets/legacy.png",
+  });
+  assert.equal(withBoth.thumb, "./assets/canonical.png");
+  assert.equal(withBoth.thumbnail, "./assets/legacy.png");
 });

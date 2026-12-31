@@ -51,6 +51,7 @@ export interface LiteLoaderManifestV4 {
   version: string;
   icon?: string | null;
   thumb?: string | null;
+  thumbnail?: string | null;
   authors?: LiteLoaderAuthor[];
   dependencies?: string[];
   permissions?: string[];
@@ -289,6 +290,9 @@ export function parseManifestV4(
     ...(typeof raw.description === "string" ? { description: raw.description } : {}),
     ...(raw.icon === null || typeof raw.icon === "string" ? { icon: raw.icon } : {}),
     ...(raw.thumb === null || typeof raw.thumb === "string" ? { thumb: raw.thumb } : {}),
+    ...(raw.thumbnail === null || typeof raw.thumbnail === "string"
+      ? { thumbnail: raw.thumbnail }
+      : {}),
     ...(authors && authors.length > 0 ? { authors } : {}),
     ...(dependencies ? { dependencies } : {}),
     ...(permissions && permissions.length > 0 ? { permissions } : {}),

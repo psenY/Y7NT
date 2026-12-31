@@ -1,0 +1,261 @@
+/**
+ * Y7NT v0.8.0 Settings UI design tokens, CSS stylesheet, and inline SVG icons.
+ *
+ * Pure ES2020 string constants with:
+ *   - zero Node imports
+ *   - zero external dependencies, CDNs, or web fonts
+ *   - zero runtime timers, XHR, or synchronous IPC
+ *
+ * Consumed by `settings-ui.ts` to render the adaptive light/dark 2-page
+ * QQNT Settings UI (`Y7NT 信息` + `插件管理`).
+ */
+
+/** Compact geometric Y7 mark for left-nav and masthead. */
+export const Y7NT_LOGO_SVG =
+  '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">' +
+  '<rect x="2" y="2" width="20" height="20" rx="6" fill="var(--brand_standard, #0099ff)" fill-opacity="0.14" stroke="var(--brand_standard, #0099ff)" stroke-width="1.5"/>' +
+  '<path d="M6.6 7.6L10.2 12.6V16.6M13.8 7.6L10.2 12.6M13.3 7.6H17.6L14.2 16.6" stroke="var(--brand_standard, #0099ff)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>' +
+  "</svg>";
+
+/** Modular 4-block icon for the `插件管理` left-nav entry. */
+export const Y7NT_PLUGINS_ICON_SVG =
+  '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">' +
+  '<rect x="3.5" y="3.5" width="7" height="7" rx="2" stroke="currentColor" stroke-width="1.6"/>' +
+  '<rect x="13.5" y="3.5" width="7" height="7" rx="2" stroke="currentColor" stroke-width="1.6"/>' +
+  '<rect x="3.5" y="13.5" width="7" height="7" rx="2" stroke="currentColor" stroke-width="1.6"/>' +
+  '<path d="M17 13.5v7M13.5 17h7" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>' +
+  "</svg>";
+
+/** Default fallback icon for plugins without a custom thumbnail. */
+export const Y7NT_DEFAULT_PLUGIN_SVG =
+  '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">' +
+  '<rect x="3.5" y="3.5" width="17" height="17" rx="5" stroke="currentColor" stroke-opacity="0.7" stroke-width="1.5"/>' +
+  '<path d="M9 12h6M12 9v6" stroke="currentColor" stroke-opacity="0.85" stroke-width="1.5" stroke-linecap="round"/>' +
+  "</svg>";
+
+/** Shield-check icon for safe mode badge. */
+export const Y7NT_SHIELD_SVG =
+  '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">' +
+  '<path d="M8 1.5l5 2v4.1c0 3.1-2.1 5.7-5 6.9-2.9-1.2-5-3.8-5-6.9V3.5l5-2z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>' +
+  '<path d="M5.7 8.1l1.6 1.6 3.2-3.4" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>' +
+  "</svg>";
+
+/** Node/kernel icon for bot mode badge. */
+export const Y7NT_BOT_SVG =
+  '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">' +
+  '<rect x="2.5" y="4" width="11" height="8.5" rx="2.2" stroke="currentColor" stroke-width="1.35"/>' +
+  '<path d="M8 1.8V4M5.8 8.2h.01M10.2 8.2h.01M6 10.4h4" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>' +
+  "</svg>";
+
+/** Search magnifier icon for plugin filter bar. */
+export const Y7NT_SEARCH_SVG =
+  '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">' +
+  '<circle cx="7" cy="7" r="4.5" stroke="currentColor" stroke-width="1.4"/>' +
+  '<path d="M10.4 10.4L13.5 13.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>' +
+  "</svg>";
+
+/** Compact clear / dismiss icon. */
+export const Y7NT_CLEAR_SVG =
+  '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">' +
+  '<path d="M4.5 4.5l7 7M11.5 4.5l-7 7" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>' +
+  "</svg>";
+
+/** Upload/package-install icon for the primary plugin install button. */
+export const Y7NT_UPLOAD_SVG =
+  '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">' +
+  '<path d="M8 10.2V2.8M5.2 5.4L8 2.6l2.8 2.8M2.8 10.5v1.3a1.6 1.6 0 001.6 1.6h7.2a1.6 1.6 0 001.6-1.6v-1.3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>' +
+  "</svg>";
+
+/** Plus icon for compact add actions. */
+export const Y7NT_PLUS_SVG =
+  '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">' +
+  '<path d="M8 3v10M3 8h10" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>' +
+  "</svg>";
+
+/** Folder icon for quick-open directory actions. */
+export const Y7NT_FOLDER_SVG =
+  '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">' +
+  '<path d="M2 4.3A1.3 1.3 0 013.3 3h2.8l1.4 1.6h5.2A1.3 1.3 0 0114 5.9v5.8a1.3 1.3 0 01-1.3 1.3H3.3A1.3 1.3 0 012 11.7V4.3z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/>' +
+  "</svg>";
+
+/** Document/log icon for the boot log action. */
+export const Y7NT_LOG_SVG =
+  '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">' +
+  '<rect x="3" y="2" width="10" height="12" rx="1.6" stroke="currentColor" stroke-width="1.35"/>' +
+  '<path d="M5.5 5.5h5M5.5 8h5M5.5 10.5h3.2" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>' +
+  "</svg>";
+
+/** Refresh icon for manual telemetry/state reload. */
+export const Y7NT_REFRESH_SVG =
+  '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">' +
+  '<path d="M13 8a5 5 0 11-1.5-3.6L13 6M13 2.8V6h-3.2" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>' +
+  "</svg>";
+
+/** Copy icon for masked Router token copy action. */
+export const Y7NT_COPY_SVG =
+  '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">' +
+  '<rect x="5.5" y="5.5" width="7.5" height="7.5" rx="1.5" stroke="currentColor" stroke-width="1.35"/>' +
+  '<path d="M3 10.5V4.3A1.3 1.3 0 014.3 3h6.2" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>' +
+  "</svg>";
+
+/** Trash icon for plugin delete ghost button. */
+export const Y7NT_TRASH_SVG =
+  '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">' +
+  '<path d="M2.8 4.2h10.4M6 4.2V2.9a.9.9 0 01.9-.9h2.2a.9.9 0 01.9.9v1.3M4.4 4.2l.6 8.3a1.2 1.2 0 001.2 1.1h3.6a1.2 1.2 0 001.2-1.1l.6-8.3" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>' +
+  "</svg>";
+
+/** Warning triangle icon for restart banners and delete warnings. */
+export const Y7NT_WARNING_SVG =
+  '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">' +
+  '<path d="M8 2.2l6 10.8H2L8 2.2z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/>' +
+  '<path d="M8 6.4v3.1M8 11.4h.01" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>' +
+  "</svg>";
+
+/** Info circle icon for non-blocking notices. */
+export const Y7NT_INFO_SVG =
+  '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">' +
+  '<circle cx="8" cy="8" r="5.8" stroke="currentColor" stroke-width="1.35"/>' +
+  '<path d="M8 7.2v3.6M8 5h.01" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>' +
+  "</svg>";
+
+/** Calm geometric empty-state illustration for empty / no-match views. */
+export const Y7NT_EMPTY_SVG =
+  '<svg viewBox="0 0 40 40" width="36" height="36" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">' +
+  '<rect x="6" y="10" width="28" height="22" rx="5" stroke="currentColor" stroke-opacity="0.45" stroke-width="1.5"/>' +
+  '<path d="M6 17h9l2.2 3h5.6l2.2-3h9" stroke="currentColor" stroke-opacity="0.55" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>' +
+  '<path d="M16.5 25.5h7" stroke="currentColor" stroke-opacity="0.35" stroke-width="1.5" stroke-linecap="round"/>' +
+  "</svg>";
+
+/** Shared chevron-down icon for `setting-list` / `setting-select`. */
+export const Y7NT_CHEVRON_DOWN_SVG =
+  '<svg viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">' +
+  '<path d="M4 6l4 4 4-4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>' +
+  "</svg>";
+
+/** Shared close icon for `setting-modal`. */
+export const Y7NT_CLOSE_SVG =
+  '<svg viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">' +
+  '<path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>' +
+  "</svg>";
+
+/** Shared check icon for `setting-option`. */
+export const Y7NT_CHECK_SVG =
+  '<svg viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">' +
+  '<path d="M2.5 8l3.5 3.5L13.5 4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>' +
+  "</svg>";
+
+/**
+ * Compact, native QQNT adaptive stylesheet for both Y7NT Settings pages
+ * (`data-slug="y7nt"` and `data-slug="y7nt-plugins"`).
+ * 13.5 KB raw / 3.4 KB gzipped (lazy-loaded only in Settings window).
+ */
+export const SETTINGS_UI_PANEL_CSS = [
+  '.setting-tab,.y7nt-panel,.y7nt-section,.y7nt-hero,.y7nt-masthead,.y7nt-telemetry-cell,.y7nt-perf-tile,.y7nt-meta-list,.y7nt-policy-list,.y7nt-policy-text,.y7nt-plugins-header-main,.y7nt-plugin-list,.y7nt-plugin-main,.y7nt-modal-body{display:flex;flex-direction:column}',
+  '.setting-tab .nav-bar{flex-shrink:0}',
+  '.setting-tab .nav-bar.liteloader.y7nt-nav-bar{display:flex;flex-direction:column;flex:1;gap:2px;margin-top:12px;padding-top:10px;border-top:1px solid var(--border_secondary,rgba(127,127,127,.18));overflow:hidden auto}',
+  '.y7nt-nav-group-label{padding:2px 12px 4px;font-size:11px;font-weight:600;color:var(--text_secondary,rgba(127,127,127,.72));user-select:none}',
+  '.y7nt-nav-item .q-icon svg,.y7nt-plugin-tile svg{width:18px;height:18px;display:block}',
+  '.y7nt-nav-item:focus-visible{outline:2px solid var(--brand_standard,#09f);outline-offset:-2px}',
+  '.setting-main .q-scroll-view.liteloader.y7nt-setting-view{flex:1;overflow-y:auto}',
+  '.setting-main .q-scroll-view.liteloader.y7nt-setting-view .tab-view{padding:16px 20px 32px;font-size:13px;color:var(--text_primary,inherit);box-sizing:border-box}',
+  '.y7nt-panel{--b:var(--brand_standard,#09f);--s:var(--fill_light_primary,rgba(127,127,127,.06));--si:var(--bg_bottom_light,rgba(127,127,127,.05));--bd:var(--border_secondary,rgba(127,127,127,.18));--bds:var(--border_dark,rgba(127,127,127,.32));--i:var(--text_primary,inherit);--i2:var(--text_secondary,rgba(127,127,127,.82));--m:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;--ok:color-mix(in srgb,#18a058 72%,var(--text_primary,#1a1d21));--wa:color-mix(in srgb,#d98200 72%,var(--text_primary,#1a1d21));--dg:color-mix(in srgb,#d9304f 78%,var(--text_primary,#1a1d21));--bi:color-mix(in srgb,var(--brand_standard,#09f) 78%,var(--text_primary,#1a1d21));--dgb:rgba(208,48,80,.32);gap:14px;width:100%;max-width:820px;margin:0 auto;box-sizing:border-box;color:var(--i)}',
+  '.y7nt-panel *,.y7nt-panel *::before,.y7nt-panel *::after{box-sizing:border-box}',
+  '.y7nt-panel :is(button,input,setting-button,setting-switch,setting-link):focus-visible{outline:2px solid var(--b);outline-offset:2px;border-radius:5px}',
+  '.y7nt-card,.y7nt-hero,.y7nt-masthead,.y7nt-telemetry-grid,.y7nt-actions-strip,.y7nt-plugins-header,.y7nt-plugin-card{background:var(--s);border:1px solid var(--bd);border-radius:10px}',
+  '.y7nt-card,.y7nt-telemetry-grid{overflow:hidden}',
+  '.y7nt-card-pad{padding:14px 16px}',
+  '.y7nt-section{gap:7px}.y7nt-section-head{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:0 2px}',
+  '.y7nt-section-title{margin:0;font-size:12px;font-weight:600;letter-spacing:.02em;color:var(--i2)}',
+  '.y7nt-hero,.y7nt-masthead{gap:12px;padding:16px 18px}',
+  '.y7nt-hero-top,.y7nt-plugins-header,.y7nt-toolbar{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px}',
+  '.y7nt-toolbar{gap:10px}',
+  '.y7nt-hero-left{display:flex;align-items:center;gap:12px;min-width:0}',
+  '.y7nt-hero-logo,.y7nt-hero-logo svg{width:40px;height:40px;display:block;flex-shrink:0}',
+  '.y7nt-hero-title{font-size:18px;font-weight:700;line-height:1.25;letter-spacing:-.02em}',
+  '.y7nt-hero-sub{font-size:12px;line-height:1.4;color:var(--i2);margin-top:2px}',
+  '.y7nt-pill-row,.y7nt-btn-group,.y7nt-router-row,.y7nt-stat-strip,.y7nt-plugin-head,.y7nt-plugin-meta{display:flex;flex-wrap:wrap;align-items:center;gap:6px}',
+  '.y7nt-btn-group,.y7nt-plugin-meta{gap:8px}.y7nt-stat-strip{gap:12px}',
+  '.y7nt-badge{display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:600;line-height:1.45;font-variant-numeric:tabular-nums;white-space:nowrap;background:rgba(127,127,127,.12);border:1px solid transparent}',
+  '.y7nt-badge-ok{background:rgba(24,160,88,.13);border-color:rgba(24,160,88,.28);color:#169452;color:var(--ok)}',
+  '.y7nt-badge-warn{background:rgba(240,160,32,.14);border-color:rgba(240,160,32,.34);color:#b86e00;color:var(--wa)}',
+  '.y7nt-badge-brand{background:rgba(0,153,255,.12);border-color:rgba(0,153,255,.28);color:var(--b);color:var(--bi)}',
+  '.y7nt-badge-danger{background:rgba(208,48,80,.12);border-color:var(--dgb);color:#d03050;color:var(--dg)}',
+  '.y7nt-badge-mono,.y7nt-chip-latency{font-family:var(--m);font-weight:500}',
+  '.y7nt-badge-shield svg{width:12px;height:12px;display:block;flex-shrink:0}',
+  '.y7nt-live-dot{width:6px;height:6px;border-radius:50%;flex-shrink:0;background:#18a058;box-shadow:0 0 0 2.5px rgba(24,160,88,.22)}',
+  '.y7nt-banner{display:none;align-items:center;justify-content:space-between;gap:10px;padding:9px 13px;border-radius:8px;font-size:12px;line-height:1.45;background:rgba(240,160,32,.14);border:1px solid rgba(240,160,32,.34)}',
+  '.y7nt-banner.is-visible{display:flex}',
+  '.y7nt-banner-main{display:inline-flex;align-items:center;gap:8px;min-width:0}',
+  '.y7nt-banner svg{width:14px;height:14px;flex-shrink:0;color:var(--wa)}',
+  '.y7nt-banner-info{background:rgba(0,153,255,.12);border-color:rgba(0,153,255,.28)}.y7nt-banner-info svg{color:var(--bi)}',
+  '.y7nt-banner-danger{background:rgba(208,48,80,.12);border-color:var(--dgb)}.y7nt-banner-danger svg{color:var(--dg)}',
+  '.y7nt-telemetry-grid,.y7nt-perf-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}',
+  '.y7nt-perf-grid{gap:10px;padding:12px 16px}',
+  '.y7nt-telemetry-cell{gap:5px;padding:12px 16px;min-width:0;border-bottom:1px solid var(--bd)}',
+  '.y7nt-telemetry-cell:nth-child(odd){border-right:1px solid var(--bd)}',
+  '.y7nt-telemetry-cell:nth-last-child(-n+2){border-bottom:0}',
+  '.y7nt-perf-tile{gap:4px;padding:10px 12px;border-radius:8px;background:var(--si);border:1px solid var(--bd)}',
+  '.y7nt-perf-label{display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:11px;font-weight:500;color:var(--i2)}',
+  '.y7nt-perf-value{font:600 14px/1.3 var(--m);font-variant-numeric:tabular-nums;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+  '.y7nt-perf-sub{font-size:11px;color:var(--i2);font-variant-numeric:tabular-nums}',
+  '.y7nt-kv-val,.y7nt-plugin-meta,.y7nt-perf-table .num,.y7nt-stat strong,.y7nt-filter-count{font-family:var(--m);font-variant-numeric:tabular-nums}',
+  '.y7nt-kv-val{font-size:12px}',
+  '.y7nt-meta-row,.y7nt-policy-row{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:11px 16px;border-bottom:1px solid var(--bd)}',
+  '.y7nt-meta-row:last-child,.y7nt-policy-row:last-child,.y7nt-perf-table tbody tr:last-child td{border-bottom:0}',
+  '.y7nt-meta-key,.y7nt-policy-desc{font-size:12px;color:var(--i2)}.y7nt-meta-key{flex-shrink:0}',
+  '.y7nt-policy-text{gap:2px;min-width:0}.y7nt-policy-title{font-size:13px;font-weight:500;line-height:1.35}.y7nt-policy-desc{line-height:1.45}',
+  '.y7nt-perf-table-wrap{width:100%;overflow-x:auto}.y7nt-perf-table{width:100%;border-collapse:collapse;font-size:12px}',
+  '.y7nt-perf-table th,.y7nt-perf-table td{text-align:left;padding:8px 14px;border-bottom:1px solid var(--bd)}',
+  '.y7nt-perf-table th{font-size:11px;font-weight:600;color:var(--i2);background:var(--si);white-space:nowrap}',
+  '.y7nt-perf-table tbody tr:hover td{background:rgba(127,127,127,.08)}',
+  '.y7nt-perf-table .num{text-align:right;white-space:nowrap}',
+  '.y7nt-actions-strip{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;padding:10px 14px}',
+  '.y7nt-btn{display:inline-flex;align-items:center;justify-content:center;gap:5px;height:28px;padding:0 11px;border-radius:6px;font:500 12px/1 inherit;color:var(--i);background:0 0;border:1px solid var(--bds);cursor:pointer;white-space:nowrap;transition:background-color .14s,border-color .14s}',
+  '.y7nt-btn svg{width:13px;height:13px;display:block;flex-shrink:0}',
+  '.y7nt-btn:hover{background:rgba(127,127,127,.12)}.y7nt-btn:active{background:rgba(127,127,127,.2)}.y7nt-btn:disabled{opacity:.45;cursor:not-allowed}',
+  '.y7nt-btn-sm{height:24px;padding:0 8px;font-size:11px;border-radius:5px}',
+  '.y7nt-btn-primary{background:var(--b);border-color:var(--b);color:var(--on_brand_primary,#fff);font-weight:600}',
+  '.y7nt-btn-primary:hover{background:var(--nt_brand_standard_2_overlay_hover_brand_2_mix,#1aa3ff);border-color:var(--nt_brand_standard_2_overlay_hover_brand_2_mix,#1aa3ff)}',
+  '.y7nt-btn-primary:active{background:var(--nt_brand_standard_2_overlay_pressed_brand_2_mix,#0080d6);border-color:var(--nt_brand_standard_2_overlay_pressed_brand_2_mix,#0080d6)}',
+  '.y7nt-btn-danger-ghost{border-color:transparent;color:#d03050;color:var(--dg)}.y7nt-btn-danger-ghost:hover{background:rgba(208,48,80,.12);border-color:var(--dgb)}',
+  '.y7nt-btn-danger{background:#d03050;border-color:#d03050;color:#fff;font-weight:600}.y7nt-btn-danger:hover{filter:brightness(1.06)}',
+  '.y7nt-plugins-header{padding:14px 16px}.y7nt-plugins-header-main{gap:6px;min-width:0}',
+  '.y7nt-plugins-header-cta{display:flex;flex-direction:column;align-items:flex-end;gap:4px}',
+  '.y7nt-plugins-hint{font-size:11px;color:var(--i2)}',
+  '.y7nt-stat{display:inline-flex;align-items:baseline;gap:4px;font-size:12px;color:var(--i2);font-variant-numeric:tabular-nums}',
+  '.y7nt-stat strong{font-size:13px;font-weight:700;color:var(--i)}.y7nt-stat-ok strong{color:var(--ok)}.y7nt-stat-warn strong{color:var(--wa)}',
+  '.y7nt-search-box{position:relative;display:flex;align-items:center;flex:1 1 210px;min-width:170px;max-width:300px}',
+  '.y7nt-search-icon{position:absolute;left:9px;display:inline-flex;color:var(--i2);pointer-events:none}',
+  '.y7nt-search-input{width:100%;height:30px;padding:0 28px 0 30px;border-radius:7px;border:1px solid var(--bd);background:var(--s);color:var(--i);font:inherit;font-size:12px;outline:none;transition:border-color .14s,box-shadow .14s}',
+  '.y7nt-search-input::placeholder{color:var(--i2);opacity:.78}.y7nt-search-input:hover{border-color:var(--bds)}.y7nt-search-input:focus{border-color:var(--b);box-shadow:0 0 0 2px rgba(0,153,255,.18)}',
+  '.y7nt-search-clear{position:absolute;right:5px;display:none;align-items:center;justify-content:center;width:20px;height:20px;padding:0;border:0;border-radius:4px;background:0 0;color:var(--i2);cursor:pointer}',
+  '.y7nt-search-clear.is-visible{display:inline-flex}.y7nt-search-clear:hover{background:rgba(127,127,127,.14);color:var(--i)}',
+  '.y7nt-filter-bar{display:inline-flex;flex-wrap:wrap;align-items:center;gap:2px;padding:2px;border-radius:8px;background:var(--si);border:1px solid var(--bd)}',
+  '.y7nt-filter-pill{display:inline-flex;align-items:center;gap:4px;height:24px;padding:0 9px;border:0;border-radius:6px;background:0 0;color:var(--i2);font:500 12px inherit;cursor:pointer;transition:background-color .14s,color .14s}',
+  '.y7nt-filter-pill:hover{color:var(--i);background:rgba(127,127,127,.09)}',
+  '.y7nt-filter-pill.is-active{background:var(--s);color:var(--i);font-weight:600;box-shadow:0 1px 2px rgba(0,0,0,.08),inset 0 0 0 1px var(--bd)}',
+  '.y7nt-filter-count{font-size:10px;opacity:.72}',
+  '.y7nt-plugin-list{gap:8px}',
+  '.y7nt-plugin-card{display:flex;align-items:flex-start;gap:12px;width:100%;padding:12px 14px;transition:transform .15s,border-color .15s,box-shadow .15s}',
+  '.y7nt-plugin-card:hover{transform:translateY(-1px);border-color:var(--bds);box-shadow:0 3px 10px rgba(0,0,0,.06)}',
+  '.y7nt-plugin-tile{--h:205;display:flex;align-items:center;justify-content:center;width:38px;height:38px;flex-shrink:0;border-radius:9px;font-size:14px;font-weight:700;user-select:none;overflow:hidden;background:hsla(var(--h),72%,52%,.14);color:hsl(var(--h),68%,42%);color:color-mix(in srgb,hsl(var(--h),75%,48%) 78%,var(--text_primary,#1a1d21));border:1px solid hsla(var(--h),72%,52%,.24)}',
+  '.y7nt-plugin-tile img{width:100%;height:100%;object-fit:cover;display:block}',
+  '.y7nt-tile-0{--h:205}.y7nt-tile-1{--h:152}.y7nt-tile-2{--h:262}.y7nt-tile-3{--h:32}.y7nt-tile-4{--h:344}.y7nt-tile-5{--h:184}.y7nt-tile-shim{--h:204}',
+  '.y7nt-plugin-main{flex:1;min-width:0;gap:4px}.y7nt-plugin-name{font-size:13.5px;font-weight:600;line-height:1.3}',
+  '.y7nt-plugin-desc{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;font-size:12px;line-height:1.45;color:var(--i2);word-break:break-word}',
+  '.y7nt-plugin-meta{font-size:11px;color:var(--i2);opacity:.8}',
+  '.y7nt-plugin-actions{display:flex;align-items:center;gap:8px;flex-shrink:0;padding-top:2px}',
+  '.y7nt-plugin-disabled{border-style:dashed}.y7nt-plugin-disabled :is(.y7nt-plugin-tile,.y7nt-plugin-name,.y7nt-plugin-desc){opacity:.52}',
+  '.y7nt-plugin-deleted,.y7nt-plugin-incompatible{border-color:var(--dgb)}',
+  '.y7nt-plugin-deleted{background:rgba(208,48,80,.04)}.y7nt-plugin-deleted .y7nt-plugin-name{text-decoration:line-through;opacity:.62}.y7nt-plugin-deleted .y7nt-plugin-tile{opacity:.45;filter:grayscale(.7)}',
+  '.y7nt-empty{padding:18px 12px;text-align:center;font-size:12px;color:var(--i2)}',
+  '.y7nt-empty-state{display:flex;flex-direction:column;align-items:center;gap:8px;padding:32px 20px;text-align:center;border-radius:10px;background:var(--s);border:1px dashed var(--bd);color:var(--i2)}',
+  '.y7nt-empty-state svg{width:38px;height:38px;display:block;opacity:.78}.y7nt-empty-title{font-size:13px;font-weight:600;color:var(--i)}.y7nt-empty-desc{max-width:340px;font-size:12px;line-height:1.5}.y7nt-empty-actions{display:flex;flex-wrap:wrap;justify-content:center;gap:8px;margin-top:4px}',
+  '.y7nt-modal-body{gap:12px;font-size:13px;line-height:1.5}',
+  '.y7nt-modal-target,.y7nt-modal-row{padding:10px 12px;border-radius:8px;font-size:12px;border:1px solid rgba(127,127,127,.18);background:rgba(127,127,127,.07)}',
+  '.y7nt-modal-target code{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:11px;opacity:.82}',
+  '.y7nt-modal-row{display:flex;align-items:center;justify-content:space-between;gap:12px}.y7nt-modal-row.is-armed{background:rgba(208,48,80,.09);border-color:rgba(208,48,80,.3)}',
+  '.y7nt-modal-actions{display:flex;align-items:center;justify-content:flex-end;gap:8px;margin-top:4px}',
+  '@media (max-width:600px){.y7nt-telemetry-grid,.y7nt-perf-grid{grid-template-columns:1fr}.y7nt-telemetry-cell:nth-child(odd){border-right:0}.y7nt-telemetry-cell:nth-last-child(2){border-bottom:1px solid var(--bd)}.y7nt-plugins-header-cta{align-items:flex-start}.y7nt-search-box{max-width:none}}',
+  '@media (prefers-reduced-motion:reduce){.y7nt-panel *,.y7nt-panel *::before,.y7nt-panel *::after{transition:none!important;animation:none!important}.y7nt-plugin-card:hover{transform:none}}',
+].join("");

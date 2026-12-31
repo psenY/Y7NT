@@ -67,7 +67,8 @@ export interface CompatPluginRecord {
     description?: string;
     version: string;
     platform: string[];
-    thumb?: string;
+    thumb?: string | null;
+    thumbnail?: string | null;
     dependencies?: string[];
     permissions?: string[];
     injects?: { main?: string; preload?: string; renderer?: string };
@@ -611,6 +612,7 @@ export function discoverCompatPlugins(options: {
   const liteLoaderData: LiteLoaderDataSnapshot = {
     versions: {
       qqnt: qqVersion,
+      // Major 4 ("4.0.0-y7nt-compat") satisfies semver >= 1.2.0 checks (e.g. CheckUpdateModule).
       liteloader: "4.0.0-y7nt-compat",
       node: process.versions.node ?? "0.0.0",
       chrome: process.versions.chrome ?? "0.0.0",
@@ -680,8 +682,16 @@ export function discoverCompatPlugins(options: {
     }
     if (preloadSource !== undefined || rendererUrl !== undefined) {
       let thumbUrl: string | undefined;
-      if (rec.manifest.thumb && typeof rec.manifest.thumb === "string") {
-        const candidateThumb = resolve(rec.path.plugin, rec.manifest.thumb);
+      // Support non-standard `thumbnail` alias used by 8/89 official registry plugins
+      // (Nostalgic, Brevity-btn, OneBotApi-JS, 5 Chronocat repos); canonical `thumb` wins.
+      const rawThumb =
+        typeof rec.manifest.thumb === "string" && rec.manifest.thumb.length > 0
+          ? rec.manifest.thumb
+          : typeof rec.manifest.thumbnail === "string" && rec.manifest.thumbnail.length > 0
+            ? rec.manifest.thumbnail
+            : undefined;
+      if (rawThumb) {
+        const candidateThumb = resolve(rec.path.plugin, rawThumb);
         if (existsSync(candidateThumb) && isPathWithinRoots(candidateThumb, [rec.path.plugin])) {
           thumbUrl = pathToLocalUrl(candidateThumb);
         }
@@ -1201,7 +1211,10 @@ export function installCompatLoaderBridge(
     }
   };
 
-  // Expose `globalThis.LiteLoader` for main-process v4 plugins.
+  // Expose mutable/extensible `globalThis.LiteLoader` and `LiteLoader.api` for main-process
+  // v4 plugins (e.g. CheckUpdateModule attaches `registerCompFunc`, `useMirrors`,
+  // `setMinLoaderVer`, `checkUpdate`, `downloadUpdate`, `showRelaunchDialog` directly onto
+  // `globalThis.LiteLoader.api`). Do NOT freeze the main-process object.
   const liteLoaderGlobal: Record<string, unknown> = {
     ...liteLoaderData,
     api: {

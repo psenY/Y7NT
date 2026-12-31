@@ -10,7 +10,7 @@
 
 import { createReadStream, existsSync, realpathSync } from "node:fs";
 import { readFile, stat } from "node:fs/promises";
-import { extname, isAbsolute, normalize, relative, resolve, win32, posix } from "node:path";
+import { extname, isAbsolute, relative, resolve, win32, posix } from "node:path";
 import { Readable } from "node:stream";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -372,12 +372,14 @@ export function resolveLocalProtocolUrl(
       candidate = win32.resolve(normalizedSegments.replace(/\//g, "\\"));
     }
   } else {
-    try {
-      const asFileUrl = `file://${parsed.hostname ? parsed.hostname : ""}${parsed.pathname}`;
-      candidate = normalize(fileURLToPath(asFileUrl));
-    } catch {
+    if (!normalizedSegments.startsWith("/")) {
       throw new LocalProtocolError("INVALID_URL", `Cannot resolve local URL: ${rawUrl}`, 400);
     }
+    // Resolve from percent-decoded POSIX segments instead of fileURLToPath()
+    // so encoded separators (%2f/%5c) in traversal attacks still reach root/dotdot
+    // containment checks and return 403 consistently with win32 (instead of 400),
+    // and so `platform: "linux"` can be tested accurately on Windows hosts.
+    candidate = posix.resolve(normalizedSegments);
   }
 
   // Check absolute path and root containment against every configured root
