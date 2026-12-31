@@ -1,6 +1,6 @@
 {
   "name": "@y7nt/core",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "Y7NT host runtime: boot guards, Electron 40 preload/scheme/IPC arbitration, NTQQ kernel multicast hub, plugin manager, and local router",
   "license": "MIT",
   "type": "module",
@@ -9,7 +9,7 @@
   "types": "./dist/index.d.ts",
   "files": ["dist", "LICENSE"],
   "dependencies": {
-    "@y7nt/sdk": "0.6.0"
+    "@y7nt/sdk": "0.6.1"
   },
   "exports": {
     ".": {

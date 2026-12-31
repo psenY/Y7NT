@@ -113,6 +113,8 @@ export const Y7NT_SCHEME_PRIVILEGES: SchemeDefinition = {
     secure: true,
     supportFetchAPI: true,
     corsEnabled: true,
+    bypassCSP: true,
+    stream: true,
     codeCache: true,
   },
 };

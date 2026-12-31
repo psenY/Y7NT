@@ -790,8 +790,8 @@ describe("settings-ui/injector-and-hooks", () => {
     });
   }
 
-  it("uses Y7NT_UI_VERSION = 0.6.0 and reads dynamic bootMeta.version", async () => {
-    assert.equal(Y7NT_UI_VERSION, "0.6.0");
+  it("uses Y7NT_UI_VERSION = 0.6.1 and reads dynamic bootMeta.version", async () => {
+    assert.equal(Y7NT_UI_VERSION, "0.6.1");
 
     const env = createMockDomEnv({
       hash: "",
@@ -1243,7 +1243,7 @@ describe("safe-asset-and-local-protocol/virtual-and-lru", () => {
       writeFileSync(secretFile, "top-secret", "utf8");
 
       const virtualAssets = new Map([
-        ["internal/settings-ui.js", { body: "export const ui = '0.6.0';", contentType: "text/javascript; charset=utf-8" }],
+        ["internal/settings-ui.js", { body: "export const ui = '0.6.1';", contentType: "text/javascript; charset=utf-8" }],
       ]);
 
       const safeHandler = createSafeAssetHandler({
@@ -1254,8 +1254,9 @@ describe("safe-asset-and-local-protocol/virtual-and-lru", () => {
       // Virtual asset served from memory without disk read
       const virtRes = await safeHandler({ url: "y7nt://internal/settings-ui.js" });
       assert.equal(virtRes.status, 200);
-      assert.equal(await virtRes.text(), "export const ui = '0.6.0';");
+      assert.equal(await virtRes.text(), "export const ui = '0.6.1';");
       assert.match(virtRes.headers.get("content-type") ?? "", /javascript/);
+      assert.equal(virtRes.headers.get("access-control-allow-origin"), "*");
 
       // Traversal rejected even when virtualAssets is configured (including raw .. before URL normalization)
       const travRes = await safeHandler({ url: "y7nt://assets/../../etc/passwd" });
@@ -1289,7 +1290,8 @@ describe("safe-asset-and-local-protocol/virtual-and-lru", () => {
       });
       const localVirt = await localHandler(new Request("local://internal/settings-ui.js"));
       assert.equal(localVirt.status, 200);
-      assert.equal(await localVirt.text(), "export const ui = '0.6.0';");
+      assert.equal(await localVirt.text(), "export const ui = '0.6.1';");
+      assert.equal(localVirt.headers.get("access-control-allow-origin"), "*");
       const localTrav = await localHandler(new Request("local://internal/../../etc/passwd"));
       assert.equal(localTrav.status, 403);
 
@@ -1319,5 +1321,154 @@ describe("safe-asset-and-local-protocol/virtual-and-lru", () => {
       rmSync(root, { recursive: true, force: true });
       rmSync(outside, { recursive: true, force: true });
     }
+  });
+});
+
+describe("preload-bundle/v061-blank-pool-and-pending-registry", () => {
+  function runPreloadWindow({ hash = "#/blank", pathname = "/renderer/index.html", href = undefined } = {}) {
+    const injected = [];
+    const executedMainWorld = [];
+    const idleQueue = [];
+    const listeners = new Map();
+    const bundle = buildLivePreloadBundleCode({
+      liteLoaderData: {
+        versions: { y7nt: "0.6.1", qqnt: "9.9.33-51728" },
+        os: { platform: "win32" },
+        package: { liteloader: { name: "LL", version: "4.0.0" }, qqnt: { version: "9.9.33-51728" } },
+        path: { root: "C:\\mock", profile: "C:\\mock", data: "C:\\mock\\data", plugins: "C:\\mock\\plugins" },
+        plugins: {},
+      },
+      mode: "gui",
+      y7ntVersion: "0.6.1",
+      plugins: [
+        { slug: "p1", name: "P1", rendererUrl: "local:///p1.js" },
+        { slug: "p2", name: "P2", rendererUrl: "local:///p2.js" },
+      ],
+      installVueHelper: false,
+      settingsUiUrl: "y7nt://internal/settings-ui.js",
+      perfBoost: true,
+    });
+    const sandbox = {
+      Symbol, Object, Array, Map, Set, Promise, RegExp, JSON, Error, String, Boolean, Math, Number,
+      console: { log() {}, warn() {}, error() {} },
+      location: { hash, pathname, href: href ?? `app://./renderer/index.html${hash}` },
+      requestIdleCallback: (fn) => idleQueue.push(fn),
+      setTimeout: (fn) => idleQueue.push(fn),
+      addEventListener: (type, fn) => {
+        if (!listeners.has(type)) listeners.set(type, new Set());
+        listeners.get(type).add(fn);
+      },
+      removeEventListener: (type, fn) => {
+        listeners.get(type)?.delete(fn);
+      },
+      require: (id) => {
+        if (id === "electron") {
+          return {
+            contextBridge: { exposeInMainWorld() {} },
+            ipcRenderer: { invoke: async () => ({ ok: true }) },
+          };
+        }
+        throw new Error(`Unexpected require: ${id}`);
+      },
+      document: {
+        readyState: "complete",
+        head: {
+          appendChild: (el) => {
+            injected.push(el);
+            if (el.textContent) {
+              executedMainWorld.push(el.textContent);
+            }
+          },
+        },
+        createElement: (tag) => ({ tag }),
+        addEventListener() {},
+      },
+    };
+    sandbox.globalThis = sandbox;
+    sandbox.window = sandbox;
+    vm.runInNewContext(bundle, sandbox);
+    return {
+      sandbox,
+      injected,
+      executedMainWorld,
+      idleQueue,
+      navigate(nextHash) {
+        sandbox.location.hash = nextHash;
+        sandbox.location.href = `app://./renderer/index.html${nextHash}`;
+        for (const fn of [...(listeners.get("hashchange") || [])]) fn({});
+      },
+    };
+  }
+
+  it("defers on #/blank pool then activates renderers and lazy settings-ui on hashchange to #/setting", () => {
+    const win = runPreloadWindow({ hash: "#/blank" });
+    assert.equal(win.sandbox[Symbol.for("y7nt.preload.report")].skippedLightweight, true);
+    assert.equal(win.injected.filter((el) => el.type === "module").length, 0);
+
+    win.navigate("#/setting/settings/common");
+    assert.equal(
+      win.injected.filter((el) => el.src === "y7nt://internal/settings-ui.js").length,
+      1,
+    );
+    assert.equal(
+      win.injected.filter((el) => el.type === "module" && el.src.startsWith("local:///")).length,
+      2,
+    );
+    assert.ok(
+      win.executedMainWorld.some((code) => code.includes("__y7ntPendingPlugins")),
+      "must inject __y7ntPendingPlugins stub before plugin modules",
+    );
+  });
+
+  it("defers on #/blank pool then activates renderers WITHOUT settings-ui on hashchange to #/main", () => {
+    const win = runPreloadWindow({ hash: "#/blank" });
+    assert.equal(win.injected.filter((el) => el.type === "module").length, 0);
+
+    win.navigate("#/main");
+    assert.equal(
+      win.injected.filter((el) => el.src === "y7nt://internal/settings-ui.js").length,
+      0,
+    );
+    assert.equal(
+      win.injected.filter((el) => el.type === "module" && el.src.startsWith("local:///")).length,
+      2,
+    );
+  });
+
+  it("drains __y7ntPendingPlugins buffered by the preload stub when settings-ui.js executes", () => {
+    const env = createMockDomEnv({
+      hash: "#/setting/settings/common",
+      pathname: "/renderer/index.html",
+      bootMeta: { version: "0.6.1", installVueHelper: false },
+    });
+    const dom = env.buildSettingsDom();
+
+    // Simulate preload stub installed before settings-ui.js arrives
+    vm.runInNewContext(
+      `globalThis.__y7ntPendingPlugins = [];
+       Object.defineProperty(globalThis, '__y7ntRendererRegistry', {
+         value: { __y7ntStub: true, register: function (m) { globalThis.__y7ntPendingPlugins.push(m); } },
+         configurable: true, writable: true, enumerable: false
+       });`,
+      env.sandbox,
+    );
+
+    let earlyView = null;
+    env.sandbox.__y7ntRendererRegistry.register({
+      slug: "early-plugin",
+      name: "Early Plugin",
+      module: {
+        onSettingWindowCreated(view) {
+          earlyView = view;
+        },
+      },
+    });
+    assert.equal(env.sandbox.__y7ntPendingPlugins.length, 1);
+
+    vm.runInNewContext(serializeSettingsUiSource(), env.sandbox);
+    assert.equal(env.sandbox.__y7ntRendererRegistry.__y7ntStub, undefined);
+    assert.equal(env.sandbox.__y7ntPendingPlugins.length, 0);
+    assert.ok(earlyView, "early buffered plugin must receive onSettingWindowCreated after drain");
+    assert.equal(dom.settingTab.querySelectorAll(".y7nt-nav-bar .nav-item").length, 2);
   });
 });

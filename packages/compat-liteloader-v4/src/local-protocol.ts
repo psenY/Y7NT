@@ -429,6 +429,7 @@ export function createLocalProtocolHandler(options: LocalProtocolOptions) {
           headers: {
             "content-type": virtualAsset.contentType,
             "content-length": String(Buffer.byteLength(virtualAsset.body, "utf8")),
+            "access-control-allow-origin": "*",
           },
         });
       }
@@ -460,6 +461,7 @@ export function createLocalProtocolHandler(options: LocalProtocolOptions) {
           headers: {
             "content-type": getMimeType(filePath),
             "content-length": String(fileStat.size),
+            "access-control-allow-origin": "*",
           },
         });
       }
@@ -469,6 +471,7 @@ export function createLocalProtocolHandler(options: LocalProtocolOptions) {
         headers: {
           "content-type": getMimeType(filePath),
           "content-length": String(bytes.byteLength),
+          "access-control-allow-origin": "*",
         },
       });
     } catch (err) {

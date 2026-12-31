@@ -399,6 +399,17 @@ ${preloadEntries}
     return hash.indexOf("#/setting") >= 0 || pathname.indexOf("/setting") >= 0;
   }
 
+  function __isBlankPoolRoute() {
+    var loc = __global.location;
+    if (!loc) return false;
+    var href = typeof loc.href === "string" ? loc.href : "";
+    var hash = typeof loc.hash === "string" ? loc.hash : "";
+    var pathname = typeof loc.pathname === "string" ? loc.pathname : "";
+    if (href === "about:blank") return true;
+    if (hash === "#/blank" || hash.indexOf("#/blank?") === 0 || hash.indexOf("#/blank/") === 0) return true;
+    return pathname === "/blank";
+  }
+
   function __isLightweightWindow() {
     if (!__perfBoost) return false;
     var loc = __global.location;
@@ -415,70 +426,66 @@ ${preloadEntries}
     ) {
       return false;
     }
-    var re = /(?:^|[#\\/?&=_-])(tray|popup|tooltip|notification|splash|blank)(?:$|[#\\/?&=_-])/i;
+    var re = /(?:^|[#\\/?&=_-])(tray|popup|tooltip|notification|splash)(?:$|[#\\/?&=_-])/i;
     return re.test(hash) || re.test(pathname);
   }
 
-  function __maybeLoadLazySettingsUi() {
-    if (!__settingsUiUrl || __settingsUiLoaded) return false;
-    if (!__isSettingsRoute()) return false;
-    __settingsUiLoaded = true;
-    __loadModuleUrl(__settingsUiUrl, null);
+  var __registryStubCode = "(function(){try{var g=globalThis,c=g.__y7ntRendererRegistry;if(c&&!c.__y7ntStub)return;g.__y7ntPendingPlugins=g.__y7ntPendingPlugins||[];if(!c)Object.defineProperty(g,'__y7ntRendererRegistry',{value:{__y7ntStub:true,register:function(m){m&&m.slug&&g.__y7ntPendingPlugins.push(m)}},configurable:true,writable:true})}catch(e){}})()";
+
+  var __renderersLoaded=false,__vueHelperLoaded=false,__routeListenerAttached=false;
+
+  function __maybeLoadLazySettingsUi(){
+    if(!__settingsUiUrl||__settingsUiLoaded||!__isSettingsRoute())return false;
+    __settingsUiLoaded=true;__loadModuleUrl(__settingsUiUrl,null);return true;
+  }
+
+  function __scheduleIdle(fn){
+    if(typeof __global.requestIdleCallback==="function")__global.requestIdleCallback(fn,{timeout:120});
+    else if(typeof setTimeout==="function")setTimeout(fn,0);
+    else fn();
+  }
+
+  function __injectRendererBatch(startIndex){
+    var batchSize=__perfBoost?4:__rendererEntries.length;
+    var endIndex=Math.min(startIndex+batchSize,__rendererEntries.length);
+    for(var j=startIndex;j<endIndex;j++){
+      var __e=__rendererEntries[j];
+      __loadModuleUrl(__e.rendererUrl,{slug:__e.slug,name:__e.name,thumb:__e.thumb,pluginPath:__e.pluginPath});
+    }
+    if(endIndex<__rendererEntries.length)__scheduleIdle(function(){__injectRendererBatch(endIndex)});
+  }
+
+  var __skippedLightweight=__isLightweightWindow()||(__perfBoost&&__isBlankPoolRoute());
+
+  function __activateForCurrentRoute(){
+    if((__perfBoost&&__isBlankPoolRoute())||__isLightweightWindow())return false;
+    if(__vueHelperCode&&!__vueHelperLoaded){__vueHelperLoaded=true;void __runInMainWorld(__vueHelperCode);}
+    if(__settingsUiUrl)void __maybeLoadLazySettingsUi();
+    else if(__settingsUiCode&&!__settingsUiLoaded){__settingsUiLoaded=true;void __runInMainWorld(__settingsUiCode);}
+    if(!__renderersLoaded&&__rendererEntries.length>0){__renderersLoaded=true;void __runInMainWorld(__registryStubCode);__injectRendererBatch(0);}
     return true;
   }
 
-  function __scheduleIdle(fn) {
-    if (typeof __global.requestIdleCallback === "function") {
-      __global.requestIdleCallback(fn, { timeout: 120 });
-    } else if (typeof setTimeout === "function") {
-      setTimeout(fn, 0);
-    } else {
-      fn();
-    }
-  }
-
-  function __injectRendererBatch(startIndex) {
-    var batchSize = __perfBoost ? 4 : __rendererEntries.length;
-    var endIndex = Math.min(startIndex + batchSize, __rendererEntries.length);
-    for (var j = startIndex; j < endIndex; j++) {
-      var __entry = __rendererEntries[j];
-      __loadModuleUrl(__entry.rendererUrl, {
-        slug: __entry.slug,
-        name: __entry.name,
-        thumb: __entry.thumb,
-        pluginPath: __entry.pluginPath,
-      });
-    }
-    if (endIndex < __rendererEntries.length) {
-      __scheduleIdle(function () { __injectRendererBatch(endIndex); });
-    }
-  }
-
-  var __skippedLightweight = __isLightweightWindow();
-
-  function __injectRenderers() {
-    void __runInMainWorld(__bootMetaCode);
-    if (__skippedLightweight) return;
-    if (__vueHelperCode) {
-      void __runInMainWorld(__vueHelperCode);
-    }
-    if (__settingsUiUrl) {
-      if (!__maybeLoadLazySettingsUi() && typeof __global.addEventListener === "function") {
-        var __onRoute = function () {
-          if (__maybeLoadLazySettingsUi() && typeof __global.removeEventListener === "function") {
-            __global.removeEventListener("hashchange", __onRoute);
-            __global.removeEventListener("popstate", __onRoute);
-          }
-        };
-        __global.addEventListener("hashchange", __onRoute);
-        __global.addEventListener("popstate", __onRoute);
+  function __attachRouteActivationListener(){
+    if(__routeListenerAttached||typeof __global.addEventListener!=="function")return;
+    __routeListenerAttached=true;
+    var __onRoute=function(){
+      void __activateForCurrentRoute();
+      if((__renderersLoaded||!__rendererEntries.length)&&(!__settingsUiUrl||__settingsUiLoaded)&&typeof __global.removeEventListener==="function"){
+        __global.removeEventListener("hashchange",__onRoute);
+        __global.removeEventListener("popstate",__onRoute);
+        __routeListenerAttached=false;
       }
-    } else if (__settingsUiCode) {
-      void __runInMainWorld(__settingsUiCode);
-    }
-    if (__rendererEntries.length > 0) {
-      __injectRendererBatch(0);
-    }
+    };
+    __global.addEventListener("hashchange",__onRoute);
+    __global.addEventListener("popstate",__onRoute);
+    if(__global.navigation&&typeof __global.navigation.addEventListener==="function"){try{__global.navigation.addEventListener("navigatesuccess",__onRoute)}catch(_ne){}}
+  }
+
+  function __injectRenderers(){
+    void __runInMainWorld(__bootMetaCode);
+    void __activateForCurrentRoute();
+    if((!__renderersLoaded&&__rendererEntries.length>0)||(__settingsUiUrl&&!__settingsUiLoaded))__attachRouteActivationListener();
   }
 
   if (typeof document === "object" && document !== null) {

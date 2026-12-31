@@ -13,7 +13,7 @@
  *   - scoped, self-disconnecting `MutationObserver`
  */
 
-export const Y7NT_UI_VERSION = "0.6.0";
+export const Y7NT_UI_VERSION = "0.6.1";
 
 export const SETTING_ELEMENT_TAGS = [
   "setting-section",
@@ -1928,6 +1928,10 @@ export function serializeSettingsUiSource(): string {
     },
   };
 
+  var __pendingBeforeMount = Array.isArray(__root.__y7ntPendingPlugins)
+    ? __root.__y7ntPendingPlugins.splice(0, __root.__y7ntPendingPlugins.length)
+    : [];
+
   Object.defineProperty(__root, "__y7ntRendererRegistry", {
     value: Object.freeze(rendererRegistry),
     enumerable: false,
@@ -1936,5 +1940,11 @@ export function serializeSettingsUiSource(): string {
   });
 
   installRouteWatchers();
+
+  for (var __pi = 0; __pi < __pendingBeforeMount.length; __pi++) {
+    try {
+      rendererRegistry.register(__pendingBeforeMount[__pi]);
+    } catch (_pe) {}
+  }
 })();`;
 }

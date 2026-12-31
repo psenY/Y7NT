@@ -960,7 +960,7 @@ describe("launcher/settings-ipc-and-bundle", () => {
       const state = await getState({});
       const stateJson = JSON.stringify(state);
       assert.equal(stateJson.includes(readyState.router.token), false, "getState must NEVER leak raw Bearer token");
-      assert.equal(state.y7ntVersion, "0.6.0");
+      assert.equal(state.y7ntVersion, "0.6.1");
       assert.equal(state.wrapperLoaded, false);
       assert.equal(state.engineAttached, false);
       assert.equal(state.sessionAttached, false);
@@ -1124,7 +1124,7 @@ describe("launcher/v02-truthful-flags-and-vue-gating", () => {
       const bundleCode = readFileSync(handle.bundlePath, "utf8");
       assert.ok(bundleCode.includes("__y7ntBootMeta"));
       assert.ok(bundleCode.includes('"installVueHelper":false'));
-      assert.ok(bundleCode.includes('"version":"0.6.0"'));
+      assert.ok(bundleCode.includes('"version":"0.6.1"'));
       assert.equal(bundleCode.includes("__y7ntVueMountRegistry"), false);
     } finally {
       await handle.dispose();
@@ -1436,14 +1436,22 @@ describe("launcher/v06-safe-mode-and-perf", () => {
       const assetRes = await y7ntHandler({ url: "y7nt://internal/settings-ui.js" });
       assert.equal(assetRes.status, 200);
       assert.ok(String(assetRes.headers.get("content-type")).includes("javascript"));
+      assert.equal(assetRes.headers.get("access-control-allow-origin"), "*");
       const servedBody = await assetRes.text();
       assert.equal(servedBody, settingsUiOnDisk);
       win.close();
 
+      // Verify y7nt:// scheme is registered with bypassCSP & stream for cross-origin ESM import
+      const registeredList = handle.host.electron.schemes.listSchemes();
+      const y7ntSpec = registeredList.find((s) => s.scheme === "y7nt");
+      assert.ok(y7ntSpec, "y7nt scheme must be registered");
+      assert.equal(y7ntSpec.privileges.bypassCSP, true);
+      assert.equal(y7ntSpec.privileges.stream, true);
+
       // y7nt:settings:getState includes securityProfile, config, perf, and zero raw token
       const getState = mock.ipcHandlers.get("y7nt:settings:getState");
       const state = await getState({});
-      assert.equal(state.y7ntVersion, "0.6.0");
+      assert.equal(state.y7ntVersion, "0.6.1");
       assert.equal(state.securityProfile, "safe");
       assert.equal(state.hasRouterToken, false);
       assert.deepEqual(state.config, {
