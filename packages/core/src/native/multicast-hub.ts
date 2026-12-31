@@ -221,19 +221,30 @@ export class NativeMulticastHub implements MulticastHub {
     options?: ExtendedSubscribeOptions,
   ): EffectDisposer {
     const disposers: EffectDisposer[] = [];
-    for (const [eventName, fn] of Object.entries(listener)) {
-      if (typeof fn !== "function") {
-        continue;
+    const seen = new Set<string>();
+
+    let cursor: object | null = listener;
+    while (cursor && cursor !== Object.prototype) {
+      for (const prop of Object.getOwnPropertyNames(cursor)) {
+        if (prop === "constructor" || seen.has(prop)) {
+          continue;
+        }
+        seen.add(prop);
+        const fn = listener[prop];
+        if (typeof fn !== "function") {
+          continue;
+        }
+        disposers.push(
+          this.addSubscriber(
+            serviceName,
+            prop,
+            fn.bind(listener),
+            true,
+            options,
+          ),
+        );
       }
-      disposers.push(
-        this.addSubscriber(
-          serviceName,
-          eventName,
-          fn.bind(listener),
-          true,
-          options,
-        ),
-      );
+      cursor = Object.getPrototypeOf(cursor);
     }
 
     let released = false;
@@ -352,14 +363,21 @@ export class NativeMulticastHub implements MulticastHub {
     }
   }
 
-  /** Attempts to attach any currently detached slots using `serviceResolver`. */
+  /** Attempts to attach detached slots or re-attach slots whose raw service handle changed. */
   public syncNativeListeners(): void {
     for (const slot of this.slots.values()) {
-      if (!slot.attached && slot.subscribers.size > 0) {
-        const raw = this.resolveRawService(slot.service);
-        if (raw) {
-          this.tryAttachSlot(slot, raw);
-        }
+      if (slot.subscribers.size === 0) {
+        continue;
+      }
+      const raw = this.resolveRawService(slot.service);
+      if (!raw) {
+        continue;
+      }
+      if (slot.attached && slot.rawService !== raw) {
+        this.detachSlotNative(slot);
+      }
+      if (!slot.attached) {
+        this.tryAttachSlot(slot, raw);
       }
     }
   }
@@ -569,7 +587,13 @@ export class NativeMulticastHub implements MulticastHub {
     if (!slot.attached) {
       const rawService = this.resolveRawService(fullName);
       if (rawService) {
-        this.tryAttachSlot(slot, rawService);
+        try {
+          this.tryAttachSlot(slot, rawService);
+        } catch (err) {
+          // Clean up subscriber so no zombie entry leaks if native addKernel*Listener throws.
+          this.removeSubscriber(subscriberId);
+          throw err;
+        }
       }
     }
 
@@ -606,6 +630,8 @@ export class NativeMulticastHub implements MulticastHub {
       eventSet.delete(subscriberId);
       if (eventSet.size === 0) {
         slot.eventSubscribers.delete(entry.event);
+        delete slot.targetObject[entry.event];
+        slot.dispatchers.delete(entry.event);
       }
     }
 

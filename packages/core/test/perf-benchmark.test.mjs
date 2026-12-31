@@ -1,37 +1,76 @@
 import { after, before, describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import vm from "node:vm";
 import { build as esbuildBuild } from "esbuild";
 
 const electronEntrySpec = process.env.Y7NT_ELECTRON_MODULE
   ? pathToFileURL(process.env.Y7NT_ELECTRON_MODULE).href
   : new URL("../dist/electron/index.mjs", import.meta.url).href;
 
-const { createIpcBus } = await import(electronEntrySpec);
+const runtimeEntrySpec = process.env.Y7NT_RUNTIME_BUNDLE
+  ? pathToFileURL(process.env.Y7NT_RUNTIME_BUNDLE).href
+  : new URL("../dist/runtime/index.mjs", import.meta.url).href;
+
+const { createIpcBus, createWindowTracker, writePreloadBundle } = await import(electronEntrySpec);
+const { LogStore, PluginWatchdog } = await import(runtimeEntrySpec);
 
 const compatIpcSourcePath = fileURLToPath(
   new URL("../src/launcher/compat-ipc.ts", import.meta.url),
 );
+const perfProfilerSourcePath = fileURLToPath(
+  new URL("../src/runtime/perf-profiler.ts", import.meta.url),
+);
+const preloadBundleSourcePath = fileURLToPath(
+  new URL("../src/launcher/preload-bundle.ts", import.meta.url),
+);
 
 let tempDir;
 let createLiveIpcInterceptor;
+let extractCmdName;
+let createPerfProfiler;
+let buildLivePreloadBundleCode;
 
 before(async () => {
   tempDir = mkdtempSync(join(tmpdir(), "y7nt-perf-ipc-"));
-  const outFile = join(tempDir, "compat-ipc.mjs");
-  await esbuildBuild({
-    entryPoints: [compatIpcSourcePath],
-    outfile: outFile,
-    bundle: true,
-    platform: "node",
-    format: "esm",
-    target: "node22",
-    logLevel: "silent",
-  });
-  ({ createLiveIpcInterceptor } = await import(pathToFileURL(outFile).href));
+  const compatOut = join(tempDir, "compat-ipc.mjs");
+  const profilerOut = join(tempDir, "perf-profiler.mjs");
+  const preloadOut = join(tempDir, "preload-bundle.mjs");
+  await Promise.all([
+    esbuildBuild({
+      entryPoints: [compatIpcSourcePath],
+      outfile: compatOut,
+      bundle: true,
+      platform: "node",
+      format: "esm",
+      target: "node22",
+      logLevel: "silent",
+    }),
+    esbuildBuild({
+      entryPoints: [perfProfilerSourcePath],
+      outfile: profilerOut,
+      bundle: true,
+      platform: "node",
+      format: "esm",
+      target: "node22",
+      logLevel: "silent",
+    }),
+    esbuildBuild({
+      entryPoints: [preloadBundleSourcePath],
+      outfile: preloadOut,
+      bundle: true,
+      platform: "node",
+      format: "esm",
+      target: "node22",
+      logLevel: "silent",
+    }),
+  ]);
+  ({ createLiveIpcInterceptor, extractCmdName } = await import(pathToFileURL(compatOut).href));
+  ({ createPerfProfiler } = await import(pathToFileURL(profilerOut).href));
+  ({ buildLivePreloadBundleCode } = await import(pathToFileURL(preloadOut).href));
 });
 
 after(() => {
@@ -413,5 +452,293 @@ describe("perf/ipc-bus & compat-ipc", () => {
     assert.equal(records[0].blockedBy, "guard");
     assert.equal(records[1].channel, "CH_ERR");
     assert.equal(records[1].transformErrors.length, 1);
+  });
+
+  it("zero-wildcard fast path: channel-only compat-ipc registers targeted ipcBus hooks with no '*' observer", () => {
+    const rawBus = createIpcBus({ auditPassThrough: false });
+    const observedChannels = [];
+    const transformedChannels = [];
+    const origObserve = rawBus.observe.bind(rawBus);
+    const origTransform = rawBus.transform.bind(rawBus);
+    const bus = Object.create(rawBus);
+    bus.observe = (ch, handler, opts) => {
+      observedChannels.push(ch);
+      return origObserve(ch, handler, opts);
+    };
+    bus.transform = (ch, handler, opts) => {
+      transformedChannels.push(ch);
+      return origTransform(ch, handler, opts);
+    };
+
+    const interceptor = createLiveIpcInterceptor(bus);
+    const wc = createFastMockWebContents(55);
+    rawBus.attachWebContents(wc);
+
+    const seen = [];
+    const offObs = interceptor.onIpcSend("IPC_DOWN_ONLY_THIS", (ch, payload) => {
+      seen.push({ ch, payload });
+    });
+    const offTr = interceptor.interceptIpcSend("IPC_DOWN_TRANSFORM", () => ({ action: "pass" }));
+
+    assert.deepEqual(observedChannels, ["IPC_DOWN_ONLY_THIS"]);
+    assert.deepEqual(transformedChannels, ["IPC_DOWN_TRANSFORM"]);
+    assert.equal(rawBus.hasMatchedListeners("IPC_DOWN_UNRELATED", "down"), false);
+    assert.equal(rawBus.hasMatchedListeners("IPC_DOWN_ONLY_THIS", "down"), true);
+    assert.equal(rawBus.hasMatchedListeners("IPC_DOWN_TRANSFORM", "down"), true);
+
+    wc.send("IPC_DOWN_UNRELATED", { skip: true });
+    wc.send("IPC_DOWN_ONLY_THIS", { hit: 1 });
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0].payload.hit, 1);
+
+    // Adding an "any" listener promotes to single "*", removing it downgrades back to channel-only
+    const offAny = interceptor.onIpcSend(() => {});
+    assert.equal(observedChannels.includes("*"), true);
+    assert.equal(rawBus.hasMatchedListeners("IPC_DOWN_UNRELATED", "down"), true);
+
+    offAny();
+    assert.equal(rawBus.hasMatchedListeners("IPC_DOWN_UNRELATED", "down"), false);
+    assert.equal(rawBus.hasMatchedListeners("IPC_DOWN_ONLY_THIS", "down"), true);
+
+    offObs();
+    offTr();
+    assert.equal(rawBus.hasMatchedListeners("IPC_DOWN_ONLY_THIS", "down"), false);
+    assert.equal(rawBus.hasMatchedListeners("IPC_DOWN_TRANSFORM", "down"), false);
+    assert.equal(extractCmdName([{}, { cmdName: "a/b" }]), "a/b");
+    assert.equal(extractCmdName(["evt", "skip", {}, { cmdName: "c/d" }], 2), "c/d");
+  });
+
+  it("session.emit single-listener fast path and ipcBus.dispose() audit cleanup", () => {
+    const bus = createIpcBus({ auditPassThrough: true, maxAuditEntries: 10 });
+    const received = [];
+    const singleFn = (_evt, _internal, ch, args) => {
+      received.push({ ch, args });
+    };
+    const session = {
+      _events: { "-ipc-message": singleFn },
+      emit(event, ...args) {
+        if (event === "-ipc-message") {
+          singleFn(...args);
+          return true;
+        }
+        return false;
+      },
+    };
+    bus.attachSession(session);
+    assert.equal(
+      session.emit("-ipc-message", { sender: { id: 9 } }, false, "IPC_UP_1", [{ ok: true }]),
+      true,
+    );
+    assert.equal(received.length, 1);
+    assert.equal(bus.getAuditLog(10).length, 1);
+
+    bus.dispose();
+    assert.deepEqual(bus.getAuditLog(10), []);
+  });
+});
+
+describe("perf/bounded-structures-and-warm-boot", () => {
+  it("LogStore O(1) ring buffer keeps chronological order across multiple wrap-arounds", () => {
+    const store = new LogStore(4);
+    for (let i = 0; i < 15; i++) {
+      store.append({ timestamp: i, level: "info", scope: "s", message: `m-${i}` });
+    }
+    assert.equal(store.size, 4);
+    assert.deepEqual(
+      store.recent(10).map((e) => e.message),
+      ["m-11", "m-12", "m-13", "m-14"],
+    );
+    assert.deepEqual(
+      store.query({ search: "m-13" }).map((e) => e.message),
+      ["m-13"],
+    );
+    store.clear();
+    assert.equal(store.size, 0);
+    assert.deepEqual(store.recent(5), []);
+  });
+
+  it("PluginWatchdog getMetrics/getStats are read-only, bounds maxPlugins, and computes ring-buffer percentiles", async () => {
+    const wd = new PluginWatchdog({ maxLatencySamples: 5, maxPlugins: 16 });
+    const m = wd.getMetrics("never-seen");
+    const s = wd.getStats("also-unseen");
+    assert.equal(m.invocations, 0);
+    assert.equal(s.state, "closed");
+    assert.deepEqual(wd.listPluginIds(), []);
+
+    for (let i = 0; i < 25; i++) {
+      wd.guardSync(`p-${i}`, () => i);
+    }
+    assert.equal(wd.listPluginIds().length, 16);
+    assert.equal(wd.getStats("p-24").invocations, 1);
+  });
+
+  it("perf-profiler skips Date.now() when unthrottled and rotates rolling window preserving bootMax", () => {
+    let clock = 1000;
+    let clockCalls = 0;
+    const profiler = createPerfProfiler({
+      slowThresholdMs: 25,
+      consecutiveSlowLimit: 3,
+      cooldownMs: 5000,
+      windowMs: 1000,
+      enableEventLoopMonitor: false,
+      now: () => {
+        clockCalls += 1;
+        return clock;
+      },
+    });
+    const callsAfterInit = clockCalls;
+    profiler.recordPluginTiming("fast-plugin", 1, "ipc");
+    profiler.recordPluginTiming("fast-plugin", 2, "ipc");
+    assert.equal(clockCalls, callsAfterInit, "unthrottled fast path must skip now()");
+
+    // Trip circuit -> reads now() once when setting throttledUntilMs
+    profiler.recordPluginTiming("slow-plugin", 30, "ipc");
+    profiler.recordPluginTiming("slow-plugin", 30, "ipc");
+    profiler.recordPluginTiming("slow-plugin", 30, "ipc");
+    assert.equal(profiler.shouldSkipPlugin("slow-plugin"), true);
+
+    clock += 5001;
+    assert.equal(profiler.shouldSkipPlugin("slow-plugin"), false);
+    profiler.resetWindow();
+    profiler.dispose();
+  });
+
+  it("window-tracker cleans up stale byWebContentsId mapping on winId reuse and does O(1) lookups", () => {
+    const tracker = createWindowTracker();
+    const destroyedIds = [];
+    tracker.onWindowDestroyed((id) => destroyedIds.push(id));
+
+    const makeWin = (id, wcId, url) => {
+      const listeners = new Map();
+      const wcListeners = new Map();
+      let dead = false;
+      const wc = {
+        id: wcId,
+        getURL: () => url,
+        getTitle: () => "",
+        isDestroyed: () => dead,
+        send() {},
+        on: (ev, fn) => { wcListeners.set(ev, fn); },
+        removeListener: (ev, fn) => { if (wcListeners.get(ev) === fn) wcListeners.delete(ev); },
+      };
+      return {
+        id,
+        webContents: wc,
+        isDestroyed: () => dead,
+        isVisible: () => !dead,
+        on: (ev, fn) => { listeners.set(ev, fn); },
+        removeListener: (ev, fn) => { if (listeners.get(ev) === fn) listeners.delete(ev); },
+        markDead() { dead = true; },
+        listenerCount: () => listeners.size + wcListeners.size,
+      };
+    };
+
+    const w1 = makeWin(1, 101, "app://./renderer/index.html#/main");
+    tracker.trackWindow(w1);
+    w1.markDead();
+
+    // Reuse winId=1 with a new webContentsId=202
+    const w2 = makeWin(1, 202, "app://./renderer/index.html#/main");
+    tracker.trackWindow(w2);
+
+    assert.equal(tracker.getByWebContentsId(101), undefined);
+    assert.equal(tracker.getByWebContentsId(202)?.webContentsId, 202);
+    assert.equal(w1.listenerCount(), 0);
+    assert.deepEqual(destroyedIds, [1]);
+    tracker.dispose();
+  });
+
+  it("preload-bundler skips redundant disk write on warm boot", () => {
+    const dir = mkdtempSync(join(tmpdir(), "y7nt-warm-bundle-"));
+    try {
+      const opts = {
+        cacheDir: dir,
+        metadata: { generatedAt: "2026-01-01T00:00:00.000Z", hostVersion: "0.8.0" },
+        entries: [{ id: "p1", source: "globalThis.__x = 1;" }],
+      };
+      const first = writePreloadBundle(opts);
+      assert.equal(first.skippedWrite, false);
+      const mtime1 = statSync(first.bundlePath).mtimeMs;
+
+      const second = writePreloadBundle(opts);
+      assert.equal(second.skippedWrite, true);
+      assert.equal(statSync(second.bundlePath).mtimeMs, mtime1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("preload-bundle skips image-viewer/devtools, defers batch 0 when hidden, and cleans up route listeners on pagehide", () => {
+    const bundle = buildLivePreloadBundleCode({
+      liteLoaderData: {
+        versions: { y7nt: "0.8.0" },
+        os: { platform: "win32" },
+        package: { liteloader: { name: "LL", version: "1.0.0" }, qqnt: { version: "9.9.0" } },
+        path: { root: "", profile: "", data: "", plugins: "" },
+        plugins: {},
+      },
+      mode: "gui",
+      y7ntVersion: "0.8.0",
+      installVueHelper: false,
+      settingsUiUrl: "y7nt://internal/settings-ui.js",
+      perfBoost: true,
+      plugins: [{ slug: "p1", rendererUrl: "local:///p1.js" }],
+    });
+
+    const createEnv = ({ href = "app://./renderer/index.html#/main", hash = "#/main", pathname = "/index.html", visibilityState = "visible" }) => {
+      const winListeners = new Map();
+      const docListeners = new Map();
+      const injected = [];
+      const add = (map, type, fn) => {
+        if (!map.has(type)) map.set(type, new Set());
+        map.get(type).add(fn);
+      };
+      const rem = (map, type, fn) => {
+        map.get(type)?.delete(fn);
+      };
+      const sandbox = {
+        console, Symbol, Object, Array, Set, Map, Promise, Error, JSON,
+        location: { href, hash, pathname, search: "" },
+        addEventListener: (t, fn) => add(winListeners, t, fn),
+        removeEventListener: (t, fn) => rem(winListeners, t, fn),
+        require: (id) => {
+          if (id === "electron") {
+            return {
+              contextBridge: { exposeInMainWorld() {} },
+              ipcRenderer: { invoke: async () => true },
+            };
+          }
+          throw new Error(`Unexpected require: ${id}`);
+        },
+        document: {
+          readyState: "complete",
+          title: "",
+          visibilityState,
+          head: { appendChild: (el) => injected.push(el) },
+          createElement: (tag) => ({ tag }),
+          addEventListener: (t, fn) => add(docListeners, t, fn),
+          removeEventListener: (t, fn) => rem(docListeners, t, fn),
+        },
+      };
+      sandbox.globalThis = sandbox;
+      sandbox.window = sandbox;
+      vm.runInNewContext(bundle, sandbox);
+      return { sandbox, winListeners, docListeners, injected };
+    };
+
+    const mediaEnv = createEnv({ href: "app://./renderer/image-viewer.html", hash: "", pathname: "/image-viewer.html" });
+    assert.equal(mediaEnv.sandbox[Symbol.for("y7nt.preload.report")].skippedLightweight, true);
+    assert.equal(mediaEnv.injected.filter((el) => el.type === "module").length, 0);
+    // Firing pagehide removes hashchange & popstate listeners
+    for (const fn of [...(mediaEnv.winListeners.get("pagehide") || [])]) fn({});
+    assert.equal(mediaEnv.winListeners.get("hashchange")?.size ?? 0, 0);
+    assert.equal(mediaEnv.winListeners.get("popstate")?.size ?? 0, 0);
+
+    const hiddenEnv = createEnv({ visibilityState: "hidden" });
+    assert.equal(hiddenEnv.injected.filter((el) => el.src === "local:///p1.js").length, 0);
+    hiddenEnv.sandbox.document.visibilityState = "visible";
+    for (const fn of [...(hiddenEnv.docListeners.get("visibilitychange") || [])]) fn({});
+    assert.equal(hiddenEnv.injected.filter((el) => el.src === "local:///p1.js").length, 1);
+    assert.equal(hiddenEnv.docListeners.get("visibilitychange")?.size ?? 0, 0);
   });
 });

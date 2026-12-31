@@ -24,6 +24,8 @@ import { BACKUP_SUFFIX } from "./link";
 export interface DoctorOptions {
   /** Optional explicit QQNT install root or `versions/<ver>/resources/app` dir. */
   qqDir?: string;
+  /** Optional explicit Y7NT profile directory override. */
+  profile?: string;
   /** Optional explicit env map (defaults to `process.env`). */
   env?: Readonly<Record<string, string | undefined>>;
   /** Optional Node version string override (for testing). */
@@ -138,7 +140,7 @@ export function runDoctor(options: DoctorOptions = {}): DoctorReport {
     warnings.push(`Node.js ${nodeVersion} is older than required >=22.0.0.`);
   }
 
-  const profile = resolveProfile({ env });
+  const profile = resolveProfile({ env, overrideRoot: options.profile });
   if (profile.source === "LITELOADERQQNT_PROFILE") {
     warnings.push(
       "Using legacy LITELOADERQQNT_PROFILE fallback; set Y7NT_PROFILE to migrate explicitly.",

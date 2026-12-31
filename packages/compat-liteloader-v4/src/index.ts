@@ -14,8 +14,11 @@ import type {
 } from "@y7nt/sdk";
 import {
   discoverLiteLoaderPlugins,
+  type DisabledDependencyEntry,
   type DiscoverPluginsOptions,
+  type DuplicatePluginEntry,
   type LiteLoaderPluginRecord,
+  type MissingDependencyEntry,
   type PluginDiscoveryWarning,
 } from "./manifest-v4";
 import {
@@ -78,6 +81,14 @@ export interface LiteLoaderCompatAdapter {
   readonly plugins: readonly LiteLoaderPluginRecord[];
   /** Warnings emitted during plugin discovery. */
   readonly warnings: readonly PluginDiscoveryWarning[];
+  /** Dependency cycles detected during discovery. */
+  readonly cycles: readonly string[][];
+  /** Duplicate slug collisions resolved during discovery. */
+  readonly duplicates: readonly DuplicatePluginEntry[];
+  /** Missing required dependencies detected during discovery. */
+  readonly missingDependencies: readonly MissingDependencyEntry[];
+  /** Disabled or incompatible dependencies detected during discovery. */
+  readonly disabledDependencies: readonly DisabledDependencyEntry[];
   /** Clean-room `ipc_interceptor` service instance. */
   readonly ipcInterceptor: IpcInterceptorShim;
   /** Safe `local:///` protocol options. */
@@ -126,7 +137,14 @@ export function createLiteLoaderCompatAdapter(
 ): LiteLoaderCompatAdapter {
   const { ctx } = options;
   const discovery = options.plugins
-    ? { plugins: [...options.plugins], warnings: [] as PluginDiscoveryWarning[], cycles: [] as string[][] }
+    ? {
+        plugins: [...options.plugins],
+        warnings: [] as PluginDiscoveryWarning[],
+        cycles: [] as string[][],
+        duplicates: [] as DuplicatePluginEntry[],
+        missingDependencies: [] as MissingDependencyEntry[],
+        disabledDependencies: [] as DisabledDependencyEntry[],
+      }
     : discoverLiteLoaderPlugins(
         options.paths.plugins,
         options.paths.data,
@@ -204,6 +222,10 @@ export function createLiteLoaderCompatAdapter(
   const adapter: LiteLoaderCompatAdapter = {
     plugins: discovery.plugins,
     warnings: discovery.warnings,
+    cycles: discovery.cycles,
+    duplicates: discovery.duplicates,
+    missingDependencies: discovery.missingDependencies,
+    disabledDependencies: discovery.disabledDependencies,
     ipcInterceptor,
     localProtocolOptions,
     handleLocalRequest,

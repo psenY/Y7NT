@@ -83,6 +83,28 @@ export interface PluginDiscoveryWarning {
   reason: string;
 }
 
+export interface DuplicatePluginEntry {
+  slug: string;
+  winnerDir: string;
+  winnerVersion: string;
+  droppedDir: string;
+  droppedVersion: string;
+  reason: string;
+}
+
+export interface MissingDependencyEntry {
+  slug: string;
+  dependency: string;
+  dir: string;
+}
+
+export interface DisabledDependencyEntry {
+  slug: string;
+  dependency: string;
+  reason: "disabled" | "incompatible";
+  dir: string;
+}
+
 export interface DiscoverPluginsOptions {
   /** Override current Node platform (default: `process.platform`). */
   platform?: NodeJS.Platform;
@@ -99,6 +121,12 @@ export interface DiscoverPluginsResult {
   warnings: PluginDiscoveryWarning[];
   /** Slugs detected in dependency cycles (if any). */
   cycles: string[][];
+  /** Duplicate slug collisions resolved by semver preference. */
+  duplicates: DuplicatePluginEntry[];
+  /** Missing required plugin dependencies. */
+  missingDependencies: MissingDependencyEntry[];
+  /** Required dependencies that are disabled or incompatible. */
+  disabledDependencies: DisabledDependencyEntry[];
 }
 
 export class LiteLoaderManifestError extends Error {
@@ -109,6 +137,77 @@ export class LiteLoaderManifestError extends Error {
     this.name = "LiteLoaderManifestError";
     this.sourcePath = sourcePath;
   }
+}
+
+const SAFE_SLUG_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
+
+/**
+ * Validates that a plugin slug is safe for use as a single path segment.
+ * Rejects traversal sequences, separators, dot segments, and NUL bytes.
+ */
+export function isSafePluginSlug(slug: string): boolean {
+  if (!slug || typeof slug !== "string" || !SAFE_SLUG_RE.test(slug)) return false;
+  if (
+    slug === "." ||
+    slug === ".." ||
+    slug.includes("..") ||
+    slug.includes("/") ||
+    slug.includes("\\") ||
+    slug.includes("\0")
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Compares two version strings (SemVer-aware).
+ * Returns >0 if `a > b`, <0 if `a < b`, 0 if equal.
+ */
+export function compareSemver(a: string, b: string): number {
+  const parse = (raw: string) => {
+    const cleaned = String(raw ?? "")
+      .trim()
+      .replace(/^[vV]/, "")
+      .split("+")[0] ?? "";
+    const m = /^(\d+)\.(\d+)(?:\.(\d+))?(?:-([0-9A-Za-z.-]+))?$/.exec(cleaned);
+    if (!m) return null;
+    return {
+      major: Number(m[1]),
+      minor: Number(m[2]),
+      patch: Number(m[3] ?? "0"),
+      pre: m[4] ? m[4].split(".") : null,
+    };
+  };
+  const pa = parse(a);
+  const pb = parse(b);
+  if (!pa || !pb) {
+    return a < b ? -1 : a > b ? 1 : 0;
+  }
+  if (pa.major !== pb.major) return pa.major - pb.major;
+  if (pa.minor !== pb.minor) return pa.minor - pb.minor;
+  if (pa.patch !== pb.patch) return pa.patch - pb.patch;
+  if (!pa.pre && !pb.pre) return 0;
+  if (!pa.pre) return 1;
+  if (!pb.pre) return -1;
+  const len = Math.max(pa.pre.length, pb.pre.length);
+  for (let i = 0; i < len; i++) {
+    const ia = pa.pre[i];
+    const ib = pb.pre[i];
+    if (ia === undefined) return -1;
+    if (ib === undefined) return 1;
+    const na = /^\d+$/.test(ia);
+    const nb = /^\d+$/.test(ib);
+    if (na && nb) {
+      const diff = Number(ia) - Number(ib);
+      if (diff !== 0) return diff;
+    } else if (na !== nb) {
+      return na ? -1 : 1;
+    } else if (ia !== ib) {
+      return ia < ib ? -1 : 1;
+    }
+  }
+  return 0;
 }
 
 const VALID_TYPES = new Set<string>(["extension", "theme", "framework"]);
@@ -177,6 +276,13 @@ export function parseManifestV4(
 
   if (!isNonEmptyString(raw.slug)) {
     throw new LiteLoaderManifestError("Manifest missing non-empty string 'slug'", sourcePath);
+  }
+  const slug = raw.slug.trim();
+  if (!isSafePluginSlug(slug)) {
+    throw new LiteLoaderManifestError(
+      `Invalid or unsafe plugin slug "${slug}"`,
+      sourcePath,
+    );
   }
 
   if (!isNonEmptyString(raw.name)) {
@@ -284,7 +390,7 @@ export function parseManifestV4(
     manifest_version: 4,
     type: rawType as LiteLoaderPluginType,
     name: raw.name.trim(),
-    slug: raw.slug.trim(),
+    slug,
     version: raw.version.trim(),
     platform: platforms,
     ...(typeof raw.description === "string" ? { description: raw.description } : {}),
@@ -447,7 +553,12 @@ export function toLiteLoaderPluginRecord(
 export function sortPluginsByDependencies(
   records: readonly LiteLoaderPluginRecord[],
   virtualDependencies: ReadonlySet<string> = new Set(["ipc_interceptor"]),
-): { sorted: LiteLoaderPluginRecord[]; cycles: string[][] } {
+): {
+  sorted: LiteLoaderPluginRecord[];
+  cycles: string[][];
+  missingDependencies: MissingDependencyEntry[];
+  disabledDependencies: DisabledDependencyEntry[];
+} {
   const bySlug = new Map<string, LiteLoaderPluginRecord>();
   for (const rec of records) {
     bySlug.set(rec.manifest.slug, rec);
@@ -456,6 +567,8 @@ export function sortPluginsByDependencies(
   const state = new Map<string, 0 | 1 | 2>(); // 0 unvisited, 1 visiting, 2 visited
   const sorted: LiteLoaderPluginRecord[] = [];
   const cycles: string[][] = [];
+  const missingDependencies: MissingDependencyEntry[] = [];
+  const disabledDependencies: DisabledDependencyEntry[] = [];
   const stack: string[] = [];
 
   const visit = (slug: string): void => {
@@ -473,9 +586,31 @@ export function sortPluginsByDependencies(
     if (rec) {
       for (const dep of rec.manifest.dependencies ?? []) {
         if (virtualDependencies.has(dep)) continue;
-        if (bySlug.has(dep)) {
-          visit(dep);
+        const depRec = bySlug.get(dep);
+        if (!depRec) {
+          missingDependencies.push({
+            slug,
+            dependency: dep,
+            dir: rec.path.plugin,
+          });
+          continue;
         }
+        if (depRec.disabled) {
+          disabledDependencies.push({
+            slug,
+            dependency: dep,
+            reason: "disabled",
+            dir: rec.path.plugin,
+          });
+        } else if (depRec.incompatible) {
+          disabledDependencies.push({
+            slug,
+            dependency: dep,
+            reason: "incompatible",
+            dir: rec.path.plugin,
+          });
+        }
+        visit(dep);
       }
       sorted.push(rec);
     }
@@ -483,11 +618,12 @@ export function sortPluginsByDependencies(
     state.set(slug, 2);
   };
 
-  for (const rec of records) {
-    visit(rec.manifest.slug);
+  const orderedSlugs = [...bySlug.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  for (const slug of orderedSlugs) {
+    visit(slug);
   }
 
-  return { sorted, cycles };
+  return { sorted, cycles, missingDependencies, disabledDependencies };
 }
 
 /**
@@ -502,10 +638,18 @@ export function discoverLiteLoaderPlugins(
   const absPlugins = resolve(pluginsDir);
   const absDataRoot = resolve(dataRootDir);
   const warnings: PluginDiscoveryWarning[] = [];
-  const rawRecords: LiteLoaderPluginRecord[] = [];
+  const duplicates: DuplicatePluginEntry[] = [];
+  const chosenBySlug = new Map<string, LiteLoaderPluginRecord>();
 
   if (!existsSync(absPlugins)) {
-    return { plugins: [], warnings, cycles: [] };
+    return {
+      plugins: [],
+      warnings,
+      cycles: [],
+      duplicates: [],
+      missingDependencies: [],
+      disabledDependencies: [],
+    };
   }
 
   const disabledSet = new Set<string>(options?.disabledSlugs ?? []);
@@ -513,22 +657,61 @@ export function discoverLiteLoaderPlugins(
     options?.virtualDependencies ?? ["ipc_interceptor"],
   );
 
-  for (const entry of readdirSync(absPlugins, { withFileTypes: true })) {
+  const entries = readdirSync(absPlugins, { withFileTypes: true }).sort((a, b) =>
+    a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
+  );
+
+  for (const entry of entries) {
     if (!entry.isDirectory()) continue;
     const dir = join(absPlugins, entry.name);
     try {
       const manifest = readManifestV4(dir);
-      rawRecords.push(
-        toLiteLoaderPluginRecord(
-          manifest,
-          dir,
-          join(absDataRoot, manifest.slug),
-          {
-            platform: options?.platform,
-            disabled: disabledSet.has(manifest.slug),
-          },
-        ),
+      if (!isSafePluginSlug(manifest.slug)) {
+        throw new LiteLoaderManifestError(
+          `Invalid or unsafe plugin slug "${manifest.slug}"`,
+          join(dir, "manifest.json"),
+        );
+      }
+      const record = toLiteLoaderPluginRecord(
+        manifest,
+        dir,
+        join(absDataRoot, manifest.slug),
+        {
+          platform: options?.platform,
+          disabled: disabledSet.has(manifest.slug),
+        },
       );
+
+      const existing = chosenBySlug.get(manifest.slug);
+      if (existing) {
+        const cmp = compareSemver(record.manifest.version, existing.manifest.version);
+        if (cmp > 0) {
+          const reason = `Duplicate slug "${manifest.slug}": keeping ${record.manifest.version} (${dir}) over ${existing.manifest.version} (${existing.path.plugin})`;
+          duplicates.push({
+            slug: manifest.slug,
+            winnerDir: dir,
+            winnerVersion: record.manifest.version,
+            droppedDir: existing.path.plugin,
+            droppedVersion: existing.manifest.version,
+            reason,
+          });
+          warnings.push({ dir: existing.path.plugin, reason });
+          chosenBySlug.set(manifest.slug, record);
+        } else {
+          const reason = `Duplicate slug "${manifest.slug}": keeping ${existing.manifest.version} (${existing.path.plugin}) over ${record.manifest.version} (${dir})`;
+          duplicates.push({
+            slug: manifest.slug,
+            winnerDir: existing.path.plugin,
+            winnerVersion: existing.manifest.version,
+            droppedDir: dir,
+            droppedVersion: record.manifest.version,
+            reason,
+          });
+          warnings.push({ dir, reason });
+        }
+      } else {
+        chosenBySlug.set(manifest.slug, record);
+      }
     } catch (err) {
       warnings.push({
         dir,
@@ -537,6 +720,34 @@ export function discoverLiteLoaderPlugins(
     }
   }
 
-  const { sorted, cycles } = sortPluginsByDependencies(rawRecords, virtualSet);
-  return { plugins: sorted, warnings, cycles };
+  const { sorted, cycles, missingDependencies, disabledDependencies } =
+    sortPluginsByDependencies([...chosenBySlug.values()], virtualSet);
+
+  for (const cycle of cycles) {
+    warnings.push({
+      dir: absPlugins,
+      reason: `Dependency cycle detected: ${cycle.join(" -> ")}`,
+    });
+  }
+  for (const missing of missingDependencies) {
+    warnings.push({
+      dir: missing.dir,
+      reason: `Plugin "${missing.slug}" requires missing dependency "${missing.dependency}"`,
+    });
+  }
+  for (const disabled of disabledDependencies) {
+    warnings.push({
+      dir: disabled.dir,
+      reason: `Plugin "${disabled.slug}" depends on ${disabled.reason} plugin "${disabled.dependency}"`,
+    });
+  }
+
+  return {
+    plugins: sorted,
+    warnings,
+    cycles,
+    duplicates,
+    missingDependencies,
+    disabledDependencies,
+  };
 }

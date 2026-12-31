@@ -77,22 +77,49 @@ export interface LiveIpcInterceptor {
   dispose(): void;
 }
 
+type PacketPredicate = (
+  channel: string,
+  args: readonly unknown[],
+  argsStart?: number,
+) => boolean;
+
 type ShallowObserveOptions = {
   direction: "up" | "down";
   pluginId?: string;
   snapshotMode?: "shallow" | "deep-clone";
+  predicate?: PacketPredicate;
 };
 
-export function extractCmdName(args: readonly unknown[]): string | undefined {
-  for (let i = 1; i >= 0; i--) {
-    const item = args[i];
+type PredicatedTransformOptions = {
+  direction: "up" | "down";
+  pluginId?: string;
+  predicate?: PacketPredicate;
+};
+
+export function extractCmdName(
+  args: readonly unknown[],
+  startIndex = 0,
+): string | undefined {
+  const len = args.length;
+  const idx1 = startIndex + 1;
+  if (idx1 < len) {
+    const item = args[idx1];
     if (item && typeof item === "object") {
       const rec = item as Record<string, unknown>;
       if (typeof rec.cmdName === "string") return rec.cmdName;
       if (typeof rec.eventName === "string") return rec.eventName;
     }
   }
-  for (const item of args) {
+  if (startIndex < len) {
+    const item = args[startIndex];
+    if (item && typeof item === "object") {
+      const rec = item as Record<string, unknown>;
+      if (typeof rec.cmdName === "string") return rec.cmdName;
+      if (typeof rec.eventName === "string") return rec.eventName;
+    }
+  }
+  for (let i = startIndex + 2; i < len; i++) {
+    const item = args[i];
     if (item && typeof item === "object") {
       const rec = item as Record<string, unknown>;
       if (typeof rec.cmdName === "string") return rec.cmdName;
@@ -173,14 +200,29 @@ export function createLiveIpcInterceptor(
     anyList: ListenerEntry[];
     count: number;
     busDisposer?: EffectDisposer;
+    channelDisposers: Map<string, EffectDisposer>;
+    predicate: PacketPredicate;
   }
 
-  const createBucket = (): DirectionBucket => ({
-    channelMap: new Map(),
-    cmdMap: new Map(),
-    anyList: [],
-    count: 0,
-  });
+  const createBucket = (): DirectionBucket => {
+    const bucket: DirectionBucket = {
+      channelMap: new Map(),
+      cmdMap: new Map(),
+      anyList: [],
+      count: 0,
+      channelDisposers: new Map(),
+      predicate: (channel, args, argsStart = 0) => {
+        if (bucket.anyList.length > 0) return true;
+        if (bucket.channelMap.size > 0 && bucket.channelMap.has(channel)) return true;
+        if (bucket.cmdMap.size > 0) {
+          const cmd = extractCmdName(args, argsStart);
+          if (cmd !== undefined && bucket.cmdMap.has(cmd)) return true;
+        }
+        return false;
+      },
+    };
+    return bucket;
+  };
 
   const buckets: Record<Mode, Record<Direction, DirectionBucket>> = {
     transform: {
@@ -404,33 +446,97 @@ export function createLiveIpcInterceptor(
     }
   };
 
-  const ensureBusHook = (mode: Mode, direction: Direction, bucket: DirectionBucket): void => {
-    if (bucket.busDisposer) return;
-    if (mode === "transform") {
-      bucket.busDisposer = ipcBus.transform(
-        "*",
-        (packet: IpcPacket) => dispatchTransform(direction, bucket, packet),
-        { direction, pluginId: "compat-ipc" },
-      );
-    } else {
-      const observeOpts: ShallowObserveOptions = {
-        direction,
-        pluginId: "compat-ipc",
-        snapshotMode: "shallow",
-      };
-      bucket.busDisposer = ipcBus.observe(
-        "*",
-        (packet: Readonly<IpcPacket>) => dispatchObserve(direction, bucket, packet),
-        observeOpts as Parameters<ExtendedIpcBus["observe"]>[2],
-      );
-    }
-  };
-
-  const maybeDetachBusHook = (bucket: DirectionBucket): void => {
-    if (bucket.count > 0 || !bucket.busDisposer) return;
+  const detachWildcardHook = (bucket: DirectionBucket): void => {
+    if (!bucket.busDisposer) return;
     const disposer = bucket.busDisposer;
     bucket.busDisposer = undefined;
     void disposer();
+  };
+
+  const detachChannelHooks = (bucket: DirectionBucket): void => {
+    if (bucket.channelDisposers.size === 0) return;
+    for (const disposer of bucket.channelDisposers.values()) {
+      void disposer();
+    }
+    bucket.channelDisposers.clear();
+  };
+
+  const attachBusHook = (
+    mode: Mode,
+    direction: Direction,
+    channel: string,
+    bucket: DirectionBucket,
+    predicate?: PacketPredicate,
+  ): EffectDisposer => {
+    if (mode === "transform") {
+      const transformOpts: PredicatedTransformOptions = predicate
+        ? { direction, pluginId: "compat-ipc", predicate }
+        : { direction, pluginId: "compat-ipc" };
+      return ipcBus.transform(
+        channel,
+        (packet: IpcPacket) => dispatchTransform(direction, bucket, packet),
+        transformOpts as Parameters<ExtendedIpcBus["transform"]>[2],
+      );
+    }
+    const observeOpts: ShallowObserveOptions = predicate
+      ? { direction, pluginId: "compat-ipc", snapshotMode: "shallow", predicate }
+      : { direction, pluginId: "compat-ipc", snapshotMode: "shallow" };
+    return ipcBus.observe(
+      channel,
+      (packet: Readonly<IpcPacket>) => dispatchObserve(direction, bucket, packet),
+      observeOpts as Parameters<ExtendedIpcBus["observe"]>[2],
+    );
+  };
+
+  /**
+   * Keeps `ipcBus` registrations minimal:
+   * - 0 listeners: zero hooks on `ipcBus`.
+   * - channel-only listeners (`anyList` & `cmdMap` empty): targeted per-channel
+   *   hooks ONLY — zero wildcard `"*"` observer on `ipcBus`.
+   * - `anyList` or `cmdMap` present: single shared `"*"` hook with a zero-alloc
+   *   predicate so non-matching packets skip ALS/Date.now/slice/freeze.
+   */
+  const syncBucketHook = (
+    mode: Mode,
+    direction: Direction,
+    bucket: DirectionBucket,
+  ): void => {
+    if (bucket.count === 0) {
+      detachWildcardHook(bucket);
+      detachChannelHooks(bucket);
+      return;
+    }
+
+    if (bucket.anyList.length > 0 || bucket.cmdMap.size > 0) {
+      detachChannelHooks(bucket);
+      if (!bucket.busDisposer) {
+        bucket.busDisposer = attachBusHook(
+          mode,
+          direction,
+          "*",
+          bucket,
+          bucket.predicate,
+        );
+      }
+      return;
+    }
+
+    // Channel-only mode: never keep a wildcard "*" listener attached.
+    detachWildcardHook(bucket);
+    for (const [ch, disposer] of bucket.channelDisposers) {
+      if (!bucket.channelMap.has(ch)) {
+        bucket.channelDisposers.delete(ch);
+        void disposer();
+      }
+    }
+    for (const ch of bucket.channelMap.keys()) {
+      if (!bucket.channelDisposers.has(ch)) {
+        bucket.channelDisposers.set(
+          ch,
+          attachBusHook(mode, direction, ch, bucket),
+        );
+      }
+    }
   };
 
   // Copy-on-write index mutations so iterating buckets during dispatch is safe
@@ -486,7 +592,7 @@ export function createLiveIpcInterceptor(
     }
     const bucket = buckets[rec.mode][rec.direction];
     removeFromBucket(bucket, rec);
-    maybeDetachBusHook(bucket);
+    syncBucketHook(rec.mode, rec.direction, bucket);
   };
 
   const isTargetArray = (value: unknown): value is readonly string[] =>
@@ -590,7 +696,7 @@ export function createLiveIpcInterceptor(
     entries.set(id, rec);
     const bucket = buckets[mode][direction];
     insertIntoBucket(bucket, rec);
-    ensureBusHook(mode, direction, bucket);
+    syncBucketHook(mode, direction, bucket);
     return () => disposeEntry(id);
   };
 
@@ -661,7 +767,7 @@ export function createLiveIpcInterceptor(
       return { webContentsId: st.webContentsId, proxied: st.proxied };
     },
     cleanupWindow(webContentsId) {
-      for (const [id, rec] of [...entries.entries()]) {
+      for (const [id, rec] of entries) {
         if (rec.webContentsId === webContentsId) {
           disposeEntry(id);
         }
@@ -689,7 +795,7 @@ export function createLiveIpcInterceptor(
       return count;
     },
     dispose() {
-      for (const id of [...entries.keys()]) {
+      for (const id of entries.keys()) {
         disposeEntry(id);
       }
       windowStates.clear();

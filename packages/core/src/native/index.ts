@@ -62,6 +62,7 @@ import {
 } from "./multicast-hub";
 import {
   bumpRelayGeneration,
+  deleteInitRecord,
   getInitRecord,
   getNativeRelay,
   getRecordedProxy,
@@ -125,6 +126,7 @@ export {
   hasRelayState,
   markInitialized,
   getInitRecord,
+  deleteInitRecord,
   recordProxy,
   getRecordedProxy,
   bumpRelayGeneration,
@@ -335,11 +337,24 @@ export function createNativeKernelHost(
     }
   };
 
+  const handleSessionOffline = (
+    _session: NodeIQQNTWrapperSessionLike,
+    reason: "offLine" | "close",
+  ): void => {
+    sessionWrapper?.clearServiceCache();
+    if (reason === "close") {
+      lifecycle.onSessionDestroyed(lifecycle.account);
+    } else {
+      lifecycle.onLogout({ reason });
+    }
+  };
+
   const proxyOptions: ServiceProxyOptions = {
     relay,
     bridge,
     onWarn: options.onWarn,
     onSessionInitObserved: handleSessionInitObserved,
+    onSessionOffline: handleSessionOffline,
   };
 
   const hub = new NativeMulticastHub({
@@ -378,6 +393,7 @@ export function createNativeKernelHost(
     onError: options.onError,
     onTeardownPostLogin: (identity) => {
       hub.teardownTier("post-login");
+      sessionWrapper?.clearServiceCache();
       if (identity?.uin) {
         isolateManager.disposeAccount(identity.uin);
       }
@@ -562,6 +578,7 @@ export function createNativeKernelHost(
       }
     }
     hub.dispose();
+    sessionWrapper?.disposeObservers();
     isolateManager.disposeAll();
     lifecycle.dispose();
     bridge.clear();

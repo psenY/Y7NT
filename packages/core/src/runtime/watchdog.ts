@@ -38,6 +38,8 @@ export interface WatchdogOptions {
   listenerGrowthThreshold?: number;
   /** Max allowed IPC reentry depth before warning (default: 8). */
   maxReentryDepth?: number;
+  /** Maximum distinct plugin states retained (default: 256). */
+  maxPlugins?: number;
   /** Optional warning sink callback. */
   onWarning?: (warning: WatchdogWarning) => void;
   /** Optional clock override (ms) for deterministic tests. */
@@ -95,6 +97,8 @@ interface PluginWatchdogState {
   maxDurationMs: number;
   avgDurationMs: number;
   samples: number[];
+  sampleHead: number;
+  sampleCount: number;
   baselineListenerCount?: number;
   listenerCount: number;
   lastWarnedListenerCount: number;
@@ -115,6 +119,7 @@ export class PluginWatchdog {
   private readonly maxLatencySamples: number;
   private readonly listenerGrowthThreshold: number;
   private readonly maxReentryDepth: number;
+  private readonly maxPlugins: number;
   private readonly onWarning?: (warning: WatchdogWarning) => void;
   private readonly now: () => number;
   private readonly states = new Map<string, PluginWatchdogState>();
@@ -126,6 +131,7 @@ export class PluginWatchdog {
     this.maxLatencySamples = Math.max(1, options.maxLatencySamples ?? 200);
     this.listenerGrowthThreshold = Math.max(1, options.listenerGrowthThreshold ?? 20);
     this.maxReentryDepth = Math.max(1, options.maxReentryDepth ?? 8);
+    this.maxPlugins = Math.max(16, options.maxPlugins ?? 256);
     this.onWarning = options.onWarning;
     this.now = options.now ?? Date.now;
   }
@@ -133,6 +139,12 @@ export class PluginWatchdog {
   private getOrCreate(pluginId: string): PluginWatchdogState {
     let state = this.states.get(pluginId);
     if (!state) {
+      if (this.states.size >= this.maxPlugins) {
+        const oldestKey = this.states.keys().next().value;
+        if (oldestKey !== undefined) {
+          this.states.delete(oldestKey);
+        }
+      }
       state = {
         pluginId,
         state: "closed",
@@ -143,7 +155,9 @@ export class PluginWatchdog {
         lastDurationMs: 0,
         maxDurationMs: 0,
         avgDurationMs: 0,
-        samples: [],
+        samples: new Array<number>(this.maxLatencySamples),
+        sampleHead: 0,
+        sampleCount: 0,
         listenerCount: 0,
         lastWarnedListenerCount: 0,
         reentryDepth: 0,
@@ -184,9 +198,10 @@ export class PluginWatchdog {
     const d = Math.max(0, durationMs);
     state.lastDurationMs = d;
     if (d > state.maxDurationMs) state.maxDurationMs = d;
-    state.samples.push(d);
-    if (state.samples.length > this.maxLatencySamples) {
-      state.samples.shift();
+    state.samples[state.sampleHead] = d;
+    state.sampleHead = (state.sampleHead + 1) % this.maxLatencySamples;
+    if (state.sampleCount < this.maxLatencySamples) {
+      state.sampleCount += 1;
     }
     const alpha = 0.2;
     state.avgDurationMs =
@@ -354,7 +369,20 @@ export class PluginWatchdog {
   }
 
   getMetrics(pluginId: string): WatchdogMetrics {
-    const s = this.getOrCreate(pluginId);
+    const s = this.states.get(pluginId);
+    if (!s) {
+      return {
+        pluginId,
+        invocations: 0,
+        errors: 0,
+        timeouts: 0,
+        consecutiveErrors: 0,
+        circuitOpen: false,
+        lastDurationMs: 0,
+        maxDurationMs: 0,
+        avgDurationMs: 0,
+      };
+    }
     return {
       pluginId: s.pluginId,
       invocations: s.invocations,
@@ -370,13 +398,28 @@ export class PluginWatchdog {
   }
 
   getStats(pluginId: string): WatchdogDetailedStats {
-    const s = this.getOrCreate(pluginId);
-    const sorted = [...s.samples].sort((a, b) => a - b);
+    const s = this.states.get(pluginId);
+    if (!s) {
+      return {
+        ...this.getMetrics(pluginId),
+        state: "closed",
+        p50Ms: 0,
+        p95Ms: 0,
+        listenerCount: 0,
+        reentryDepth: 0,
+        maxReentryDepthObserved: 0,
+      };
+    }
+    const activeSamples =
+      s.sampleCount === this.maxLatencySamples
+        ? s.samples.slice()
+        : s.samples.slice(0, s.sampleCount);
+    activeSamples.sort((a, b) => a - b);
     return {
       ...this.getMetrics(pluginId),
       state: s.state,
-      p50Ms: percentile(sorted, 50),
-      p95Ms: percentile(sorted, 95),
+      p50Ms: percentile(activeSamples, 50),
+      p95Ms: percentile(activeSamples, 95),
       listenerCount: s.listenerCount,
       reentryDepth: s.reentryDepth,
       maxReentryDepthObserved: s.maxReentryDepthObserved,

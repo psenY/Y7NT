@@ -149,12 +149,17 @@ export function installDlopenHook(
       }
     }
     options.onWrapperLoaded?.(effectiveEvent);
+    return effectiveEvent.exports as unknown as void;
   };
 
   let installed = relay.dlopenHooks.get(target);
   if (!installed) {
     const originalDlopen = target.dlopen;
     const listeners = new Set<DlopenListener>();
+    const perListenerErrors = new WeakMap<
+      DlopenListener,
+      (error: unknown, filename: string) => void
+    >();
 
     const wrappedDlopen: DlopenBinding["dlopen"] = function y7ntDlopenWrapper(
       this: unknown,
@@ -182,19 +187,36 @@ export function installDlopenHook(
       relay.seenWrappers.add(exportsObj);
       relay.activeWrapper = exportsObj as WrapperExports;
 
-      const event: DlopenHookEvent = {
-        module: modRecord,
-        filename,
-        flags,
-        exports: exportsObj as WrapperExports,
-        alreadySeen,
-      };
+      let currentExports = exportsObj as WrapperExports;
 
       for (const cb of [...listeners]) {
+        const event: DlopenHookEvent = {
+          module: modRecord,
+          filename,
+          flags,
+          exports: currentExports,
+          alreadySeen,
+        };
         try {
-          cb(event);
+          const maybeNext = cb(event) as unknown;
+          if (maybeNext && typeof maybeNext === "object" && maybeNext !== currentExports) {
+            currentExports = maybeNext as WrapperExports;
+          }
         } catch (err) {
-          options.onError?.(err, filename);
+          const listenerOnError = perListenerErrors.get(cb);
+          if (listenerOnError) {
+            listenerOnError(err, filename);
+          } else {
+            options.onError?.(err, filename);
+          }
+        } finally {
+          if (
+            modRecord.exports &&
+            typeof modRecord.exports === "object" &&
+            modRecord.exports !== currentExports
+          ) {
+            currentExports = modRecord.exports as WrapperExports;
+          }
         }
       }
     };
@@ -205,9 +227,21 @@ export function installDlopenHook(
       wrappedDlopen,
       listeners,
     };
+    (installed as InstalledDlopenState & {
+      errorHandlers?: WeakMap<DlopenListener, (error: unknown, filename: string) => void>;
+    }).errorHandlers = perListenerErrors;
 
     target.dlopen = wrappedDlopen;
     relay.dlopenHooks.set(target, installed);
+  }
+
+  const installedErrorHandlers = (
+    installed as InstalledDlopenState & {
+      errorHandlers?: WeakMap<DlopenListener, (error: unknown, filename: string) => void>;
+    }
+  ).errorHandlers;
+  if (installedErrorHandlers && options.onError) {
+    installedErrorHandlers.set(listener, options.onError);
   }
 
   installed.listeners.add(listener);

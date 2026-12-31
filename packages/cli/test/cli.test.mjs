@@ -14,7 +14,16 @@ const {
   BACKUP_SUFFIX,
   LAUNCHER_MARKER,
   buildZeroDiskLaunchPlan,
+  isSafePluginSlug,
+  isStrictChildPath,
+  validateZipEntryName,
+  inspectUnzipListOutput,
   linkLauncher,
+  listPlugins,
+  installPlugin,
+  removePlugin,
+  setPluginEnabled,
+  collectStatus,
   migrateProfile,
   runCli,
   runDoctor,
@@ -43,6 +52,13 @@ describe("cli/init", () => {
       assert.ok(existsSync(join(uiDir, "src", "renderer.ts")));
       const uiManifest = JSON.parse(readFileSync(join(uiDir, "manifest.json"), "utf8"));
       assert.deepEqual(uiManifest.mode, ["gui"]);
+
+      // Version templates must track current 0.8.0 / TypeScript ^7.1.2 (not stale 0.1.0 / ^5.7.0)
+      assert.equal(botManifest.engines.y7nt, ">=0.8.0");
+      assert.equal(uiManifest.engines.y7nt, ">=0.8.0");
+      const botPkg = JSON.parse(readFileSync(join(botDir, "package.json"), "utf8"));
+      assert.equal(botPkg.devDependencies["@y7nt/sdk"], "^0.8.0");
+      assert.equal(botPkg.devDependencies.typescript, "^7.1.2");
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }
@@ -336,6 +352,273 @@ describe("cli/daemon", () => {
       assert.equal(err.length, 0);
     } finally {
       rmSync(profileDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("cli/version-and-flags", () => {
+  it("supports --version / -v and parses boolean flags like --standalone=false properly", async () => {
+    const out = [];
+    const err = [];
+    const io = { stdout: (l) => out.push(l), stderr: (l) => err.push(l) };
+
+    assert.equal(await runCli(["--version"], io), 0);
+    assert.equal(out[0], "0.8.0");
+    out.length = 0;
+    assert.equal(await runCli(["-v"], io), 0);
+    assert.equal(out[0], "0.8.0");
+
+    // Invalid boolean literal on a boolean flag returns exit 1 with clear error
+    err.length = 0;
+    assert.equal(await runCli(["daemon", "start", "--standalone=maybe"], io), 1);
+    assert.ok(err.some((l) => l.includes("Invalid boolean value")));
+
+    // String flag named "false" stays a string (not coerced globally)
+    const tempDir = mkdtempSync(join(tmpdir(), "y7nt-cli-flags-"));
+    try {
+      const target = join(tempDir, "flag-bot");
+      assert.equal(await runCli(["init", target, "--name=false", "--bot"], io), 0);
+      const manifest = JSON.parse(readFileSync(join(target, "manifest.json"), "utf8"));
+      assert.equal(manifest.name, "false");
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("cli/doctor-live-and-status", () => {
+  it("supports doctor --profile, detects stale runtime PID and invalid plugins, and redacts tokens in both doctor and status", async () => {
+    const http = await import("node:http");
+    const profileDir = mkdtempSync(join(tmpdir(), "y7nt-cli-status-"));
+    const qqDir = join(profileDir, "fake-qq");
+    mkdirSync(join(qqDir, "app_launcher"), { recursive: true });
+    writeFileSync(join(qqDir, "app_launcher", "index.js"), "module.exports = {};\n", "utf8");
+    mkdirSync(join(profileDir, "configs"), { recursive: true });
+    mkdirSync(join(profileDir, "plugins", "good-plug"), { recursive: true });
+    mkdirSync(join(profileDir, "plugins", "bad-plug"), { recursive: true });
+    mkdirSync(join(profileDir, "data", "LiteLoader"), { recursive: true });
+
+    writeFileSync(
+      join(profileDir, "plugins", "good-plug", "manifest.json"),
+      JSON.stringify({ slug: "good-plug", name: "Good Plugin", version: "1.2.3", type: "extension" }),
+      "utf8",
+    );
+    writeFileSync(join(profileDir, "plugins", "bad-plug", "manifest.json"), "{ broken json", "utf8");
+    writeFileSync(
+      join(profileDir, "data", "LiteLoader", "config.json"),
+      JSON.stringify({ enable_plugins: true, disabled_plugins: ["good-plug"] }),
+      "utf8",
+    );
+
+    const server = http.createServer((_req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end('{"ok":true}');
+    });
+    await new Promise((r) => server.listen(0, "127.0.0.1", r));
+    const port = server.address().port;
+    const secretToken = "SUPER_SECRET_BEARER_TOKEN_XYZ";
+
+    try {
+      writeFileSync(
+        join(profileDir, "configs", "y7nt-runtime.json"),
+        JSON.stringify({
+          pid: 99999999,
+          securityProfile: "bot",
+          mode: "gui",
+          routerUrl: `http://127.0.0.1:${port}`,
+          routerToken: secretToken,
+          hasRouterToken: true,
+        }),
+        "utf8",
+      );
+
+      const out = [];
+      const err = [];
+      const io = { stdout: (l) => out.push(l), stderr: (l) => err.push(l) };
+
+      const docCode = await runCli(["doctor", "--qq-dir", qqDir, "--profile", profileDir, "--json"], io);
+      assert.equal(docCode, 0);
+      const docRaw = out.join("\n");
+      assert.equal(docRaw.includes(secretToken), false, "doctor JSON must NEVER leak routerToken");
+      const docJson = JSON.parse(docRaw);
+      assert.equal(docJson.profile.root, profileDir);
+      assert.equal(docJson.securityProfile, "bot");
+      assert.equal(docJson.runtime.stale, true);
+      assert.equal(docJson.plugins.total, 2);
+      assert.equal(docJson.plugins.disabled, 1);
+      assert.equal(docJson.plugins.invalid, 1);
+      assert.equal(docJson.router.reachable, true);
+      assert.equal(docJson.router.port, port);
+      assert.equal(docJson.router.hasToken, true);
+
+      out.length = 0;
+      const statusCode = await runCli(["status", "--qq-dir", qqDir, "--profile", profileDir, "--json"], io);
+      assert.equal(statusCode, 0);
+      const statusRaw = out.join("\n");
+      assert.equal(statusRaw.includes(secretToken), false, "status JSON must NEVER leak routerToken");
+      const statusJson = JSON.parse(statusRaw);
+      assert.equal(statusJson.y7ntVersion, "0.8.0");
+      assert.equal(statusJson.securityProfile, "bot");
+      assert.equal(statusJson.plugins.total, 2);
+      assert.equal(statusJson.router.reachable, true);
+
+      // Human-readable output also never leaks token
+      out.length = 0;
+      assert.equal(await runCli(["status", "--qq-dir", qqDir, "--profile", profileDir], io), 0);
+      assert.equal(out.join("\n").includes(secretToken), false);
+      assert.ok(out.join("\n").includes("redacted"));
+
+      const directStatus = await collectStatus({ qqDir, profile: profileDir });
+      assert.equal(directStatus.router.port, port);
+      assert.equal(err.length, 0);
+    } finally {
+      server.close();
+      rmSync(profileDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("cli/plugin", () => {
+  it("lists, disables, enables, installs atomically from dir/manifest, and safely removes/rejects traversal", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "y7nt-cli-plugin-"));
+    const profileDir = join(tempDir, "profile");
+    const srcDir = join(tempDir, "src-plugin");
+    mkdirSync(srcDir, { recursive: true });
+    writeFileSync(
+      join(srcDir, "manifest.json"),
+      JSON.stringify({
+        slug: "sample-ext",
+        name: "Sample Ext",
+        version: "1.0.0",
+        type: "extension",
+        description: "Demo",
+        authors: [{ name: "Alice" }],
+        repository: "owner/repo",
+        dependencies: ["core-dep"],
+      }),
+      "utf8",
+    );
+    writeFileSync(join(srcDir, "index.js"), "export const ok = true;\n", "utf8");
+
+    try {
+      // Traversal slugs MUST be rejected everywhere
+      assert.equal(isSafePluginSlug("../evil"), false);
+      assert.equal(isSafePluginSlug("a/b"), false);
+      assert.equal(isSafePluginSlug("a\\b"), false);
+      assert.throws(() => setPluginEnabled("../evil", false, { profile: profileDir }), /Invalid or unsafe/);
+      assert.throws(() => removePlugin("../evil", { profile: profileDir, immediate: true }), /Invalid or unsafe/);
+
+      // Install from manifest.json
+      const installed = installPlugin(join(srcDir, "manifest.json"), { profile: profileDir });
+      assert.equal(installed.slug, "sample-ext");
+      assert.equal(installed.replaced, false);
+      assert.ok(existsSync(join(profileDir, "plugins", "sample-ext", "index.js")));
+
+      // Re-install replaces atomically
+      const reinstalled = installPlugin(srcDir, { profile: profileDir });
+      assert.equal(reinstalled.replaced, true);
+
+      // List
+      const listed = listPlugins({ profile: profileDir });
+      assert.equal(listed.plugins.length, 1);
+      assert.equal(listed.plugins[0].slug, "sample-ext");
+      assert.deepEqual(listed.plugins[0].authors, ["Alice"]);
+      assert.equal(listed.plugins[0].repository, "https://github.com/owner/repo");
+      assert.deepEqual(listed.plugins[0].dependencies, ["core-dep"]);
+      assert.equal(listed.plugins[0].disabled, false);
+
+      // Disable & enable via CLI dispatcher
+      const out = [];
+      const err = [];
+      const io = { stdout: (l) => out.push(l), stderr: (l) => err.push(l) };
+      assert.equal(await runCli(["plugin", "disable", "sample-ext", "--profile", profileDir, "--json"], io), 0);
+      assert.equal(listPlugins({ profile: profileDir }).plugins[0].disabled, true);
+      assert.equal(await runCli(["plugin", "enable", "sample-ext", "--profile", profileDir, "--json"], io), 0);
+      assert.equal(listPlugins({ profile: profileDir }).plugins[0].disabled, false);
+
+      // Queue remove (default)
+      assert.equal(await runCli(["plugin", "remove", "sample-ext", "--profile", profileDir, "--delete-data"], io), 0);
+      assert.equal(listPlugins({ profile: profileDir }).plugins[0].pendingDelete, true);
+
+      // Immediate remove deletes plugin dir safely
+      mkdirSync(join(profileDir, "data", "sample-ext"), { recursive: true });
+      const removed = removePlugin("sample-ext", { profile: profileDir, deleteData: true, immediate: true });
+      assert.equal(removed.action, "removed");
+      assert.equal(existsSync(join(profileDir, "plugins", "sample-ext")), false);
+      assert.equal(existsSync(join(profileDir, "data", "sample-ext")), false);
+      assert.equal(err.length, 0);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("hardens zip validation (NUL, symlink, 9-col unzip -Z -l, fail-closed, size cap) and ancestor-canonicalized isStrictChildPath", async () => {
+    const fs = await import("node:fs");
+    const tempDir = mkdtempSync(join(tmpdir(), "y7nt-cli-zip-hard-"));
+    try {
+      const dest = join(tempDir, "extract");
+      assert.throws(() => validateZipEntryName("foo\0bar.js", dest), /Unsafe zip entry/);
+      assert.throws(() => validateZipEntryName("../escape.js", dest), /Unsafe zip entry/);
+      assert.throws(() => validateZipEntryName("C:\\evil.js", dest), /Unsafe zip entry/);
+      assert.throws(() => validateZipEntryName("/etc/passwd", dest), /Unsafe zip entry/);
+      assert.doesNotThrow(() => validateZipEntryName("pkg/index.js", dest));
+
+      // Valid 9-column unzip -Z -l output passes
+      const validOut = [
+        "Archive:  demo.zip",
+        "Zip file size: 1234 bytes, number of entries: 2",
+        "-rw-r--r--  3.0 unx      123 tx defN 26-Dec-31 17:00 demo/manifest.json",
+        "-rw-r--r--  3.0 unx      456 tx defN 26-Dec-31 17:00 demo/index.js",
+        "2 files, 579 bytes uncompressed, 300 bytes compressed:  48.2%",
+      ].join("\n");
+      assert.doesNotThrow(() => inspectUnzipListOutput(validOut, dest));
+
+      // Symlink entry rejected
+      const symlinkOut =
+        "lrwxrwxrwx  3.0 unx       10 tx stor 26-Dec-31 17:00 demo/link -> /etc/passwd";
+      assert.throws(() => inspectUnzipListOutput(symlinkOut, dest), /symlink/i);
+
+      // Unparseable entry line fails closed
+      assert.throws(
+        () => inspectUnzipListOutput("weird garbage entry line", dest),
+        /fail-closed/i,
+      );
+
+      // Oversized archive rejected
+      const hugeOut =
+        "-rw-r--r--  3.0 unx 300000000 bx defN 26-Dec-31 17:00 demo/huge.bin";
+      assert.throws(() => inspectUnzipListOutput(hugeOut, dest), /maximum uncompressed size/i);
+
+      // Symlinked/junctioned parent with non-existent child resolves via nearest existing ancestor
+      const realPlugins = join(tempDir, "real-plugins");
+      const linkPlugins = join(tempDir, "link-plugins");
+      mkdirSync(realPlugins, { recursive: true });
+      fs.symlinkSync(realPlugins, linkPlugins, process.platform === "win32" ? "junction" : "dir");
+      assert.equal(isStrictChildPath(linkPlugins, join(linkPlugins, "future-plugin")), true);
+      assert.equal(isStrictChildPath(linkPlugins, join(linkPlugins, "..", "outside")), false);
+      assert.equal(isStrictChildPath(linkPlugins, join(linkPlugins, "bad\0name")), false);
+
+      // Windows PowerShell zip extraction rejects Unix symlink entries (ExternalAttributes mode 0xA000)
+      if (process.platform === "win32") {
+        const symZip = join(tempDir, "sym.zip");
+        const ps = [
+          "Add-Type -AssemblyName System.IO.Compression.FileSystem",
+          "$z = [System.IO.Compression.ZipFile]::Open($env:T_ZIP, 'Create')",
+          "$e = $z.CreateEntry('evil-link')",
+          "$e.ExternalAttributes = [int](0xA1FF -shl 16)",
+          "$w = New-Object System.IO.StreamWriter($e.Open())",
+          "$w.Write('/etc/passwd'); $w.Dispose(); $z.Dispose()",
+        ].join("\n");
+        const r = spawnSync("powershell.exe", ["-NoProfile", "-Command", ps], {
+          env: { ...process.env, T_ZIP: symZip },
+          encoding: "utf8",
+        });
+        assert.equal(r.status, 0, r.stderr);
+        const profile = join(tempDir, "profile");
+        assert.throws(() => installPlugin(symZip, { profile }), /symlink/i);
+      }
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
     }
   });
 });

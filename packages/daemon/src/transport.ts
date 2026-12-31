@@ -110,11 +110,22 @@ export function verifyHandshakeToken(expected: string, actual: unknown): boolean
   return timingSafeEqual(a, b);
 }
 
-/** Validates a `DaemonFileRef` descriptor. */
+export const DAEMON_DEFAULT_MAX_META_BYTES = 1024 * 1024; // 1 MiB
+
+function assertPositiveFiniteInt(value: number, label: string): number {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
+    throw new RangeError(`${label} must be a finite number > 0, got ${String(value)}`);
+  }
+  return Math.trunc(value);
+}
+
+/** Validates a `DaemonFileRef` descriptor, rejecting NUL bytes and path traversal. */
 export function isValidFileRef(value: unknown): value is DaemonFileRef {
   if (!value || typeof value !== "object") return false;
   const ref = value as Record<string, unknown>;
   if (typeof ref.path !== "string" || ref.path.length === 0) return false;
+  if (ref.path.includes("\0")) return false;
+  if (ref.path.split(/[\\/]+/).some((seg) => seg === "..")) return false;
   if (typeof ref.size !== "number" || !Number.isFinite(ref.size) || ref.size < 0) return false;
   if (ref.mime !== undefined && typeof ref.mime !== "string") return false;
   if (ref.sha256 !== undefined && (typeof ref.sha256 !== "string" || !/^[0-9a-f]{64}$/i.test(ref.sha256))) {
@@ -157,15 +168,16 @@ export function encodeFrame(
   body?: Buffer | Uint8Array,
   maxFrameBytes: number = DAEMON_DEFAULT_MAX_FRAME_BYTES,
 ): Buffer {
+  const limit = assertPositiveFiniteInt(maxFrameBytes, "maxFrameBytes");
   if (!isValidFrameType(type)) {
     throw new FrameDecodeError(`Invalid daemon frame type: 0x${Number(type).toString(16)}`);
   }
   const metaBuf = Buffer.from(JSON.stringify(meta), "utf8");
   const bodyBuf = toZeroCopyBuffer(body);
   const payloadBytes = metaBuf.length + bodyBuf.length;
-  if (payloadBytes > maxFrameBytes) {
+  if (payloadBytes > limit) {
     throw new FrameDecodeError(
-      `Frame payload size ${payloadBytes} exceeds maxFrameBytes ${maxFrameBytes}`,
+      `Frame payload size ${payloadBytes} exceeds maxFrameBytes ${limit}`,
     );
   }
   const header = Buffer.allocUnsafe(DAEMON_FRAME_HEADER_SIZE);
@@ -175,6 +187,51 @@ export function encodeFrame(
   return bodyBuf.length > 0
     ? Buffer.concat([header, metaBuf, bodyBuf], DAEMON_FRAME_HEADER_SIZE + payloadBytes)
     : Buffer.concat([header, metaBuf], DAEMON_FRAME_HEADER_SIZE + metaBuf.length);
+}
+
+/**
+ * Writes a frame using `socket.cork()` + vectored writes to avoid copying
+ * large binary payloads with `Buffer.concat`.
+ */
+export function writeFrameVectored(
+  socket: Socket,
+  type: DaemonFrameType,
+  meta: Record<string, unknown>,
+  body?: Buffer | Uint8Array,
+  maxFrameBytes: number = DAEMON_DEFAULT_MAX_FRAME_BYTES,
+): boolean {
+  if (socket.destroyed || !socket.writable) return false;
+  const limit = assertPositiveFiniteInt(maxFrameBytes, "maxFrameBytes");
+  if (!isValidFrameType(type)) {
+    throw new FrameDecodeError(`Invalid daemon frame type: 0x${Number(type).toString(16)}`);
+  }
+  const metaBuf = Buffer.from(JSON.stringify(meta), "utf8");
+  const bodyBuf = toZeroCopyBuffer(body);
+  const payloadBytes = metaBuf.length + bodyBuf.length;
+  if (payloadBytes > limit) {
+    throw new FrameDecodeError(
+      `Frame payload size ${payloadBytes} exceeds maxFrameBytes ${limit}`,
+    );
+  }
+  const header = Buffer.allocUnsafe(DAEMON_FRAME_HEADER_SIZE);
+  header[0] = type;
+  header.writeUInt32BE(metaBuf.length, 1);
+  header.writeUInt32BE(bodyBuf.length, 5);
+  try {
+    socket.cork();
+    socket.write(header);
+    if (metaBuf.length > 0) socket.write(metaBuf);
+    if (bodyBuf.length > 0) socket.write(bodyBuf);
+    return true;
+  } catch {
+    return false;
+  } finally {
+    try {
+      socket.uncork();
+    } catch {
+      // Ignore uncork failures on closing socket.
+    }
+  }
 }
 
 /** Convenience helper for `FRAME_JSON`. */
@@ -218,17 +275,34 @@ export function encodeFileRefFrame(
  */
 export class FrameDecoder {
   public readonly maxFrameBytes: number;
+  public readonly maxMetaBytes: number;
   private chunks: Buffer[] = [];
   private bufferedLength = 0;
 
-  constructor(maxFrameBytes: number = DAEMON_DEFAULT_MAX_FRAME_BYTES) {
-    this.maxFrameBytes = maxFrameBytes;
+  constructor(
+    maxFrameBytes: number = DAEMON_DEFAULT_MAX_FRAME_BYTES,
+    maxMetaBytes: number = DAEMON_DEFAULT_MAX_META_BYTES,
+  ) {
+    this.maxFrameBytes = assertPositiveFiniteInt(maxFrameBytes, "maxFrameBytes");
+    const validatedMeta = assertPositiveFiniteInt(maxMetaBytes, "maxMetaBytes");
+    this.maxMetaBytes = Math.min(validatedMeta, this.maxFrameBytes);
   }
 
   /** Resets internal stream buffer (e.g. after fatal error). */
   reset(): void {
     this.chunks = [];
     this.bufferedLength = 0;
+  }
+
+  /** Returns and clears any unconsumed buffered bytes (e.g. after handshake upgrade). */
+  drainRemainder(): Buffer {
+    if (this.bufferedLength === 0) return Buffer.alloc(0);
+    const out =
+      this.chunks.length === 1
+        ? this.chunks[0]!
+        : Buffer.concat(this.chunks, this.bufferedLength);
+    this.reset();
+    return out;
   }
 
   private peekHeader(): Buffer {
@@ -297,6 +371,12 @@ export class FrameDecoder {
       const metaLen = header.readUInt32BE(1);
       const bodyLen = header.readUInt32BE(5);
       const payloadBytes = metaLen + bodyLen;
+      if (metaLen > this.maxMetaBytes) {
+        this.reset();
+        throw new FrameDecodeError(
+          `Incoming frame metadata (${metaLen} bytes) exceeds maxMetaBytes (${this.maxMetaBytes})`,
+        );
+      }
       if (
         !Number.isSafeInteger(payloadBytes) ||
         metaLen > this.maxFrameBytes ||
@@ -551,8 +631,8 @@ export class DaemonPipeClient {
     req: DaemonRpcRequest,
     frame: DecodedFrame,
   ): Promise<void> {
-    const handler = [...this.requestHandlers][0];
-    if (!handler) {
+    const handlers = [...this.requestHandlers];
+    if (handlers.length === 0) {
       writeFrame(
         this.socket,
         encodeJsonFrame(
@@ -569,6 +649,7 @@ export class DaemonPipeClient {
       );
       return;
     }
+    const handler = handlers[handlers.length - 1]!;
     try {
       const out = await handler(req, { type: frame.type, meta: frame.meta, body: frame.body });
       if (out.fileRef) {
@@ -584,16 +665,15 @@ export class DaemonPipeClient {
           ),
         );
       } else if (out.body && out.body.length > 0) {
-        writeFrame(
+        writeFrameVectored(
           this.socket,
-          encodeBinaryFrame(
-            {
-              kind: "rpc_response",
-              response: { id: req.id, ok: true, result: out.result },
-            },
-            out.body,
-            this.maxFrameBytes,
-          ),
+          FRAME_BINARY,
+          {
+            kind: "rpc_response",
+            response: { id: req.id, ok: true, result: out.result },
+          },
+          out.body,
+          this.maxFrameBytes,
         );
       } else {
         writeFrame(
@@ -608,23 +688,27 @@ export class DaemonPipeClient {
         );
       }
     } catch (err) {
-      writeFrame(
-        this.socket,
-        encodeJsonFrame(
-          {
-            kind: "rpc_response",
-            response: {
-              id: req.id,
-              ok: false,
-              error: {
-                code: -32000,
-                message: err instanceof Error ? err.message : String(err),
+      try {
+        writeFrame(
+          this.socket,
+          encodeJsonFrame(
+            {
+              kind: "rpc_response",
+              response: {
+                id: req.id,
+                ok: false,
+                error: {
+                  code: -32000,
+                  message: err instanceof Error ? err.message : String(err),
+                },
               },
             },
-          },
-          this.maxFrameBytes,
-        ),
-      );
+            this.maxFrameBytes,
+          ),
+        );
+      } catch {
+        // Ignore encoding error on closing/oversized response.
+      }
     }
   }
 
@@ -643,6 +727,11 @@ export class DaemonPipeClient {
     };
   }
 
+  /**
+   * Registers an RPC request handler. If multiple handlers are registered,
+   * the most recently registered handler takes precedence (restoring the prior
+   * handler when its disposer is called).
+   */
   onRequest(
     handler: (
       req: DaemonRpcRequest,

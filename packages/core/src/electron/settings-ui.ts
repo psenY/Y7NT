@@ -35,6 +35,7 @@ import {
   Y7NT_CLOSE_SVG,
   Y7NT_CHECK_SVG,
 } from "./settings-ui-styles";
+import { compactSettingsUiSource } from "./settings-ui-compact";
 
 export const Y7NT_UI_VERSION = "0.8.0";
 
@@ -55,6 +56,8 @@ export const SETTING_ELEMENT_TAGS = [
 
 export type SettingElementTag = (typeof SETTING_ELEMENT_TAGS)[number];
 
+let _cachedSettingsUiSource: string | null = null;
+
 /**
  * Returns a self-contained ES2020 IIFE script safe for execution in the
  * Electron renderer main world. Registers all 12 `setting-*` custom elements,
@@ -63,7 +66,8 @@ export type SettingElementTag = (typeof SETTING_ELEMENT_TAGS)[number];
  * `插件管理`) on both `#/setting` and `/setting/settings/*` routes.
  */
 export function serializeSettingsUiSource(): string {
-  return `(function () {
+  if (_cachedSettingsUiSource !== null) return _cachedSettingsUiSource;
+  _cachedSettingsUiSource = compactSettingsUiSource(`(function () {
   "use strict";
 
   var __root = typeof globalThis === "object" && globalThis !== null ? globalThis : window;
@@ -117,8 +121,8 @@ export function serializeSettingsUiSource(): string {
   function applyShadowStyles(shadow, cssText) {
     if (!shadow) return;
     var fullCss =
-      ":host([is-disabled]) { opacity: .38; cursor: not-allowed; pointer-events: none; }\\n" +
-      ":host(.hidden), .hidden { display: none !important; }\\n" +
+      ":host([is-disabled]){opacity:.38;cursor:not-allowed;pointer-events:none}" +
+      ":host(.hidden),.hidden{display:none!important}" +
       cssText;
     try {
       if (
@@ -215,7 +219,7 @@ export function serializeSettingsUiSource(): string {
         return "<h1></h1><slot></slot>";
       }
       getStyles() {
-        return "h1 { margin: 0 0 8px; padding: 0 16px; color: var(--text_primary, inherit); font-weight: var(--font-bold, 600); font-size: min(var(--font_size_3, 15px), 18px); line-height: min(var(--line_height_3, 22px), 24px); }";
+        return "h1{margin:0 0 8px;padding:0 16px;color:var(--text_primary,inherit);font-weight:var(--font-bold,600);font-size:min(var(--font_size_3,15px),18px);line-height:min(var(--line_height_3,22px),24px)}";
       }
       update() {
         var h1 = this.shadowRoot && this.shadowRoot.querySelector("h1");
@@ -228,7 +232,7 @@ export function serializeSettingsUiSource(): string {
         return "<slot></slot>";
       }
       getStyles() {
-        return ":host { display: block; margin-bottom: 18px; background-color: var(--fill_light_primary, var(--fg_white, rgba(127,127,127,0.08))); border-radius: 8px; font-size: min(var(--font_size_3, 14px), 18px); line-height: min(var(--line_height_3, 22px), 24px); }";
+        return ":host{display:block;margin-bottom:18px;background-color:var(--fill_light_primary,var(--fg_white,rgba(127,127,127,.08)));border-radius:8px;font-size:min(var(--font_size_3,14px),18px);line-height:min(var(--line_height_3,22px),24px)}";
       }
     }
 
@@ -237,8 +241,7 @@ export function serializeSettingsUiSource(): string {
         return "<slot></slot>";
       }
       getStyles() {
-        return ":host([data-direction=\\"column\\"]) { flex: 1; padding: 0 10px; text-align: center; }\\n" +
-          ":host([data-direction=\\"row\\"]) { padding: 12px 0; display: flex; justify-content: space-between; align-items: center; gap: 12px; }";
+        return ":host([data-direction=\\"column\\"]){flex:1;padding:0 10px;text-align:center}:host([data-direction=\\"row\\"]){padding:12px 0;display:flex;justify-content:space-between;align-items:center;gap:12px}";
       }
     }
 
@@ -247,9 +250,7 @@ export function serializeSettingsUiSource(): string {
         return "<slot></slot>";
       }
       getStyles() {
-        return ":host { display: block; background-color: var(--border_secondary, rgba(127,127,127,0.16)); }\\n" +
-          ":host([data-direction=\\"row\\"]) { height: 1px; width: 100%; }\\n" +
-          ":host([data-direction=\\"column\\"]) { width: 1px; align-self: stretch; }";
+        return ":host{display:block;background-color:var(--border_secondary,rgba(127,127,127,.16))}:host([data-direction=\\"row\\"]){height:1px;width:100%}:host([data-direction=\\"column\\"]){width:1px;align-self:stretch}";
       }
     }
 
@@ -292,14 +293,7 @@ export function serializeSettingsUiSource(): string {
         return '<setting-item data-direction="row" class="hidden"><h2></h2>' + CHEVRON_DOWN_SVG + '</setting-item><slot></slot>';
       }
       getStyles() {
-        return ":host([data-direction=\\"column\\"]) { display: block; padding: 0 16px; }\\n" +
-          ":host([data-direction=\\"row\\"]) { display: flex; justify-content: space-between; padding: 16px 0; }\\n" +
-          ":host([is-collapsible]) slot { display: none !important; }\\n" +
-          ":host([is-active]) slot { display: block !important; }\\n" +
-          ":host([is-active]) svg { transform: rotate(-180deg); }\\n" +
-          "setting-item { cursor: pointer; font-size: min(var(--font_size_3, 14px), 18px); line-height: min(var(--line_height_3, 22px), 24px); }\\n" +
-          "svg { width: 16px; height: 16px; color: var(--icon_primary, currentColor); transition: transform .2s ease; }\\n" +
-          "h2 { font: inherit; border: 0; margin: 0; padding: 0; color: var(--text_primary, inherit); }";
+        return ":host([data-direction=\\"column\\"]){display:block;padding:0 16px}:host([data-direction=\\"row\\"]){display:flex;justify-content:space-between;padding:16px 0}:host([is-collapsible]) slot{display:none!important}:host([is-active]) slot{display:block!important}:host([is-active]) svg{transform:rotate(-180deg)}setting-item{cursor:pointer;font-size:min(var(--font_size_3,14px),18px);line-height:min(var(--line_height_3,22px),24px)}svg{width:16px;height:16px;color:var(--icon_primary,currentColor);transition:transform .2s ease}h2{font:inherit;border:0;margin:0;padding:0;color:var(--text_primary,inherit)}";
       }
       update() {
         var h2 = this.shadowRoot && this.shadowRoot.querySelector("h2");
@@ -316,9 +310,15 @@ export function serializeSettingsUiSource(): string {
         if (!slot || typeof slot.assignedElements !== "function") return;
         var direction = this.getDirection() || "column";
         var collapsible = this.getCollapsible();
-        var existing = this.querySelectorAll ? this.querySelectorAll("setting-divider") : [];
-        for (var d = 0; d < existing.length; d++) {
-          if (typeof existing[d].remove === "function") existing[d].remove();
+        var direct = this.children || [];
+        var toRemove = [];
+        for (var d = 0; d < direct.length; d++) {
+          if (direct[d] && String(direct[d].tagName || "").toUpperCase() === "SETTING-DIVIDER") {
+            toRemove.push(direct[d]);
+          }
+        }
+        for (var r = 0; r < toRemove.length; r++) {
+          if (typeof toRemove[r].remove === "function") toRemove[r].remove();
         }
         var children = slot.assignedElements();
         var dividerDir = direction === "column" ? "row" : "column";
@@ -348,14 +348,7 @@ export function serializeSettingsUiSource(): string {
         return "<li><span><slot></slot></span>" + CHECK_SVG + "</li>";
       }
       getStyles() {
-        return ":host { display: block; }\\n" +
-          ":host([is-selected]) li { background-color: var(--overlay_active, rgba(0,153,255,0.14)); }\\n" +
-          ":host([is-selected]) svg { display: block; }\\n" +
-          "li { display: flex; justify-content: space-between; align-items: center; padding: 0 8px; color: var(--text_primary, inherit); font-size: 12px; line-height: 24px; border-radius: 4px; cursor: pointer; }\\n" +
-          "li:hover { background-color: var(--overlay_hover, rgba(127,127,127,0.12)); }\\n" +
-          "li:active { background-color: var(--overlay_pressed, rgba(127,127,127,0.2)); }\\n" +
-          "span { margin-right: 8px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }\\n" +
-          "svg { display: none; flex-shrink: 0; width: 12px; height: 12px; color: var(--icon_primary, currentColor); }";
+        return ":host{display:block}:host([is-selected]) li{background-color:var(--overlay_active,rgba(0,153,255,.14))}:host([is-selected]) svg{display:block}li{display:flex;justify-content:space-between;align-items:center;padding:0 8px;color:var(--text_primary,inherit);font-size:12px;line-height:24px;border-radius:4px;cursor:pointer}li:hover{background-color:var(--overlay_hover,rgba(127,127,127,.12))}li:active{background-color:var(--overlay_pressed,rgba(127,127,127,.2))}span{margin-right:8px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}svg{display:none;flex-shrink:0;width:12px;height:12px;color:var(--icon_primary,currentColor)}";
       }
     }
 
@@ -460,11 +453,7 @@ export function serializeSettingsUiSource(): string {
         return '<div class="menu-button"><input type="text" readonly placeholder="请选择">' + CHEVRON_DOWN_SVG + '</div><ul class="hidden"><slot></slot></ul>';
       }
       getStyles() {
-        return ":host { display: block; position: relative; min-width: 100px; color: var(--text_primary, inherit); font-size: 12px; }\\n" +
-          ".menu-button { display: flex; justify-content: space-between; align-items: center; height: 24px; padding: 0 8px; background-color: transparent; border: 1px solid var(--border_dark, rgba(127,127,127,0.35)); border-radius: 4px; cursor: pointer; }\\n" +
-          ".menu-button input { flex: 1; width: 0; margin-right: 6px; padding: 0; background: none; border: none; outline: none; color: var(--text_primary, inherit); cursor: pointer; overflow: hidden; text-overflow: ellipsis; }\\n" +
-          ".menu-button svg { width: 14px; height: 14px; flex-shrink: 0; color: var(--icon_primary, currentColor); }\\n" +
-          "ul { position: absolute; top: calc(100% + 4px); left: 0; right: 0; display: flex; flex-direction: column; gap: 2px; max-height: var(--q-contextmenu-max-height, 240px); margin: 0; padding: 4px; background-color: var(--blur_middle_standard, var(--bg_top_light, #ffffff)); border: 1px solid var(--border_secondary, rgba(127,127,127,0.25)); border-radius: 6px; box-shadow: var(--shadow_bg_middle_secondary, 0 6px 20px rgba(0,0,0,0.16)); backdrop-filter: blur(8px); list-style: none; overflow-y: auto; z-index: 999; }";
+        return ":host{display:block;position:relative;min-width:100px;color:var(--text_primary,inherit);font-size:12px}.menu-button{display:flex;justify-content:space-between;align-items:center;height:24px;padding:0 8px;background:0 0;border:1px solid var(--border_dark,rgba(127,127,127,.35));border-radius:4px;cursor:pointer}.menu-button input{flex:1;width:0;margin-right:6px;padding:0;background:0 0;border:0;outline:0;color:var(--text_primary,inherit);cursor:pointer;overflow:hidden;text-overflow:ellipsis}.menu-button svg{width:14px;height:14px;flex-shrink:0;color:var(--icon_primary,currentColor)}ul{position:absolute;top:calc(100% + 4px);left:0;right:0;display:flex;flex-direction:column;gap:2px;max-height:var(--q-contextmenu-max-height,240px);margin:0;padding:4px;background-color:var(--blur_middle_standard,var(--bg_top_light,#fff));border:1px solid var(--border_secondary,rgba(127,127,127,.25));border-radius:6px;box-shadow:var(--shadow_bg_middle_secondary,0 6px 20px rgba(0,0,0,.16));backdrop-filter:blur(8px);list-style:none;overflow-y:auto;z-index:999}";
       }
       update() {
         var input = this.shadowRoot && this.shadowRoot.querySelector("input");
@@ -478,10 +467,7 @@ export function serializeSettingsUiSource(): string {
         return "<span><slot></slot></span>";
       }
       getStyles() {
-        return ":host { display: inline-flex; align-items: center; width: 32px; height: 18px; padding: 3px; box-sizing: border-box; background-color: var(--fill_standard_primary, rgba(127,127,127,0.35)); border-radius: 14px; cursor: pointer; transition: background-color .2s cubic-bezier(.38, 0, .24, 1); }\\n" +
-          ":host([is-active]), :host(.is-active) { background-color: var(--brand_standard, #0099ff); }\\n" +
-          ":host([is-active]) span, :host(.is-active) span { transform: translateX(14px); }\\n" +
-          "span { display: block; width: 12px; height: 12px; background: var(--icon_white, #ffffff); border-radius: 6px; box-shadow: 0 2px 4px rgba(0,0,0,0.12); transition: transform .2s cubic-bezier(.38, 0, .24, 1); }";
+        return ":host{display:inline-flex;align-items:center;width:32px;height:18px;padding:3px;box-sizing:border-box;background-color:var(--fill_standard_primary,rgba(127,127,127,.35));border-radius:14px;cursor:pointer;transition:background-color .2s cubic-bezier(.38,0,.24,1)}:host([is-active]),:host(.is-active){background-color:var(--brand_standard,#09f)}:host([is-active]) span,:host(.is-active) span{transform:translateX(14px)}span{display:block;width:12px;height:12px;background:var(--icon_white,#fff);border-radius:6px;box-shadow:0 2px 4px rgba(0,0,0,.12);transition:transform .2s cubic-bezier(.38,0,.24,1)}";
       }
     }
 
@@ -490,13 +476,7 @@ export function serializeSettingsUiSource(): string {
         return "<button type=\\"button\\"><slot></slot></button>";
       }
       getStyles() {
-        return ":host { display: inline-block; position: relative; vertical-align: middle; }\\n" +
-          "button { display: inline-flex; align-items: center; justify-content: center; gap: 4px; background-color: var(--brand_standard, #0099ff); color: var(--on_brand_primary, #ffffff); border: 1px solid var(--brand_standard, #0099ff); border-radius: 5px; outline: none; font-size: 12px; line-height: 16px; min-width: 60px; margin: 0; padding: 5px 10px; cursor: pointer; transition: background-color .15s ease, border-color .15s ease; }\\n" +
-          "button:hover { background-color: var(--nt_brand_standard_2_overlay_hover_brand_2_mix, #1aa3ff); }\\n" +
-          "button:active { background-color: var(--nt_brand_standard_2_overlay_pressed_brand_2_mix, #0080d6); }\\n" +
-          ":host([data-type=\\"secondary\\"]) button { background-color: transparent; color: var(--text_primary, inherit); border-color: var(--border_dark, var(--fill_standard_primary, rgba(127,127,127,0.35))); }\\n" +
-          ":host([data-type=\\"secondary\\"]) button:hover { background-color: var(--overlay_hover, rgba(127,127,127,0.12)); }\\n" +
-          ":host([data-type=\\"secondary\\"]) button:active { background-color: var(--overlay_pressed, rgba(127,127,127,0.2)); }";
+        return ":host{display:inline-block;position:relative;vertical-align:middle}button{display:inline-flex;align-items:center;justify-content:center;gap:4px;background-color:var(--brand_standard,#09f);color:var(--on_brand_primary,#fff);border:1px solid var(--brand_standard,#09f);border-radius:5px;outline:0;font-size:12px;line-height:16px;min-width:60px;margin:0;padding:5px 10px;cursor:pointer;transition:background-color .15s,border-color .15s}button:hover{background-color:var(--nt_brand_standard_2_overlay_hover_brand_2_mix,#1aa3ff)}button:active{background-color:var(--nt_brand_standard_2_overlay_pressed_brand_2_mix,#0080d6)}:host([data-type=\\"secondary\\"]) button{background:0 0;color:var(--text_primary,inherit);border-color:var(--border_dark,var(--fill_standard_primary,rgba(127,127,127,.35)))}:host([data-type=\\"secondary\\"]) button:hover{background-color:var(--overlay_hover,rgba(127,127,127,.12))}:host([data-type=\\"secondary\\"]) button:active{background-color:var(--overlay_pressed,rgba(127,127,127,.2))}";
       }
     }
 
@@ -505,8 +485,7 @@ export function serializeSettingsUiSource(): string {
         return "<slot></slot>";
       }
       getStyles() {
-        return ":host { display: -webkit-box; word-break: break-word; text-overflow: ellipsis; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; color: var(--text_primary, inherit); }\\n" +
-          ":host([data-type=\\"secondary\\"]) { color: var(--text_secondary, rgba(127,127,127,0.88)); font-size: min(var(--font_size_2, 12px), 14px); line-height: min(var(--line_height_2, 18px), 20px); margin-top: 2px; }";
+        return ":host{display:-webkit-box;word-break:break-word;text-overflow:ellipsis;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;color:var(--text_primary,inherit)}:host([data-type=\\"secondary\\"]){color:var(--text_secondary,rgba(127,127,127,.88));font-size:min(var(--font_size_2,12px),14px);line-height:min(var(--line_height_2,18px),20px);margin-top:2px}";
       }
     }
 
@@ -552,7 +531,7 @@ export function serializeSettingsUiSource(): string {
         return "<slot></slot>";
       }
       getStyles() {
-        return ":host { color: var(--text_link, #0088ee); cursor: pointer; text-decoration: none; }\\n:host(:hover) { text-decoration: underline; }";
+        return ":host{color:var(--text_link,#08e);cursor:pointer;text-decoration:none}:host(:hover){text-decoration:underline}";
       }
       update() {
         if (!this.textContent) {
@@ -564,11 +543,22 @@ export function serializeSettingsUiSource(): string {
     class SettingModal extends Y7ntSettingBase {
       constructor() {
         super();
+        this._prevFocus = null;
+        this._wasActive = false;
         this._toggleActive = () => {
           this.setActive(!this.getActive());
         };
+        this._onKeyDown = (event) => {
+          if (event && event.key === "Escape" && this.getActive()) {
+            if (typeof event.stopPropagation === "function") event.stopPropagation();
+            if (typeof event.preventDefault === "function") event.preventDefault();
+            this.setActive(false);
+          }
+        };
       }
       connectedCallback() {
+        this.setAttribute("role", "dialog");
+        this.setAttribute("aria-modal", "true");
         var closeBtn = this.shadowRoot && this.shadowRoot.querySelector(".close");
         var backdrop = this.shadowRoot && this.shadowRoot.querySelector(".modal");
         if (closeBtn) {
@@ -579,6 +569,10 @@ export function serializeSettingsUiSource(): string {
           backdrop.removeEventListener("click", this._toggleActive);
           backdrop.addEventListener("click", this._toggleActive);
         }
+        if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+          document.removeEventListener("keydown", this._onKeyDown);
+          document.addEventListener("keydown", this._onKeyDown);
+        }
         this.update();
       }
       disconnectedCallback() {
@@ -586,27 +580,38 @@ export function serializeSettingsUiSource(): string {
         var backdrop = this.shadowRoot && this.shadowRoot.querySelector(".modal");
         if (closeBtn) closeBtn.removeEventListener("click", this._toggleActive);
         if (backdrop) backdrop.removeEventListener("click", this._toggleActive);
+        if (typeof document !== "undefined" && typeof document.removeEventListener === "function") {
+          document.removeEventListener("keydown", this._onKeyDown);
+        }
       }
       getTemplate() {
-        return '<div class="modal"></div><div class="main"><div class="header"><div class="title"></div><span class="close" role="button" aria-label="Close">' +
+        return '<div class="modal"></div><div class="main"><div class="header"><div class="title"></div><span class="close" role="button" tabindex="0" aria-label="Close">' +
           CLOSE_SVG +
           '</span></div><div class="body"><slot></slot></div></div>';
       }
       getStyles() {
-        return ":host { display: none; }\\n" +
-          ":host([is-active]) { display: flex; justify-content: center; align-items: center; position: fixed; inset: 0; z-index: 5000; }\\n" +
-          ".modal { position: fixed; inset: 0; background-color: rgba(0,0,0,0.48); }\\n" +
-          ".main { position: relative; display: flex; flex-direction: column; width: min(460px, 90vw); max-height: 85vh; background-color: var(--bg_top_light, #ffffff); color: var(--text_primary, #1f1f1f); border: 1px solid var(--border_secondary, rgba(127,127,127,0.22)); border-radius: 10px; box-shadow: var(--shadow_bg_middle_primary, 0 12px 36px rgba(0,0,0,0.24)); overflow: hidden; z-index: 1; }\\n" +
-          ".header { position: relative; flex-shrink: 0; height: 36px; display: flex; align-items: center; justify-content: center; background-color: var(--bg_bottom_standard, rgba(127,127,127,0.06)); border-bottom: 1px solid var(--border_secondary, rgba(127,127,127,0.16)); }\\n" +
-          ".title { font-size: 13px; font-weight: 600; }\\n" +
-          ".close { position: absolute; right: 10px; top: 50%; width: 18px; height: 18px; display: inline-flex; align-items: center; justify-content: center; color: var(--icon_primary, currentColor); transform: translateY(-50%); cursor: pointer; border-radius: 4px; }\\n" +
-          ".close:hover { background-color: var(--overlay_hover, rgba(127,127,127,0.14)); }\\n" +
-          ".close svg { width: 14px; height: 14px; }\\n" +
-          ".body { flex: 1; padding: 16px 20px; overflow-y: auto; }";
+        return ":host{display:none}:host([is-active]){display:flex;justify-content:center;align-items:center;position:fixed;inset:0;z-index:5000}.modal{position:fixed;inset:0;background-color:rgba(0,0,0,.48)}.main{position:relative;display:flex;flex-direction:column;width:min(460px,90vw);max-height:85vh;background-color:var(--bg_top_light,#fff);color:var(--text_primary,#1f1f1f);border:1px solid var(--border_secondary,rgba(127,127,127,.22));border-radius:10px;box-shadow:var(--shadow_bg_middle_primary,0 12px 36px rgba(0,0,0,.24));overflow:hidden;z-index:1}.header{position:relative;flex-shrink:0;height:36px;display:flex;align-items:center;justify-content:center;background-color:var(--bg_bottom_standard,rgba(127,127,127,.06));border-bottom:1px solid var(--border_secondary,rgba(127,127,127,.16))}.title{font-size:13px;font-weight:600}.close{position:absolute;right:10px;top:50%;width:18px;height:18px;display:inline-flex;align-items:center;justify-content:center;color:var(--icon_primary,currentColor);transform:translateY(-50%);cursor:pointer;border-radius:4px}.close:hover{background-color:var(--overlay_hover,rgba(127,127,127,.14))}.close svg{width:14px;height:14px}.body{flex:1;padding:16px 20px;overflow-y:auto}";
       }
       update() {
+        var titleText = this.getTitle() || "";
         var titleEl = this.shadowRoot && this.shadowRoot.querySelector(".title");
-        if (titleEl) titleEl.textContent = this.getTitle() || "";
+        if (titleEl) titleEl.textContent = titleText;
+        if (titleText) this.setAttribute("aria-label", titleText);
+        var isActive = this.getActive();
+        if (isActive && !this._wasActive) {
+          this._prevFocus = (typeof document !== "undefined" && document.activeElement) || null;
+          var closeBtn = this.shadowRoot && this.shadowRoot.querySelector(".close");
+          if (closeBtn && typeof closeBtn.focus === "function") {
+            closeBtn.focus();
+          }
+        } else if (!isActive && this._wasActive) {
+          var prev = this._prevFocus;
+          this._prevFocus = null;
+          if (prev && typeof prev.focus === "function") {
+            prev.focus();
+          }
+        }
+        this._wasActive = isActive;
       }
     }
 
@@ -984,6 +989,108 @@ export function serializeSettingsUiSource(): string {
     return [];
   }
 
+  function normalizeSafeHttpUrl(raw) {
+    var s = "";
+    if (typeof raw === "string") s = raw.trim();
+    else if (raw && typeof raw === "object") {
+      if (typeof raw.url === "string") s = raw.url.trim();
+      else if (typeof raw.repo === "string") s = raw.repo.trim();
+    }
+    if (!s) return "";
+    if (/^https?:\\/\\//i.test(s)) return s;
+    if (/^[a-zA-Z0-9_.-]+\\/[a-zA-Z0-9_.-]+$/.test(s)) return "https://github.com/" + s;
+    return "";
+  }
+
+  function normalizeThumbUrl(raw) {
+    if (typeof raw !== "string") return "";
+    var s = raw.trim();
+    if (!s) return "";
+    if (/^(?:local|y7nt|file|https?):\\/\\//i.test(s) || /^data:image\\//i.test(s)) return s;
+    return "";
+  }
+
+  function formatAuthorsText(raw) {
+    if (typeof raw === "string") return raw.trim();
+    if (!Array.isArray(raw)) return "";
+    var names = [];
+    for (var i = 0; i < raw.length; i++) {
+      var item = raw[i];
+      if (typeof item === "string" && item.trim()) names.push(item.trim());
+      else if (item && typeof item === "object" && typeof item.name === "string" && item.name.trim()) {
+        names.push(item.name.trim());
+      }
+    }
+    return names.join(", ");
+  }
+
+  function stripSensitiveKeys(val) {
+    var blocked = /(?:token|secret|password|cookie|authorization|uin|uid|account|qqnum|selfid)/i;
+    if (val === null || val === undefined || typeof val !== "object") return val;
+    if (Array.isArray(val)) return val.map(stripSensitiveKeys);
+    var out = {};
+    var keys = Object.keys(val);
+    for (var i = 0; i < keys.length; i++) {
+      var k = keys[i];
+      if (blocked.test(k)) continue;
+      out[k] = stripSensitiveKeys(val[k]);
+    }
+    return out;
+  }
+
+  function buildSanitizedDiagnostics(store) {
+    var state = store.state || {};
+    var cfg = state.config && typeof state.config === "object" ? state.config : {};
+    var perf = store.perf && typeof store.perf === "object" ? store.perf : {};
+    var perfMap = {};
+    var arr = extractPerfPlugins(perf);
+    for (var i = 0; i < arr.length; i++) {
+      if (arr[i] && arr[i].slug) perfMap[arr[i].slug] = arr[i];
+    }
+    var plugins = (Array.isArray(store.plugins) ? store.plugins : []).map(function (p) {
+      var lat = perfMap[p.slug] || null;
+      return {
+        slug: p.slug,
+        name: p.name || p.slug,
+        version: p.version || "0.0.0",
+        type: p.type || "unknown",
+        disabled: Boolean(p.disabled),
+        pendingDelete: Boolean(p.pendingDelete),
+        incompatible: Boolean(p.incompatible),
+        calls: lat ? (lat.calls !== undefined ? lat.calls : (lat.count || 0)) : 0,
+        avgMs: lat ? (lat.avgMs !== undefined ? lat.avgMs : lat.meanMs) : null,
+        maxMs: lat ? (lat.maxMs !== undefined ? lat.maxMs : lat.peakMs) : null,
+        slowCalls: lat && typeof lat.slowCalls === "number" ? lat.slowCalls : 0,
+        throttled: Boolean(lat && (lat.throttled || lat.isolated)),
+      };
+    });
+    var v = state.versions || {};
+    var lag = perf.eventLoopLag || perf.eventLoop || null;
+    var payload = {
+      exportedAt: new Date().toISOString(),
+      y7ntVersion: state.y7ntVersion || Y7NT_VERSION,
+      mode: state.mode || "gui",
+      securityProfile: state.securityProfile !== undefined ? state.securityProfile : (cfg.securityProfile || "safe"),
+      versions: {
+        electron: v.electron || null,
+        chrome: v.chrome || null,
+        node: v.node || null,
+      },
+      preloadBundleBytes: typeof perf.preloadBundleBytes === "number" ? perf.preloadBundleBytes : (typeof perf.preloadSizeBytes === "number" ? perf.preloadSizeBytes : null),
+      settingsUiLazy: perf.settingsUiLazy !== undefined ? Boolean(perf.settingsUiLazy) : Boolean(__bootMeta && __bootMeta.settingsUiLazy),
+      settingsUiBytes: typeof perf.settingsUiBytes === "number" ? perf.settingsUiBytes : null,
+      eventLoopLag: lag ? {
+        p50: lag.p50 !== undefined ? lag.p50 : lag.p50Ms,
+        p95: lag.p95 !== undefined ? lag.p95 : lag.p95Ms,
+        max: lag.max !== undefined ? lag.max : lag.maxMs,
+      } : null,
+      routerActive: Boolean(state.routerUrl),
+      milkyLoaded: Boolean(state.milkyLoaded),
+      plugins: plugins,
+    };
+    return JSON.stringify(stripSensitiveKeys(payload), null, 2);
+  }
+
   function copyTextToClipboard(text) {
     if (
       typeof __root.navigator === "object" &&
@@ -1194,6 +1301,16 @@ export function serializeSettingsUiSource(): string {
       }
     }
 
+    function copyDiagnostics() {
+      var json = buildSanitizedDiagnostics(store);
+      copyTextToClipboard(json).then(function (ok) {
+        showNotice(
+          ok ? "已复制脱敏诊断信息（已移除 Token 与账号信息）" : "复制诊断信息失败，请检查剪贴板权限",
+          ok ? "info" : "danger",
+        );
+      });
+    }
+
     function syncBanners(restartBanner, noticeBanner) {
       if (store.restartMsg) {
         restartBanner.text.textContent = store.restartMsg;
@@ -1222,6 +1339,8 @@ export function serializeSettingsUiSource(): string {
       installFromFile: installFromFile,
       deletePlugin: deletePlugin,
       copyRouterToken: copyRouterToken,
+      copyDiagnostics: copyDiagnostics,
+      showNotice: showNotice,
       openPath: openPath,
       syncBanners: syncBanners,
     };
@@ -1426,14 +1545,17 @@ export function serializeSettingsUiSource(): string {
     var openPlugins = makeBtn("y7nt-btn", FOLDER_SVG, "插件目录");
     var openData = makeBtn("y7nt-btn", FOLDER_SVG, "数据目录");
     var openLog = makeBtn("y7nt-btn", LOG_SVG, "启动日志");
+    var exportDiag = makeBtn("y7nt-btn", COPY_SVG, "复制诊断信息");
     var refresh = makeBtn("y7nt-btn", REFRESH_SVG, "刷新");
     openPlugins.btn.addEventListener("click", function () { ctrl.openPath("plugins"); });
     openData.btn.addEventListener("click", function () { ctrl.openPath("data"); });
     openLog.btn.addEventListener("click", function () { ctrl.openPath("bootLog"); });
+    exportDiag.btn.addEventListener("click", function () { ctrl.copyDiagnostics(); });
     refresh.btn.addEventListener("click", function () { void ctrl.refreshState(); });
     leftActions.appendChild(openPlugins.btn);
     leftActions.appendChild(openData.btn);
     leftActions.appendChild(openLog.btn);
+    leftActions.appendChild(exportDiag.btn);
     actionsStrip.appendChild(leftActions);
     actionsStrip.appendChild(refresh.btn);
     root.appendChild(actionsStrip);
@@ -1597,9 +1719,11 @@ export function serializeSettingsUiSource(): string {
     var filterMode = "all";
     var searchQuery = "";
     var pendingDeletePlugin = null;
+    var lastListSig = "";
 
-    // 1. Header Bar with live stats + primary Install CTA
-    var header = el("div", "y7nt-plugins-header");
+    // 1. Header Bar with live stats + primary Install CTA (also drag-and-drop install zone)
+    var header = el("div", "y7nt-plugins-header y7nt-dropzone");
+    header.setAttribute("data-dropzone", "plugins");
     var headerMain = el("div", "y7nt-plugins-header-main");
     headerMain.appendChild(el("div", "y7nt-hero-title", "插件管理"));
     var statStrip = el("div", "y7nt-stat-strip");
@@ -1626,7 +1750,7 @@ export function serializeSettingsUiSource(): string {
     fileInput.accept = ".zip,.json";
     fileInput.style.display = "none";
     headerCta.appendChild(installBtnObj.btn);
-    headerCta.appendChild(el("span", "y7nt-plugins-hint", "支持 .zip / manifest.json"));
+    headerCta.appendChild(el("span", "y7nt-plugins-hint", "支持 .zip / manifest.json · 可拖拽至此"));
     headerCta.appendChild(fileInput);
 
     header.appendChild(headerMain);
@@ -1735,6 +1859,73 @@ export function serializeSettingsUiSource(): string {
       ctrl.installFromFile(file);
     });
 
+    // Drag-and-drop .zip / manifest.json install zone
+    var setDragOver = function (active) {
+      header.classList.toggle("is-dragover", Boolean(active));
+    };
+    header.addEventListener("dragover", function (ev) {
+      if (ev && typeof ev.preventDefault === "function") ev.preventDefault();
+      if (ev && ev.dataTransfer) ev.dataTransfer.dropEffect = "copy";
+      setDragOver(true);
+    });
+    header.addEventListener("dragleave", function () {
+      setDragOver(false);
+    });
+    header.addEventListener("drop", function (ev) {
+      if (ev && typeof ev.preventDefault === "function") ev.preventDefault();
+      setDragOver(false);
+      var files = ev && ev.dataTransfer && ev.dataTransfer.files;
+      var file = files && files[0];
+      if (!file) return;
+      var fname = String(file.name || "").toLowerCase();
+      if (fname && !fname.endsWith(".zip") && fname !== "manifest.json" && !fname.endsWith("/manifest.json") && !fname.endsWith("\\manifest.json")) {
+        ctrl.showNotice("仅支持拖入 .zip 插件包或 manifest.json", "danger");
+        return;
+      }
+      ctrl.installFromFile(file);
+    });
+
+    // Keyboard shortcuts: '/' focuses search in 插件管理; 'Esc' closes modal or clears search
+    if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+      if (__root.__y7ntPluginsKeyHandler && typeof document.removeEventListener === "function") {
+        document.removeEventListener("keydown", __root.__y7ntPluginsKeyHandler);
+      }
+      var onPluginsKeyDown = function (ev) {
+        if (!ev) return;
+        if (mountedTabs.activeSlug !== "y7nt-plugins") return;
+        if (ev.key === "Escape") {
+          if (deleteModal.hasAttribute("is-active")) {
+            pendingDeletePlugin = null;
+            safeToggleAttr(deleteModal, "is-active", false);
+            return;
+          }
+          var focused = (typeof document !== "undefined" && document.activeElement) || ev.target;
+          if (focused === searchInput) {
+            if (searchInput.value) {
+              searchInput.value = "";
+              searchQuery = "";
+              searchClear.classList.remove("is-visible");
+              renderList();
+            } else if (typeof searchInput.blur === "function") {
+              searchInput.blur();
+            }
+          }
+          return;
+        }
+        if (ev.key === "/" && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+          var tgt = ev.target || (typeof document !== "undefined" ? document.activeElement : null);
+          var tag = tgt && tgt.tagName ? String(tgt.tagName).toUpperCase() : "";
+          if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || (tgt && tgt.isContentEditable)) {
+            return;
+          }
+          if (typeof ev.preventDefault === "function") ev.preventDefault();
+          if (typeof searchInput.focus === "function") searchInput.focus();
+        }
+      };
+      __root.__y7ntPluginsKeyHandler = onPluginsKeyDown;
+      document.addEventListener("keydown", onPluginsKeyDown);
+    }
+
     function onSearchChange() {
       searchQuery = String(searchInput.value || "");
       searchClear.classList.toggle("is-visible", searchQuery.trim().length > 0);
@@ -1826,7 +2017,28 @@ export function serializeSettingsUiSource(): string {
       return map;
     }
 
-    function renderList() {
+    function computeListSignature(plugins, latMap, q) {
+      var parts = [filterMode, q];
+      ctrl.store.pendingRestartSlugs.forEach(function (slug) {
+        parts.push("pr:" + slug);
+      });
+      for (var i = 0; i < plugins.length; i++) {
+        var p = plugins[i];
+        if (!p) continue;
+        var lat = latMap[p.slug];
+        parts.push(
+          p.slug + "|" + (p.name || "") + "|" + (p.version || "") + "|" + (p.type || "") + "|" +
+          (p.description || "") + "|" + (p.disabled ? 1 : 0) + "|" + (p.pendingDelete ? 1 : 0) + "|" +
+          (p.incompatible ? 1 : 0) + "|" + (p.replacedByShim ? 1 : 0) + "|" + (p.virtual ? 1 : 0) + "|" +
+          formatAuthorsText(p.authors) + "|" + normalizeSafeHttpUrl(p.repository) + "|" +
+          (Array.isArray(p.dependencies) ? p.dependencies.join(",") : "") + "|" + (p.thumb || "") + "|" +
+          (lat ? (lat.calls || lat.count || 0) + ":" + (lat.avgMs ?? lat.meanMs ?? "") + ":" + (lat.slowCalls || 0) + ":" + (lat.throttled || lat.isolated ? 1 : 0) : ""),
+        );
+      }
+      return parts.join("\\x1f");
+    }
+
+    function renderList(force) {
       var plugins = ctrl.store.plugins;
       var counts = computeCounts(plugins);
       statInstalled.num.textContent = String(counts.all);
@@ -1841,9 +2053,13 @@ export function serializeSettingsUiSource(): string {
         filterButtons[fk].count.textContent = String(counts[fk]);
       }
 
-      listEl.textContent = "";
       var q = searchQuery.trim().toLowerCase();
       var latMap = buildLatencyMap();
+      var sig = computeListSignature(plugins, latMap, q);
+      if (!force && sig === lastListSig) return;
+      lastListSig = sig;
+
+      listEl.textContent = "";
       var matched = [];
       for (var i = 0; i < plugins.length; i++) {
         if (matchesPlugin(plugins[i], filterMode, q)) {
@@ -1898,7 +2114,16 @@ export function serializeSettingsUiSource(): string {
           if (p.incompatible) card.classList.add("y7nt-plugin-incompatible");
 
           var tile = el("div", "y7nt-plugin-tile " + hashTileClass(p.slug, p.replacedByShim));
-          if (p.replacedByShim) {
+          var thumbSrc = normalizeThumbUrl(p.thumb);
+          if (thumbSrc && !p.replacedByShim) {
+            var thumbImg = el("img");
+            thumbImg.setAttribute("src", thumbSrc);
+            thumbImg.setAttribute("alt", "");
+            thumbImg.addEventListener("error", function () {
+              tile.textContent = getMonogram(p.name, p.slug);
+            });
+            tile.appendChild(thumbImg);
+          } else if (p.replacedByShim) {
             tile.innerHTML = SHIELD_SVG;
           } else {
             tile.textContent = getMonogram(p.name, p.slug);
@@ -1924,17 +2149,60 @@ export function serializeSettingsUiSource(): string {
           if (lat) {
             var avg = lat.avgMs !== undefined ? lat.avgMs : lat.meanMs;
             var throttled = Boolean(lat.throttled || lat.isolated);
+            var slowCalls = typeof lat.slowCalls === "number" ? lat.slowCalls : 0;
             head.appendChild(el(
               "span",
               "y7nt-badge y7nt-chip-latency " + (throttled ? "y7nt-badge-danger" : ""),
               formatMs(avg) + " ms",
             ));
+            if (!throttled && slowCalls > 0) {
+              var slowBadge = el(
+                "span",
+                "y7nt-badge y7nt-badge-warn y7nt-chip-slow",
+                "慢调用 " + slowCalls + "/5",
+              );
+              slowBadge.setAttribute("title", "已触发 " + slowCalls + " 次慢调用警告，连续 5 次将自动熔断");
+              head.appendChild(slowBadge);
+            }
           }
           main.appendChild(head);
           if (p.description) {
             main.appendChild(el("div", "y7nt-plugin-desc", p.description));
           }
-          main.appendChild(el("div", "y7nt-plugin-meta", "slug: " + p.slug));
+          var metaLine = el("div", "y7nt-plugin-meta");
+          metaLine.appendChild(el("span", "", "slug: " + p.slug));
+          var authorsStr = formatAuthorsText(p.authors);
+          if (authorsStr) {
+            metaLine.appendChild(el("span", "", "· 作者: " + authorsStr));
+          }
+          var repoUrl = normalizeSafeHttpUrl(p.repository);
+          if (repoUrl) {
+            var repoLink = el("a", "y7nt-repo-link", "仓库");
+            repoLink.setAttribute("href", repoUrl);
+            repoLink.setAttribute("target", "_blank");
+            repoLink.setAttribute("rel", "noopener noreferrer");
+            repoLink.setAttribute("title", repoUrl);
+            repoLink.addEventListener("click", function (ev) {
+              if (ev && typeof ev.preventDefault === "function") ev.preventDefault();
+              var ll = __root.LiteLoader;
+              if (ll && ll.api && typeof ll.api.openExternal === "function") {
+                ll.api.openExternal(repoUrl);
+              }
+            });
+            metaLine.appendChild(el("span", "", "·"));
+            metaLine.appendChild(repoLink);
+          }
+          main.appendChild(metaLine);
+          if (Array.isArray(p.dependencies) && p.dependencies.length > 0) {
+            var depsRow = el("div", "y7nt-plugin-deps");
+            depsRow.appendChild(el("span", "y7nt-meta-key", "依赖:"));
+            for (var di = 0; di < p.dependencies.length; di++) {
+              if (typeof p.dependencies[di] === "string" && p.dependencies[di].trim()) {
+                depsRow.appendChild(el("span", "y7nt-chip-dep", p.dependencies[di].trim()));
+              }
+            }
+            main.appendChild(depsRow);
+          }
 
           var actions = el("div", "y7nt-plugin-actions");
           var sw = el("setting-switch");
@@ -2125,7 +2393,11 @@ export function serializeSettingsUiSource(): string {
     var thumbUrl = entry.thumb || "";
     createNavItem(entry.slug, entry.name || entry.slug, thumbUrl ? "" : DEFAULT_PLUGIN_SVG, thumbUrl, view);
     try {
-      void entry.module.onSettingWindowCreated(view);
+      Promise.resolve(entry.module.onSettingWindowCreated(view)).catch(function (asyncErr) {
+        if (typeof console !== "undefined" && console.error) {
+          console.error("[Y7NT renderer] async onSettingWindowCreated failed:", entry.slug, asyncErr);
+        }
+      });
       return true;
     } catch (err) {
       if (typeof console !== "undefined" && console.error) {
@@ -2350,5 +2622,6 @@ export function serializeSettingsUiSource(): string {
       rendererRegistry.register(__pendingBeforeMount[__pi]);
     } catch (_pe) {}
   }
-})();`;
+})();`);
+  return _cachedSettingsUiSource;
 }

@@ -1387,3 +1387,166 @@ describe("native/raw-protocol", () => {
     assert.equal(listener.onSendSSOReply, origSsoReply);
   });
 });
+
+describe("native/wave2-hardening", () => {
+  it("wires offLine/close to post-login teardown, handles same-UIN re-login, and retries rejected init()", async () => {
+    const {
+      createNativeKernelHost,
+      resetNativeRelayForTests,
+      wrapWrapperExports,
+    } = nativeMod;
+    resetNativeRelayForTests();
+
+    const msgSvc = createCountingService("Msg");
+    let initCalls = 0;
+    const rawSession = {
+      getMsgService: () => msgSvc,
+      init() {
+        initCalls++;
+        if (initCalls === 1) return Promise.reject(new Error("transient init failure"));
+        return Promise.resolve({ result: 0 });
+      },
+      onLine() {},
+      offLine() {},
+      close() {},
+    };
+
+    const host = createNativeKernelHost();
+    const wrappedSession = host.attachSession(rawSession);
+
+    // Rejected init must NOT be cached forever
+    await assert.rejects(() => wrappedSession.proxy.init({ selfUin: "10001" }), /transient/);
+    const secondInit = await wrappedSession.proxy.init({ selfUin: "10001" });
+    assert.deepEqual(secondInit, { result: 0 });
+    assert.equal(initCalls, 2);
+
+    // Simulate login + post-login subscription
+    host.lifecycle.onLogin({ uin: "10001", session: wrappedSession.proxy });
+    host.hub.subscribe("Msg", "onRecvMsg", () => {});
+    assert.equal(host.hub.getSubscriberCount("Msg"), 1);
+
+    // Native offLine() must tear down post-login hub slots
+    rawSession.offLine();
+    assert.equal(host.hub.getSubscriberCount("Msg"), 0);
+    assert.equal(host.lifecycle.state, "logged-out");
+
+    // Same-UIN re-login on a new session triggers teardown
+    const logoutReasons = [];
+    host.lifecycle.onLifecycle("onLogout", (info) => logoutReasons.push(info.reason));
+    host.lifecycle.onLogin({ uin: "10001", session: wrappedSession.proxy });
+    const rawSession2 = { getMsgService: () => msgSvc, offLine() {}, close() {} };
+    host.lifecycle.onLogin({ uin: "10001", session: rawSession2 });
+    assert.ok(logoutReasons.includes("re-login"));
+
+    // HMR wrapWrapperExports rebinds onEngine callback on cached wrapper proxy
+    const rawEngine = { id: "e1" };
+    const rawExports = { NodeIQQNTWrapperEngine: { get: () => rawEngine } };
+    const calls1 = [];
+    const calls2 = [];
+    const w1 = wrapWrapperExports(rawExports, { relay: host.relay, onEngine: () => calls1.push(1) });
+    const w2 = wrapWrapperExports(rawExports, { relay: host.relay, onEngine: () => calls2.push(1) });
+    assert.equal(w1, w2);
+    w2.NodeIQQNTWrapperEngine.get();
+    assert.equal(calls1.length, 0);
+    assert.equal(calls2.length, 1);
+
+    host.dispose();
+  });
+
+  it("supports prototype methods in subscribeService and cleans up zombie subscriber when addKernel*Listener throws", () => {
+    const { NativeMulticastHub } = nativeMod;
+    const msgSvc = createCountingService("Msg");
+    const hub = new NativeMulticastHub({
+      serviceResolver: (n) => (n === "MsgService" ? msgSvc : undefined),
+    });
+
+    class Listener {
+      constructor() {
+        this.seen = [];
+      }
+      onRecvMsg(msg) {
+        this.seen.push(msg);
+      }
+    }
+    const inst = new Listener();
+    const off = hub.subscribeService("Msg", inst);
+    msgSvc.emit("onRecvMsg", "proto-ok");
+    assert.deepEqual(inst.seen, ["proto-ok"]);
+    off();
+    assert.equal(hub.getSubscriberCount("Msg"), 0);
+
+    // Throwing addKernel*Listener must NOT leave zombie subscriber
+    const badSvc = {
+      addKernelGroupListener() {
+        throw new Error("native attach failed");
+      },
+      removeKernelGroupListener() {},
+    };
+    hub.attachService("Group", badSvc);
+    assert.throws(() => hub.subscribe("Group", "onGroupNotifiesUpdated", () => {}), /native attach failed/);
+    assert.equal(hub.getSubscriberCount("Group"), 0);
+    hub.dispose();
+  });
+
+  it("chains dlopen wrapExports and isolates per-listener onError", () => {
+    const { installDlopenHook, resetNativeRelayForTests } = nativeMod;
+    resetNativeRelayForTests();
+    const fakeProc = {
+      dlopen(mod) {
+        mod.exports = { base: true };
+      },
+    };
+    const errsA = [];
+    const errsB = [];
+    const offA = installDlopenHook({
+      target: fakeProc,
+      onError: (e) => errsA.push(e.message),
+      wrapExports: (exp) => ({ ...exp, stepA: true }),
+      onWrapperLoaded: () => {
+        throw new Error("err-A");
+      },
+    });
+    const offB = installDlopenHook({
+      target: fakeProc,
+      onError: (e) => errsB.push(e.message),
+      wrapExports: (exp) => ({ ...exp, stepB: true }),
+      onWrapperLoaded: () => {
+        throw new Error("err-B");
+      },
+    });
+
+    const mod = {};
+    fakeProc.dlopen(mod, "wrapper.node");
+    assert.equal(mod.exports.stepA, true);
+    assert.equal(mod.exports.stepB, true);
+    assert.deepEqual(errsA, ["err-A"]);
+    assert.deepEqual(errsB, ["err-B"]);
+    offA();
+    offB();
+  });
+
+  it("persists empty state on isolate.clear() and flushes dirty state on disposeAccount()", async () => {
+    const { AccountIsolateManager } = nativeMod;
+    const dir = mkdtempSync(join(tmpdir(), "y7nt-iso-hard-"));
+    try {
+      const mgr = new AccountIsolateManager({ accountsDir: dir, autoPersist: false });
+      const store = mgr.getIsolate("10001");
+      store.set("k", "v1");
+      mgr.disposeAccount("10001");
+
+      // Reopen and verify dirty write was flushed on disposeAccount()
+      const mgr2 = new AccountIsolateManager({ accountsDir: dir, autoPersist: true });
+      const reopened = mgr2.getIsolate("10001");
+      assert.equal(reopened.get("k"), "v1");
+
+      // clear() without removeFiles persists empty JSON so stale keys do not resurrect
+      reopened.clear();
+      mgr2.disposeAll();
+      const mgr3 = new AccountIsolateManager({ accountsDir: dir, autoPersist: true });
+      assert.equal(mgr3.getIsolate("10001").get("k"), undefined);
+      mgr3.disposeAll();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

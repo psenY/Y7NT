@@ -313,6 +313,8 @@ export function createWindowTracker(): WindowTracker {
       if (trackedWindowObjects.has(win)) {
         return existing.snapshot;
       }
+      // Dead entry with reused winId: remove stale byWebContentsId mapping & listeners.
+      removeEntry(winId, true);
     }
 
     const wc = win.webContents;
@@ -426,12 +428,34 @@ export function createWindowTracker(): WindowTracker {
     getWindowsByDetailedRole,
     getPrimaryWindow,
     getById: (windowId) => {
-      pruneDestroyed();
-      return byWindowId.get(windowId)?.snapshot;
+      const entry = byWindowId.get(windowId);
+      if (!entry) return undefined;
+      let dead = false;
+      try {
+        dead = entry.snapshot.isDestroyed();
+      } catch {
+        dead = true;
+      }
+      if (dead) {
+        removeEntry(windowId, true);
+        return undefined;
+      }
+      return entry.snapshot;
     },
     getByWebContentsId: (webContentsId) => {
-      pruneDestroyed();
-      return byWebContentsId.get(webContentsId)?.snapshot;
+      const entry = byWebContentsId.get(webContentsId);
+      if (!entry) return undefined;
+      let dead = false;
+      try {
+        dead = entry.snapshot.isDestroyed();
+      } catch {
+        dead = true;
+      }
+      if (dead) {
+        removeEntry(entry.snapshot.id, true);
+        return undefined;
+      }
+      return entry.snapshot;
     },
     onWindowCreated(handler) {
       createdHandlers.add(handler);

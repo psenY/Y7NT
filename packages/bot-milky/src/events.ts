@@ -52,12 +52,69 @@ const SUBSCRIBED_EVENTS: ReadonlyArray<{ service: string; event: string }> = [
   { service: "Group", event: "onGroupNudge" },
 ];
 
-function sleep(ms: number): Promise<void> {
+const DEFAULT_WEBHOOK_MAX_CONCURRENCY = 8;
+const DEFAULT_WEBHOOK_MAX_QUEUE = 128;
+const DEFAULT_WEBHOOK_MAX_BACKOFF_MS = 30_000;
+const DEDUP_TTL_MS = 5_000;
+const DEDUP_MAX_ENTRIES = 1_024;
+
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   if (ms <= 0) return Promise.resolve();
+  if (signal?.aborted) return Promise.resolve();
   return new Promise((resolve) => {
-    const timer = setTimeout(resolve, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
     if (typeof timer.unref === "function") timer.unref();
+    signal?.addEventListener("abort", onAbort, { once: true });
   });
+}
+
+function parseRetryAfterMs(headerVal: string | null, maxMs: number): number | undefined {
+  if (!headerVal) return undefined;
+  const trimmed = headerVal.trim();
+  const seconds = Number(trimmed);
+  if (Number.isFinite(seconds) && seconds >= 0) {
+    return Math.min(maxMs, Math.round(seconds * 1000));
+  }
+  const dateMs = Date.parse(trimmed);
+  if (Number.isFinite(dateMs)) {
+    return Math.min(maxMs, Math.max(0, dateMs - Date.now()));
+  }
+  return undefined;
+}
+
+function makeDedupKey(envelope: MilkyEventEnvelope): string | undefined {
+  switch (envelope.event_type) {
+    case "message_recall": {
+      const d = envelope.data as {
+        message_scene: string;
+        peer_id: number;
+        message_seq: number;
+        message_id?: string;
+      };
+      return `recall:${d.message_scene}:${d.peer_id}:${d.message_seq}:${d.message_id ?? ""}`;
+    }
+    case "group_nudge": {
+      const d = envelope.data as {
+        group_id: number;
+        sender_id: number;
+        receiver_id: number;
+      };
+      return `nudge:${d.group_id}:${d.sender_id}:${d.receiver_id}:${envelope.time}`;
+    }
+    case "friend_request": {
+      const d = envelope.data as { initiator_uid: string; initiator_id: number; comment: string };
+      return `freq:${d.initiator_uid || d.initiator_id}:${d.comment}`;
+    }
+    default:
+      return undefined;
+  }
 }
 
 /**
@@ -70,7 +127,58 @@ export function createMilkyEventDispatcher(
   const fetchFn = options?.fetchImpl ?? globalThis.fetch;
   const wsClients = new Set<WsConnection>();
   const subDisposers: EffectDisposer[] = [];
+  const activeControllers = new Set<AbortController>();
+  const dedupCache = new Map<string, number>();
+  const webhookQueue: Array<() => Promise<void>> = [];
+  let activeWebhooks = 0;
   let disposed = false;
+
+  const isDuplicate = (envelope: MilkyEventEnvelope): boolean => {
+    const key = makeDedupKey(envelope);
+    if (!key) return false;
+    const now = Date.now();
+    // Prune expired entries opportunistically when cache grows.
+    if (dedupCache.size >= DEDUP_MAX_ENTRIES) {
+      for (const [k, exp] of dedupCache) {
+        if (exp <= now) dedupCache.delete(k);
+      }
+      if (dedupCache.size >= DEDUP_MAX_ENTRIES) {
+        const oldest = dedupCache.keys().next().value;
+        if (oldest !== undefined) dedupCache.delete(oldest);
+      }
+    }
+    const existingExp = dedupCache.get(key);
+    if (existingExp !== undefined && existingExp > now) {
+      return true;
+    }
+    dedupCache.set(key, now + DEDUP_TTL_MS);
+    return false;
+  };
+
+  const pumpWebhookQueue = (): void => {
+    while (
+      !disposed &&
+      activeWebhooks < DEFAULT_WEBHOOK_MAX_CONCURRENCY &&
+      webhookQueue.length > 0
+    ) {
+      const job = webhookQueue.shift()!;
+      activeWebhooks += 1;
+      void job().finally(() => {
+        activeWebhooks -= 1;
+        pumpWebhookQueue();
+      });
+    }
+  };
+
+  const enqueueWebhook = (job: () => Promise<void>): void => {
+    if (disposed) return;
+    if (webhookQueue.length >= DEFAULT_WEBHOOK_MAX_QUEUE) {
+      webhookQueue.shift();
+      ctx.logger.warn("Milky webhook queue full; dropping oldest pending delivery");
+    }
+    webhookQueue.push(job);
+    pumpWebhookQueue();
+  };
 
   const getWebhookTargets = (): string[] => {
     const cfg = ctx.config.get();
@@ -99,8 +207,15 @@ export function createMilkyEventDispatcher(
     let lastError: unknown;
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
       if (disposed) return;
+      const controller = new AbortController();
+      activeControllers.add(controller);
+      const timeoutTimer = setTimeout(() => {
+        controller.abort(new Error(`Webhook timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+      if (typeof timeoutTimer.unref === "function") timeoutTimer.unref();
+
+      let retryAfterMs: number | undefined;
       try {
-        const signal = AbortSignal.timeout(timeoutMs);
         const resp = await fetchFn(url, {
           method: "POST",
           headers: {
@@ -108,10 +223,20 @@ export function createMilkyEventDispatcher(
             "x-milky-version": "1.3.0",
           },
           body: payload,
-          signal,
+          signal: controller.signal,
         });
         if (resp.ok) {
           return;
+        }
+        retryAfterMs = parseRetryAfterMs(
+          resp.headers?.get?.("retry-after") ?? null,
+          DEFAULT_WEBHOOK_MAX_BACKOFF_MS,
+        );
+        // Cancel unread response body to free underlying HTTP connection.
+        try {
+          await resp.body?.cancel?.();
+        } catch {
+          // Ignore body cancel failure
         }
         lastError = new Error(`Webhook responded with HTTP ${resp.status}`);
         // Do not retry 4xx client errors (except 429)
@@ -120,10 +245,23 @@ export function createMilkyEventDispatcher(
         }
       } catch (err) {
         lastError = err;
+        if (disposed) return;
+      } finally {
+        clearTimeout(timeoutTimer);
+        activeControllers.delete(controller);
       }
 
-      if (attempt < maxRetries) {
-        await sleep(retryDelayMs * (attempt + 1));
+      if (attempt < maxRetries && !disposed) {
+        const expDelay = Math.min(
+          DEFAULT_WEBHOOK_MAX_BACKOFF_MS,
+          retryDelayMs * 2 ** Math.min(attempt, 10),
+        );
+        const jittered = Math.min(
+          DEFAULT_WEBHOOK_MAX_BACKOFF_MS,
+          Math.round(expDelay * (0.85 + Math.random() * 0.3)),
+        );
+        const waitMs = retryAfterMs ?? jittered;
+        await sleep(waitMs);
       }
     }
 
@@ -134,6 +272,7 @@ export function createMilkyEventDispatcher(
 
   const emit = async (event: MilkyEventEnvelope): Promise<void> => {
     if (disposed) return;
+    if (isDuplicate(event)) return;
     const payload = JSON.stringify(event);
 
     for (const client of [...wsClients]) {
@@ -150,7 +289,9 @@ export function createMilkyEventDispatcher(
 
     const targets = getWebhookTargets();
     if (targets.length > 0) {
-      await Promise.allSettled(targets.map((url) => deliverWebhook(url, payload)));
+      for (const url of targets) {
+        enqueueWebhook(() => deliverWebhook(url, payload));
+      }
     }
   };
 
@@ -160,12 +301,24 @@ export function createMilkyEventDispatcher(
       service,
       event,
       (args) => {
-        const parsedSelfId = Number(ctx.native.currentAccount?.uin);
+        const rawUin = ctx.native.currentAccount?.uin;
+        const parsedSelfId = Number(rawUin);
         const selfId =
           Number.isFinite(parsedSelfId) && parsedSelfId > 0 ? parsedSelfId : 0;
+        if (selfId === 0 && !rawUin) {
+          ctx.logger.warn("Milky event received while currentAccount is unset; self_id=0", {
+            service,
+            event,
+          });
+        }
         const mapped = ntqqEventToMilkyEvents(service, event, args, selfId);
         for (const envelope of mapped) {
-          void emit(envelope);
+          void emit(envelope).catch((err) => {
+            ctx.logger.warn("Milky event fanout failed", {
+              event_type: envelope.event_type,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          });
         }
       },
       { pluginId: ctx.manifest.id },
@@ -198,6 +351,16 @@ export function createMilkyEventDispatcher(
         const off = subDisposers.pop();
         if (off) void off();
       }
+      webhookQueue.length = 0;
+      for (const controller of [...activeControllers]) {
+        try {
+          controller.abort(new Error("Milky dispatcher disposed"));
+        } catch {
+          // Ignore abort errors
+        }
+      }
+      activeControllers.clear();
+      dedupCache.clear();
       for (const client of [...wsClients]) {
         try {
           client.close(1001, "Plugin unloaded");

@@ -16,7 +16,7 @@ if(r[g])return;
 Object.defineProperty(r,g,{value:true,enumerable:false,configurable:true,writable:false});
 var mSet=r.__y7ntVueMountListeners instanceof Set?r.__y7ntVueMountListeners:(r.__y7ntVueMountListeners=new Set());
 var uSet=r.__y7ntVueUnmountListeners instanceof Set?r.__y7ntVueUnmountListeners:(r.__y7ntVueUnmountListeners=new Set());
-function host(n){var H=typeof r.HTMLElement==="function"?r.HTMLElement:null,e=n;while(e){if(H?e instanceof H:e.nodeType===1)return e;e=e.parentElement||e.parentNode||null;}return null;}
+function host(n){var H=typeof r.HTMLElement==="function"?r.HTMLElement:null,e=n;while(e){if(H?e instanceof H:e.nodeType===1)return e;e=e.parentElement||e.parentNode||(e.nodeType===11&&e.host?e.host:null)||null;}return null;}
 function addC(c){var e=c&&c.vnode&&c.vnode.el?host(c.vnode.el):null;if(!e)return null;if(!Array.isArray(e.__VUE__))e.__VUE__=[];if(e.__VUE__.indexOf(c)<0)e.__VUE__.push(c);if(e.classList&&e.classList.add)e.classList.add("vue-component");return e;}
 function delC(e,c){if(!e||!Array.isArray(e.__VUE__))return;var i=e.__VUE__.indexOf(c);if(i>=0)e.__VUE__.splice(i,1);if(e.__VUE__.length===0&&e.classList&&e.classList.remove)e.classList.remove("vue-component");}
 function call(fn,c){try{fn(c);}catch(_){}}

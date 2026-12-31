@@ -9,7 +9,8 @@
  *   - `preload-bundle.ts`: 0-sync-XHR / 0-sendSync inline preload bundle with `__y7ntBootMeta`
  */
 
-import { appendFileSync, mkdirSync } from "node:fs";
+import { appendFileSync, mkdirSync, readFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type { RuntimeMode } from "@y7nt/sdk";
 
@@ -66,7 +67,6 @@ import {
   loadUserConfig,
   mountMilkyPlugin,
   parseNumericUin,
-  readPackageVersion,
   resolveSecurityProfile,
   type MilkyMountStatus,
   type NativeFlagSource,
@@ -319,6 +319,7 @@ export function startLiveLauncher(
   let settingsUiLazy = false;
   let settingsUiWritePromise: Promise<void> | undefined;
   let ipcInterceptor: LiveIpcInterceptor | undefined;
+  let offSessionInit: (() => unknown) | undefined;
   let liteLoaderGlobal: Record<string, unknown> | undefined;
   let daemonBridge: DaemonBridge | undefined;
 
@@ -332,6 +333,11 @@ export function startLiveLauncher(
   const emitLogin = async (uid: string, uinOverride?: string | number): Promise<void> => {
     if (!uid || loginEmittedUids.has(uid)) return;
     loginEmittedUids.add(uid);
+    if (offSessionInit) {
+      const detach = offSessionInit;
+      offSessionInit = undefined;
+      void detach();
+    }
     const sameCapturedUid =
       !capturedSessionIdentity?.uid || capturedSessionIdentity.uid === uid;
     const sameCurrentUid =
@@ -413,6 +419,7 @@ export function startLiveLauncher(
       logBoot("WARN", `Layer 1 onLogin error: ${err instanceof Error ? err.message : String(err)}`);
     }
     runtimeState.refresh();
+    await runtimeState.flush();
     if (daemonBridge) {
       void daemonBridge.updateIdentity({
         uin: resolvedUin || undefined,
@@ -503,10 +510,10 @@ export function startLiveLauncher(
     }
 
     const qqPkgPath = resourcesPath ? join(resourcesPath, "app", "package.json") : "";
-    const qqVersion = qqPkgPath ? readPackageVersion(qqPkgPath, "0.0.0") : "0.0.0";
     const qqPackage = qqPkgPath
-      ? readSanitizedQqPackage(qqPkgPath, qqVersion)
-      : { version: qqVersion };
+      ? readSanitizedQqPackage(qqPkgPath, "0.0.0")
+      : { version: "0.0.0" };
+    const qqVersion = qqPackage.version;
     const liteLoaderRoot = options.liteLoaderRoot ?? host.profile.root;
     const compat = discoverCompatPlugins({
       compatMod,
@@ -561,8 +568,11 @@ export function startLiveLauncher(
           direction: "down" as const,
           pluginId: "y7nt-host",
           snapshotMode: "shallow" as const,
+          predicate: (channel: string, args: readonly unknown[], argsStart = 0) =>
+            channel.startsWith("RM_IPCFROM_") &&
+            extractCmdName(args, argsStart) === "nodeIKernelSessionListener/onSessionInitComplete",
         };
-        const offSessionInit = host.electron.ipc.observe(
+        offSessionInit = host.electron.ipc.observe(
           "*",
           (packet) => {
             if (!packet.channel.startsWith("RM_IPCFROM_")) return;
@@ -579,7 +589,11 @@ export function startLiveLauncher(
           observeOpts as Parameters<typeof host.electron.ipc.observe>[2],
         );
         addCleanup(() => {
-          void offSessionInit();
+          if (offSessionInit) {
+            const detach = offSessionInit;
+            offSessionInit = undefined;
+            void detach();
+          }
         });
       }
     }
@@ -612,22 +626,38 @@ export function startLiveLauncher(
     });
     liteLoaderGlobal = compatBridge.liteLoaderGlobal;
 
-    let virtualAssets: Map<string, { body: string; contentType: string }> | undefined;
+    let lazyVirtualAssets:
+      | Map<string, () => Promise<{ body: string; contentType: string }>>
+      | undefined;
     let localVirtualAssets:
       | Map<string, { body: string | Uint8Array; contentType: string }>
       | undefined;
     if (host.electron) {
-      const settingsUiSource = serializeSettingsUiSource();
       settingsUiPath = join(host.profile.root, ".cache", "y7nt-settings-ui.js");
-      settingsUiWritePromise = atomicWriteFileAsync(settingsUiPath, settingsUiSource).catch((err) => {
+      const targetSettingsUiPath = settingsUiPath;
+      settingsUiWritePromise = atomicWriteFileAsync(
+        targetSettingsUiPath,
+        serializeSettingsUiSource(),
+      ).catch((err) => {
         logBoot("WARN", `Failed to write lazy settings UI cache: ${formatErrorDetail(err)}`);
       });
-      virtualAssets = new Map([
+      lazyVirtualAssets = new Map([
         [
           "internal/settings-ui.js",
-          {
-            body: settingsUiSource,
-            contentType: "application/javascript; charset=utf-8",
+          async () => {
+            if (settingsUiWritePromise) {
+              await settingsUiWritePromise;
+            }
+            let body: string;
+            try {
+              body = await readFile(targetSettingsUiPath, "utf8");
+            } catch {
+              body = serializeSettingsUiSource();
+            }
+            return {
+              body,
+              contentType: "application/javascript; charset=utf-8",
+            };
           },
         ],
       ]);
@@ -657,9 +687,21 @@ export function startLiveLauncher(
         perfBoost: effectiveUserConfig.perfBoost,
       });
       bundlePath = join(host.profile.root, ".cache", "y7nt-preload-bundle.js");
-      preloadBundleBytes = Buffer.byteLength(bundleCode, "utf8");
+      const bundleBuf = Buffer.from(bundleCode, "utf8");
+      preloadBundleBytes = bundleBuf.byteLength;
       settingsUiLazy = true;
-      atomicWriteFile(bundlePath, bundleCode);
+      let skippedBundleWrite = false;
+      try {
+        const existingBuf = readFileSync(bundlePath);
+        if (existingBuf.equals(bundleBuf)) {
+          skippedBundleWrite = true;
+        }
+      } catch {
+        // Missing or unreadable cache file: write fresh bundle below.
+      }
+      if (!skippedBundleWrite) {
+        atomicWriteFile(bundlePath, bundleCode);
+      }
       host.electron.preloads.register({
         id: FRAMEWORK_BUNDLE_PRELOAD_ID,
         type: "frame",
@@ -668,7 +710,7 @@ export function startLiveLauncher(
       });
       logBoot(
         "INFO",
-        `Wrote lazy preload bundle (${bundlePath}, bytes=${preloadBundleBytes}, plugins=${compat.bundlePluginEntries.length}, vueHelper=${compat.installVueHelper}, perfBoost=${effectiveUserConfig.perfBoost})`,
+        `${skippedBundleWrite ? "Reused unchanged" : "Wrote"} lazy preload bundle (${bundlePath}, bytes=${preloadBundleBytes}, plugins=${compat.bundlePluginEntries.length}, vueHelper=${compat.installVueHelper}, perfBoost=${effectiveUserConfig.perfBoost})`,
       );
     }
 
@@ -688,7 +730,7 @@ export function startLiveLauncher(
         rootDir: liteLoaderRoot,
         profileDir: host.profile.root,
         allowMediaOutsideRoots: true,
-        virtualAssets,
+        lazyVirtualAssets,
         localVirtualAssets,
         perfBoost: effectiveUserConfig.perfBoost,
         rendererCssBoost: effectiveUserConfig.rendererCssBoost,
@@ -848,6 +890,7 @@ export function startLiveLauncher(
       if (disposed) return;
       disposed = true;
       await ready.catch(() => undefined);
+      loginEmittedUids.clear();
       compatHooks.clear();
       while (cleanupCallbacks.length > 0) {
         try {
@@ -857,6 +900,7 @@ export function startLiveLauncher(
         }
       }
       await host.dispose();
+      runtimeState.flushSync();
       delete (globalThis as Record<symbol, unknown>)[AUTO_BOOT_SYMBOL];
       logBoot("INFO", "Y7NT live launcher disposed cleanly");
       logBoot.dispose?.();

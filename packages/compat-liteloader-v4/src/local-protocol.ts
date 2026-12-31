@@ -10,7 +10,7 @@
 
 import { createReadStream, existsSync, realpathSync } from "node:fs";
 import { readFile, stat } from "node:fs/promises";
-import { extname, isAbsolute, relative, resolve, win32, posix } from "node:path";
+import { isAbsolute, relative, resolve, win32, posix } from "node:path";
 import { Readable } from "node:stream";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -158,13 +158,19 @@ const PASSIVE_MEDIA_EXTENSIONS = new Set<string>([
   ".bmp",
   ".ico",
   ".avif",
+  ".otf",
+  ".eot",
   ".mp3",
   ".wav",
   ".ogg",
+  ".opus",
+  ".aac",
   ".m4a",
   ".flac",
   ".mp4",
   ".webm",
+  ".mkv",
+  ".mov",
 ]);
 
 const MIME_TYPES: Record<string, string> = {
@@ -187,28 +193,70 @@ const MIME_TYPES: Record<string, string> = {
   ".woff": "font/woff",
   ".woff2": "font/woff2",
   ".ttf": "font/ttf",
+  ".otf": "font/otf",
+  ".eot": "application/vnd.ms-fontobject",
   ".wasm": "application/wasm",
   ".txt": "text/plain; charset=utf-8",
   ".xml": "application/xml; charset=utf-8",
   ".mp3": "audio/mpeg",
   ".wav": "audio/wav",
   ".ogg": "audio/ogg",
+  ".opus": "audio/opus",
+  ".aac": "audio/aac",
   ".m4a": "audio/mp4",
   ".flac": "audio/flac",
   ".mp4": "video/mp4",
   ".webm": "video/webm",
+  ".mkv": "video/x-matroska",
+  ".mov": "video/quicktime",
 };
 
 function hasAnyDotDotSegment(decodedPath: string): boolean {
   return decodedPath.split(/[\\/]+/).some((seg) => seg === "..");
 }
 
-function isPassiveMediaPath(filePath: string): boolean {
-  return PASSIVE_MEDIA_EXTENSIONS.has(extname(filePath).toLowerCase());
+function getExtname(filePath: string, platform: NodeJS.Platform): string {
+  const pathImpl = platform === "win32" ? win32 : posix;
+  return pathImpl.extname(filePath).toLowerCase();
 }
 
-function getMimeType(filePath: string): string {
-  return MIME_TYPES[extname(filePath).toLowerCase()] ?? "application/octet-stream";
+function isPassiveMediaPath(filePath: string, platform: NodeJS.Platform): boolean {
+  return PASSIVE_MEDIA_EXTENSIONS.has(getExtname(filePath, platform));
+}
+
+function getMimeType(filePath: string, platform: NodeJS.Platform): string {
+  return MIME_TYPES[getExtname(filePath, platform)] ?? "application/octet-stream";
+}
+
+function parseByteRange(
+  rangeHeader: string,
+  totalSize: number,
+): { start: number; end: number } | "unsatisfiable" | null {
+  const trimmed = rangeHeader.trim();
+  const match = /^bytes=(\d*)-(\d*)$/i.exec(trimmed);
+  if (!match) return null;
+  const startRaw = match[1] ?? "";
+  const endRaw = match[2] ?? "";
+  if (startRaw === "" && endRaw === "") return "unsatisfiable";
+  if (totalSize === 0) return "unsatisfiable";
+
+  if (startRaw === "") {
+    const suffixLength = Number(endRaw);
+    if (!Number.isFinite(suffixLength) || suffixLength <= 0) return "unsatisfiable";
+    const start = Math.max(0, totalSize - suffixLength);
+    return { start, end: totalSize - 1 };
+  }
+
+  const start = Number(startRaw);
+  if (!Number.isFinite(start) || start < 0 || start >= totalSize) return "unsatisfiable";
+
+  if (endRaw === "") {
+    return { start, end: totalSize - 1 };
+  }
+
+  const end = Number(endRaw);
+  if (!Number.isFinite(end) || end < start) return "unsatisfiable";
+  return { start, end: Math.min(end, totalSize - 1) };
 }
 
 function isWithinRoot(
@@ -404,7 +452,7 @@ export function resolveLocalProtocolUrl(
   if (!permitted) {
     if (options.allowMediaOutsideRoots === true && !hasDotDot) {
       const extTarget = realCandidate ?? candidate;
-      if (isPassiveMediaPath(extTarget)) {
+      if (isPassiveMediaPath(extTarget, platform)) {
         return extTarget;
       }
     }
@@ -481,7 +529,15 @@ function hasRawTraversal(decodedPath: string): boolean {
  * Creates a Fetch-compatible `local:///` protocol handler (`(req: Request) => Promise<Response>`).
  */
 export function createLocalProtocolHandler(options: LocalProtocolOptions) {
+  const platform = options.platform ?? process.platform;
   return async (request: Request): Promise<Response> => {
+    const method = typeof request.method === "string" ? request.method.toUpperCase() : "GET";
+    const isHead = method === "HEAD";
+    const rangeHeader =
+      request.headers && typeof request.headers.get === "function"
+        ? request.headers.get("range")
+        : null;
+
     if (options.virtualAssets && options.virtualAssets.size > 0) {
       const rawAfterScheme = request.url.replace(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//, "");
       const rawNoQueryHash = rawAfterScheme.split(/[?#]/)[0] ?? "";
@@ -496,7 +552,7 @@ export function createLocalProtocolHandler(options: LocalProtocolOptions) {
           { status: 400, headers: { "content-type": "text/plain; charset=utf-8" } },
         );
       }
-      if (decodedRawPath.includes("\0") || request.url.includes("%00")) {
+      if (decodedRawPath.includes("\0") || request.url.toLowerCase().includes("%00")) {
         return new Response("Null byte in local:// path", {
           status: 403,
           headers: { "content-type": "text/plain; charset=utf-8" },
@@ -526,7 +582,7 @@ export function createLocalProtocolHandler(options: LocalProtocolOptions) {
           { status: 400, headers: { "content-type": "text/plain; charset=utf-8" } },
         );
       }
-      if (decodedPathname.includes("\0") || request.url.includes("%00")) {
+      if (decodedPathname.includes("\0") || request.url.toLowerCase().includes("%00")) {
         return new Response("Null byte in local:// path", {
           status: 403,
           headers: { "content-type": "text/plain; charset=utf-8" },
@@ -545,14 +601,48 @@ export function createLocalProtocolHandler(options: LocalProtocolOptions) {
         decodedPathname,
       );
       if (virtualAsset) {
-        const body = virtualAsset.body;
-        const byteLength =
-          typeof body === "string" ? Buffer.byteLength(body, "utf8") : body.byteLength;
-        return new Response(body as BodyInit, {
+        const buf =
+          typeof virtualAsset.body === "string"
+            ? Buffer.from(virtualAsset.body, "utf8")
+            : Buffer.from(
+                virtualAsset.body.buffer,
+                virtualAsset.body.byteOffset,
+                virtualAsset.body.byteLength,
+              );
+        const totalSize = buf.byteLength;
+        if (rangeHeader) {
+          const parsedRange = parseByteRange(rangeHeader, totalSize);
+          if (parsedRange === "unsatisfiable") {
+            return new Response(null, {
+              status: 416,
+              headers: {
+                "content-range": `bytes */${totalSize}`,
+                "accept-ranges": "bytes",
+                "access-control-allow-origin": "*",
+              },
+            });
+          }
+          if (parsedRange) {
+            const { start, end } = parsedRange;
+            const len = end - start + 1;
+            return new Response(isHead ? null : (buf.subarray(start, end + 1) as BodyInit), {
+              status: 206,
+              headers: {
+                "content-type": virtualAsset.contentType,
+                "content-length": String(len),
+                "content-range": `bytes ${start}-${end}/${totalSize}`,
+                "accept-ranges": "bytes",
+                "access-control-allow-origin": "*",
+              },
+            });
+          }
+        }
+        return new Response(isHead ? null : (virtualAsset.body as BodyInit), {
           status: 200,
           headers: {
             "content-type": virtualAsset.contentType,
-            "content-length": String(byteLength),
+            "content-length": String(totalSize),
+            "accept-ranges": "bytes",
             "access-control-allow-origin": "*",
           },
         });
@@ -574,28 +664,83 @@ export function createLocalProtocolHandler(options: LocalProtocolOptions) {
 
     try {
       const fileStat = await stat(filePath);
+      if (!fileStat.isFile()) {
+        if (fileStat.isDirectory()) {
+          return new Response("Forbidden: directory access is not allowed", {
+            status: 403,
+            headers: { "content-type": "text/plain; charset=utf-8" },
+          });
+        }
+        return new Response("Not Found", {
+          status: 404,
+          headers: { "content-type": "text/plain; charset=utf-8" },
+        });
+      }
+
+      const contentType = getMimeType(filePath, platform);
+      const totalSize = fileStat.size;
+
+      if (rangeHeader) {
+        const parsedRange = parseByteRange(rangeHeader, totalSize);
+        if (parsedRange === "unsatisfiable") {
+          return new Response(null, {
+            status: 416,
+            headers: {
+              "content-range": `bytes */${totalSize}`,
+              "accept-ranges": "bytes",
+              "access-control-allow-origin": "*",
+            },
+          });
+        }
+        if (parsedRange) {
+          const { start, end } = parsedRange;
+          const len = end - start + 1;
+          const headers = {
+            "content-type": contentType,
+            "content-length": String(len),
+            "content-range": `bytes ${start}-${end}/${totalSize}`,
+            "accept-ranges": "bytes",
+            "access-control-allow-origin": "*",
+          };
+          if (isHead) {
+            return new Response(null, { status: 206, headers });
+          }
+          if (typeof Readable.toWeb === "function") {
+            const nodeStream = createReadStream(filePath, { start, end });
+            const webStream = Readable.toWeb(nodeStream) as unknown as BodyInit;
+            return new Response(webStream, { status: 206, headers });
+          }
+          const bytes = await readFile(filePath);
+          return new Response(bytes.subarray(start, end + 1), { status: 206, headers });
+        }
+      }
+
+      const baseHeaders = {
+        "content-type": contentType,
+        "content-length": String(totalSize),
+        "accept-ranges": "bytes",
+        "access-control-allow-origin": "*",
+      };
+      if (isHead) {
+        return new Response(null, { status: 200, headers: baseHeaders });
+      }
       if (
-        fileStat.size > STREAM_THRESHOLD_BYTES &&
+        totalSize > STREAM_THRESHOLD_BYTES &&
         typeof Readable.toWeb === "function"
       ) {
         const nodeStream = createReadStream(filePath);
         const webStream = Readable.toWeb(nodeStream) as unknown as BodyInit;
         return new Response(webStream, {
           status: 200,
-          headers: {
-            "content-type": getMimeType(filePath),
-            "content-length": String(fileStat.size),
-            "access-control-allow-origin": "*",
-          },
+          headers: baseHeaders,
         });
       }
       const bytes = await readFile(filePath);
       return new Response(bytes, {
         status: 200,
         headers: {
-          "content-type": getMimeType(filePath),
+          ...baseHeaders,
           "content-length": String(bytes.byteLength),
-          "access-control-allow-origin": "*",
         },
       });
     } catch (err) {
@@ -604,6 +749,12 @@ export function createLocalProtocolHandler(options: LocalProtocolOptions) {
         evictCachedRealpath(filePath);
         return new Response("Not Found", {
           status: 404,
+          headers: { "content-type": "text/plain; charset=utf-8" },
+        });
+      }
+      if (code === "EISDIR") {
+        return new Response("Forbidden: directory access is not allowed", {
+          status: 403,
           headers: { "content-type": "text/plain; charset=utf-8" },
         });
       }

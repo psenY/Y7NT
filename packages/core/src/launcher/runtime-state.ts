@@ -6,14 +6,14 @@
 import { randomBytes } from "node:crypto";
 import {
   appendFileSync,
-  existsSync,
   mkdirSync,
   readFileSync,
   renameSync,
+  statSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { appendFile, mkdir, rename, unlink, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import type {
   ManifestVNext,
@@ -256,6 +256,23 @@ export function saveUserConfig(
   return next;
 }
 
+export async function saveUserConfigAsync(
+  configPath: string,
+  patch: unknown,
+): Promise<Y7NTUserConfig> {
+  const existing = loadUserConfig(configPath);
+  const cleanPatch = sanitizeUserConfigPatch(patch);
+  const next: Y7NTUserConfig = {
+    securityProfile: cleanPatch.securityProfile ?? existing.securityProfile,
+    perfBoost: cleanPatch.perfBoost ?? existing.perfBoost,
+    autoThrottleSlowPlugins:
+      cleanPatch.autoThrottleSlowPlugins ?? existing.autoThrottleSlowPlugins,
+    rendererCssBoost: cleanPatch.rendererCssBoost ?? existing.rendererCssBoost,
+  };
+  await atomicWriteFileAsync(configPath, JSON.stringify(next, null, 2));
+  return next;
+}
+
 export function formatErrorDetail(err: unknown): string {
   if (err instanceof Error) {
     return err.stack ? err.stack : `${err.name}: ${err.message}`;
@@ -268,21 +285,52 @@ export function redactSecrets(text: string, secret?: string): string {
   return text.split(secret).join("[REDACTED]");
 }
 
+const MAX_BOOT_LOG_BUFFER = 2000;
+const MAX_BOOT_LOG_BYTES = 2 * 1024 * 1024;
+
 export function createBootLogger(
   logPath: string,
   getSecret: () => string | undefined,
 ): BootLogger {
   const buffer: string[] = [];
+  let droppedLines = 0;
   let flushTimer: ReturnType<typeof setTimeout> | undefined;
   let flushInFlight: Promise<void> | undefined;
   let dirEnsured = false;
   let disposed = false;
 
   const drainBuffer = (): string => {
-    if (buffer.length === 0) return "";
-    const chunk = buffer.join("");
+    if (buffer.length === 0 && droppedLines === 0) return "";
+    const prefix =
+      droppedLines > 0
+        ? `${new Date().toISOString()} [WARN] BootLogger dropped ${droppedLines} buffered line(s) due to cap (${MAX_BOOT_LOG_BUFFER})\n`
+        : "";
+    droppedLines = 0;
+    const chunk = prefix + buffer.join("");
     buffer.length = 0;
     return chunk;
+  };
+
+  const rotateIfNeededAsync = async (): Promise<void> => {
+    try {
+      const info = await stat(logPath);
+      if (info.size >= MAX_BOOT_LOG_BYTES) {
+        await rename(logPath, `${logPath}.1`);
+      }
+    } catch {
+      // File may not exist yet or rotation unsupported.
+    }
+  };
+
+  const rotateIfNeededSync = (): void => {
+    try {
+      const info = statSync(logPath);
+      if (info.size >= MAX_BOOT_LOG_BYTES) {
+        renameSync(logPath, `${logPath}.1`);
+      }
+    } catch {
+      // File may not exist yet or rotation unsupported.
+    }
   };
 
   const clearTimer = (): void => {
@@ -294,7 +342,7 @@ export function createBootLogger(
 
   const flushAsync = (): void => {
     clearTimer();
-    if (flushInFlight || buffer.length === 0) return;
+    if (flushInFlight || (buffer.length === 0 && droppedLines === 0)) return;
     const chunk = drainBuffer();
     if (!chunk) return;
     flushInFlight = (async () => {
@@ -303,12 +351,13 @@ export function createBootLogger(
           await mkdir(dirname(logPath), { recursive: true });
           dirEnsured = true;
         }
+        await rotateIfNeededAsync();
         await appendFile(logPath, chunk, "utf8");
       } catch {
         // Never crash host boot due to log I/O failure.
       } finally {
         flushInFlight = undefined;
-        if (buffer.length > 0 && !disposed) {
+        if ((buffer.length > 0 || droppedLines > 0) && !disposed) {
           scheduleFlush();
         }
       }
@@ -333,6 +382,7 @@ export function createBootLogger(
         mkdirSync(dirname(logPath), { recursive: true });
         dirEnsured = true;
       }
+      rotateIfNeededSync();
       appendFileSync(logPath, chunk, "utf8");
     } catch {
       // Never crash host exit due to log I/O failure.
@@ -349,6 +399,10 @@ export function createBootLogger(
   const logger: BootLogger = (level: BootLogLevel, message: string): void => {
     try {
       const safe = redactSecrets(message, getSecret());
+      if (buffer.length >= MAX_BOOT_LOG_BUFFER) {
+        droppedLines += 1;
+        return;
+      }
       buffer.push(`${new Date().toISOString()} [${level}] ${safe}\n`);
       scheduleFlush();
     } catch {
@@ -372,7 +426,6 @@ export function createBootLogger(
 
 export function readJsonFile<T>(filePath: string, fallback: T): T {
   try {
-    if (!existsSync(filePath)) return fallback;
     const raw = readFileSync(filePath, "utf8");
     return JSON.parse(raw) as T;
   } catch {
@@ -434,6 +487,10 @@ export interface RuntimeStateController {
     partial: Omit<RuntimeMetadataSnapshot, keyof TruthfulNativeFlags>,
   ): RuntimeMetadataSnapshot;
   refresh(): void;
+  /** Waits for any coalesced async snapshot write to finish. */
+  flush(): Promise<void>;
+  /** Synchronously flushes any pending async snapshot write (for teardown). */
+  flushSync(): void;
 }
 
 export function createRuntimeStateController(options: {
@@ -443,13 +500,45 @@ export function createRuntimeStateController(options: {
 }): RuntimeStateController {
   let wrapperLoadedHint = false;
   let lastSnapshot: RuntimeMetadataSnapshot | undefined;
+  let asyncPersistPromise: Promise<void> | undefined;
+  let pendingAsyncSnapshot: RuntimeMetadataSnapshot | undefined;
 
   const getFlags = (): TruthfulNativeFlags =>
     computeTruthfulNativeFlags(options.getNative(), wrapperLoadedHint);
 
-  const persist = (snapshot: RuntimeMetadataSnapshot): void => {
+  const persistSync = (snapshot: RuntimeMetadataSnapshot): void => {
     lastSnapshot = snapshot;
+    pendingAsyncSnapshot = undefined;
     atomicWriteFile(options.runtimePath, JSON.stringify(snapshot, null, 2));
+  };
+
+  const schedulePersistAsync = (snapshot: RuntimeMetadataSnapshot): void => {
+    lastSnapshot = snapshot;
+    pendingAsyncSnapshot = snapshot;
+    if (asyncPersistPromise) return;
+    const pump = async () => {
+      try {
+        while (pendingAsyncSnapshot) {
+          const next = pendingAsyncSnapshot;
+          pendingAsyncSnapshot = undefined;
+          await atomicWriteFileAsync(
+            options.runtimePath,
+            JSON.stringify(next, null, 2),
+          );
+        }
+      } catch (err) {
+        options.log(
+          "WARN",
+          `Failed to persist runtime snapshot asynchronously: ${formatErrorDetail(err)}`,
+        );
+      } finally {
+        asyncPersistPromise = undefined;
+        if (pendingAsyncSnapshot) {
+          schedulePersistAsync(pendingAsyncSnapshot);
+        }
+      }
+    };
+    asyncPersistPromise = pump();
   };
 
   return {
@@ -459,14 +548,7 @@ export function createRuntimeStateController(options: {
       wrapperLoadedHint = true;
       if (!lastSnapshot) return;
       const flags = getFlags();
-      try {
-        persist({ ...lastSnapshot, ...flags });
-      } catch (err) {
-        options.log(
-          "WARN",
-          `Failed to refresh runtime snapshot after wrapper load: ${formatErrorDetail(err)}`,
-        );
-      }
+      schedulePersistAsync({ ...lastSnapshot, ...flags });
     },
     getSnapshot() {
       return lastSnapshot;
@@ -477,7 +559,7 @@ export function createRuntimeStateController(options: {
         ...partial,
         ...flags,
       };
-      persist(snapshot);
+      persistSync(snapshot);
       return snapshot;
     },
     refresh() {
@@ -491,12 +573,27 @@ export function createRuntimeStateController(options: {
       ) {
         return;
       }
+      schedulePersistAsync({ ...lastSnapshot, ...flags });
+    },
+    async flush() {
+      while (asyncPersistPromise || pendingAsyncSnapshot) {
+        if (asyncPersistPromise) {
+          await asyncPersistPromise;
+        } else if (pendingAsyncSnapshot) {
+          schedulePersistAsync(pendingAsyncSnapshot);
+        }
+      }
+    },
+    flushSync() {
+      if (!pendingAsyncSnapshot) return;
+      const snap = pendingAsyncSnapshot;
+      pendingAsyncSnapshot = undefined;
       try {
-        persist({ ...lastSnapshot, ...flags });
+        atomicWriteFile(options.runtimePath, JSON.stringify(snap, null, 2));
       } catch (err) {
         options.log(
           "WARN",
-          `Failed to refresh runtime snapshot flags: ${formatErrorDetail(err)}`,
+          `Failed to flush runtime snapshot synchronously: ${formatErrorDetail(err)}`,
         );
       }
     },

@@ -527,4 +527,83 @@ describe("daemon/server", () => {
       rmSync(profile, { recursive: true, force: true });
     }
   });
+
+  it("enforces FrameDecoder bounds, maxMetaBytes, isValidFileRef traversal checks, and duplicate instanceId ordering", async () => {
+    const { isValidFileRef } = await import("../dist/index.mjs");
+    assert.throws(() => new FrameDecoder(NaN), RangeError);
+    assert.throws(() => new FrameDecoder(0), RangeError);
+    assert.throws(() => new FrameDecoder(-10), RangeError);
+    assert.throws(() => new FrameDecoder(1024, 0), RangeError);
+
+    // maxMetaBytes rejects oversized JSON header before allocation/JSON.parse
+    const decoder = new FrameDecoder(4096, 64);
+    const metaBig = Buffer.alloc(DAEMON_FRAME_HEADER_SIZE);
+    metaBig[0] = FRAME_JSON;
+    metaBig.writeUInt32BE(128, 1);
+    metaBig.writeUInt32BE(0, 5);
+    assert.throws(() => decoder.push(metaBig), FrameDecodeError);
+
+    // isValidFileRef blocks traversal & NUL bytes
+    assert.equal(isValidFileRef({ path: "../secret.txt", size: 10 }), false);
+    assert.equal(isValidFileRef({ path: "C:\\dir\\..\\secret.txt", size: 10 }), false);
+    assert.equal(isValidFileRef({ path: "ok\0bad.mp4", size: 10 }), false);
+    assert.equal(isValidFileRef({ path: "C:\\media\\ok.mp4", size: 10 }), true);
+
+    const profile = makeTempProfile("hardening");
+    const pipePath = makeTestPipePath("hardening");
+    const daemon = createY7NTDaemon({
+      profileRoot: profile,
+      pipePath,
+      standalone: true,
+      enableMilky: false,
+      maxConnections: 4,
+      heartbeatIntervalMs: 80,
+      heartbeatTimeoutMs: 220,
+    });
+
+    try {
+      await daemon.start();
+      const logouts = [];
+      daemon.nativeProxy.onLifecycle("onLogout", (info) => logouts.push(info));
+
+      const bA1 = await DaemonPipeClient.connect({
+        pipePath,
+        token: daemon.token,
+        role: "bridge",
+        instanceId: "qq-A",
+        uin: "1001",
+      });
+      const bB = await DaemonPipeClient.connect({
+        pipePath,
+        token: daemon.token,
+        role: "bridge",
+        instanceId: "qq-B",
+        uin: "2002",
+      });
+      // Replace qq-A with a new connection; qq-A must remain registered and primary
+      const bA2 = await DaemonPipeClient.connect({
+        pipePath,
+        token: daemon.token,
+        role: "bridge",
+        instanceId: "qq-A",
+        uin: "1001",
+      });
+      await sleep(40);
+      assert.equal(daemon.listInstances().length, 2);
+      assert.equal(daemon.nativeProxy.currentAccount?.uin, "1001");
+      assert.equal(daemon.nativeProxy.currentAccount?.sessionId, "qq-A");
+
+      // Empty uin update must be rejected; switching uin emits onLogout for old uin
+      await assert.rejects(() => bA2.call("bridge.updateIdentity", { uin: "" }));
+      await bA2.call("bridge.updateIdentity", { uin: "3003" });
+      assert.ok(logouts.some((l) => l.uin === "1001" && l.reason === "account-switch"));
+
+      bA1.close();
+      bA2.close();
+      bB.close();
+    } finally {
+      await daemon.stop();
+      rmSync(profile, { recursive: true, force: true });
+    }
+  });
 });

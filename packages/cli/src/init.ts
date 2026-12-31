@@ -5,6 +5,7 @@
 
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
+import { Y7NT_VERSION } from "@y7nt/core";
 import type { ManifestVNext } from "@y7nt/sdk";
 
 export type PluginTemplate = "bot" | "ui";
@@ -70,7 +71,7 @@ function buildManifest(options: {
     ...(options.author ? { author: options.author } : {}),
     license: "MIT",
     engines: {
-      y7nt: ">=0.1.0",
+      y7nt: `>=${Y7NT_VERSION}`,
       node: ">=22.0.0",
     },
     mode: isUi ? ["gui"] : ["headless", "gui"],
@@ -112,8 +113,8 @@ function buildPackageJson(manifest: ManifestVNext): string {
         typecheck: "tsc --noEmit",
       },
       devDependencies: {
-        "@y7nt/sdk": "^0.1.0",
-        typescript: "^5.7.0",
+        "@y7nt/sdk": `^${Y7NT_VERSION}`,
+        typescript: "^7.1.2",
       },
       engines: {
         node: ">=22.0.0",

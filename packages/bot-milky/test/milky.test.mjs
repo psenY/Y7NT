@@ -655,3 +655,120 @@ test("Milky handles live wrapper.node 9.9.33-51728 buddy/group contracts (1-arg 
 
   await bundle.disposeAll();
 });
+
+test("Milky v1.3.0 wave-2 hardening: event filtering/dedup, at_nt_uid, >2^53 msgId precision, -400 scene check, Map member list, file normalization, new actions", async () => {
+  // 1. Event filtering & msgId precision
+  const bigId = "9007199254740993123";
+  const mappedMsg = milky.ntqqMessageToMilkyMessage({
+    chatType: 2,
+    peerUin: 30001,
+    msgId: bigId,
+    senderUin: 20001,
+    msgTime: 1735600100,
+    elements: [{ textElement: { content: "@Bob", atType: 2, atNtUid: "u_bob" } }],
+  });
+  assert.equal(mappedMsg.message_id, bigId);
+  assert.deepEqual(mappedMsg.segments[0], {
+    type: "mention",
+    data: { user_id: 0, name: "Bob", at_nt_uid: "u_bob" },
+  });
+
+  // onRecvSysMsg ignores non-friend system messages
+  assert.equal(
+    milky.ntqqEventToMilkyEvents("Msg", "onRecvSysMsg", [[{ msgType: "group_notice", text: "hi" }]], 10001).length,
+    0,
+  );
+  // onGroupNotifiesUpdated ignores non-join / already-approved notifications
+  assert.equal(
+    milky.ntqqEventToMilkyEvents("Group", "onGroupNotifiesUpdated", [[{ type: 10, status: 2, groupCode: 1 }]], 10001).length,
+    0,
+  );
+
+  // 2. Actions: unknown scene -> -400, Map member list, normalized group files, base64:// upload, new actions
+  const wrapperNode = new MockWrapperNode();
+  const msgSvc = wrapperNode.getService("Msg");
+  const buddySvc = wrapperNode.getService("Buddy");
+  const groupSvc = wrapperNode.getService("Group");
+  const richMedia = wrapperNode.getService("RichMedia");
+
+  buddySvc.getUidByUin = (uin) => (uin === "20001" ? "u_20001" : undefined);
+  buddySvc.delBuddy = () => ({ ok: true });
+  msgSvc.sendMsg = (_id, peer, els) => ({ msgSeq: 123, msgTime: 1735600200, peer, els });
+  msgSvc.setMsgRead = () => ({ ok: true });
+  msgSvc.getMsgsIncludeSelf = () => ({ msgList: [{ chatType: 1, peerUin: 20001, msgSeq: 5, senderUin: 20001, msgTime: 1, elements: [] }] });
+  groupSvc.getMemberList = () => ({
+    result: {
+      infos: new Map([
+        ["u_1", { uin: 10001, nick: "Owner", role: 4 }],
+      ]),
+    },
+  });
+  groupSvc.kickMember = () => ({ ok: true });
+  groupSvc.modifyMemberRole = () => ({ ok: true });
+  groupSvc.setGroupShutUp = () => ({ ok: true });
+  let uploadedBuf;
+  richMedia.uploadGroupFile = (_gid, info) => {
+    uploadedBuf = info.buffer;
+    return { fileId: "b64-file" };
+  };
+  richMedia.getGroupFileList = () => ({
+    files: [{ fileId: "f-raw", fileName: "raw.txt", fileSize: 42, uploadTime: 100, uploaderUin: 10001, downloadTimes: 3 }],
+    folders: [{ folderId: "d-raw", folderName: "docs", createTime: 90, modifyTime: 95, creatorUin: 10001, totalFileCount: 1 }],
+  });
+
+  const bundle = createMockPluginContext({
+    manifest: { id: "bot-milky" },
+    wrapperNode,
+    account: { uin: "10001", nick: "Y7Bot" },
+  });
+  const inst = milky.attachMilkyPlugin(bundle.ctx);
+  const ws = createMockWsConnection("ws-dedup");
+  inst.events.addWsClient(ws);
+
+  // Unknown message_scene must fail with -400
+  await assert.rejects(
+    () => inst.actions.execute("get_message", { message_scene: "bogus", peer_id: 1, message_seq: 1 }),
+    (err) => err.retcode === -400,
+  );
+
+  // Map-wrapped member list
+  const members = await inst.actions.execute("get_group_member_list", { group_id: 30001 });
+  assert.equal(members.members.length, 1);
+  assert.equal(members.members[0].user_id, 10001);
+
+  // Normalized raw group files & folders
+  const gf = await inst.actions.execute("get_group_files", { group_id: 30001 });
+  assert.equal(gf.files[0].file_id, "f-raw");
+  assert.equal(gf.files[0].file_name, "raw.txt");
+  assert.equal(gf.folders[0].folder_id, "d-raw");
+
+  // base64:// upload succeeds and rejects traversal
+  const b64Upload = await inst.actions.execute("upload_group_file", {
+    group_id: 30001,
+    file_name: "hello.txt",
+    file_uri: "base64://aGVsbG8=",
+  });
+  assert.equal(b64Upload.file_id, "b64-file");
+  assert.equal(uploadedBuf.toString("utf8"), "hello");
+  await assert.rejects(
+    () => inst.actions.execute("upload_group_file", { group_id: 30001, file_name: "bad", file_uri: "../escape" }),
+    (err) => err.retcode === -400,
+  );
+
+  // Newly added Milky v1.3.0 actions
+  await inst.actions.execute("kick_group_member", { group_id: 30001, user_id: 20001 });
+  await inst.actions.execute("set_group_member_admin", { group_id: 30001, user_id: 20001, is_set: true });
+  await inst.actions.execute("set_group_whole_mute", { group_id: 30001, is_mute: true });
+  await inst.actions.execute("delete_friend", { user_id: 20001 });
+  await inst.actions.execute("mark_message_as_read", { message_scene: "friend", peer_id: 20001 });
+  const hist = await inst.actions.execute("get_history_messages", { message_scene: "friend", peer_id: 20001, limit: 10 });
+  assert.equal(hist.messages.length, 1);
+
+  // Deduplication: firing the same nudge from both Msg and Group emits ONCE
+  bundle.ctx.native.hub.dispatch("Msg", "onGroupNudge", [{ groupCode: 30001, senderUin: 20001, receiverUin: 10001 }]);
+  bundle.ctx.native.hub.dispatch("Group", "onGroupNudge", [{ groupCode: 30001, senderUin: 20001, receiverUin: 10001 }]);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(ws.sent.filter((e) => e.event_type === "group_nudge").length, 1);
+
+  await bundle.disposeAll();
+});

@@ -3,8 +3,7 @@
  * `@y7nt/cli` dispatcher (`y7nt init|doctor|link|unlink|migrate|launch|help`).
  */
 
-import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { Y7NT_VERSION } from "@y7nt/core";
 import {
   formatDaemonStatus,
   getDaemonStatus,
@@ -16,6 +15,51 @@ import { scaffoldPlugin, type PluginTemplate } from "./init";
 import { formatLaunchPlan, runZeroDiskLaunch, type LaunchMode } from "./launch";
 import { linkLauncher, unlinkLauncher } from "./link";
 import { formatMigrateResult, migrateProfile } from "./migrate";
+import {
+  formatPluginList,
+  installPlugin,
+  isSafePluginSlug,
+  listPlugins,
+  removePlugin,
+  setPluginEnabled,
+} from "./plugin";
+import {
+  collectStatus,
+  formatStatusReport,
+  probeLoopbackRouter,
+  readRuntimeSnapshot,
+} from "./status";
+
+import { realpathSync } from "node:fs";
+import { resolve } from "node:path";
+
+export {
+  isSafePluginSlug,
+  isStrictChildPath,
+  validateZipEntryName,
+  inspectUnzipListOutput,
+  listPlugins,
+  setPluginEnabled,
+  installPlugin,
+  removePlugin,
+  formatPluginList,
+  type LiteLoaderConfigShape,
+  type PluginListEntry,
+  type PluginListResult,
+  type PluginToggleResult,
+  type PluginInstallResult,
+  type PluginRemoveResult,
+} from "./plugin";
+
+export {
+  collectStatus,
+  formatStatusReport,
+  readRuntimeSnapshot,
+  probeLoopbackRouter,
+  type RuntimeSnapshotCheck,
+  type RouterProbeResult,
+  type StatusReport,
+} from "./status";
 
 export {
   scaffoldPlugin,
@@ -80,15 +124,46 @@ const DEFAULT_IO: CliIO = {
   stderr: (line) => console.error(line),
 };
 
-function parseFlags(args: readonly string[]): {
+const GLOBAL_BOOLEAN_FLAGS = new Set(["help", "version"]);
+
+const COMMAND_BOOLEAN_FLAGS: Readonly<Record<string, ReadonlySet<string>>> = {
+  init: new Set(["bot", "ui", "force"]),
+  doctor: new Set(["json"]),
+  status: new Set(["json"]),
+  migrate: new Set(["skip-redirect-pic", "dry-run"]),
+  launch: new Set(["zero-disk", "dry-run"]),
+  daemon: new Set(["standalone", "foreground", "hmr", "json"]),
+  plugin: new Set(["json", "delete-data", "immediate"]),
+};
+
+function parseBooleanLiteral(flagName: string, raw: string): boolean {
+  const lower = raw.trim().toLowerCase();
+  if (lower === "true" || lower === "1" || lower === "yes") return true;
+  if (lower === "false" || lower === "0" || lower === "no") return false;
+  throw new Error(
+    `Invalid boolean value "${raw}" for flag --${flagName} (expected true/false)`,
+  );
+}
+
+function parseFlags(
+  args: readonly string[],
+  command?: string,
+): {
   flags: Map<string, string | boolean>;
   positionals: string[];
 } {
   const flags = new Map<string, string | boolean>();
   const positionals: string[] = [];
+  const cmdBooleans = command ? COMMAND_BOOLEAN_FLAGS[command] : undefined;
+  const isBoolFlag = (key: string): boolean =>
+    GLOBAL_BOOLEAN_FLAGS.has(key) || Boolean(cmdBooleans?.has(key));
 
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]!;
+    if (arg === "--") {
+      positionals.push(...args.slice(i + 1));
+      break;
+    }
     if (!arg.startsWith("-")) {
       positionals.push(arg);
       continue;
@@ -96,25 +171,17 @@ function parseFlags(args: readonly string[]): {
     if (arg.startsWith("--")) {
       const eq = arg.indexOf("=");
       if (eq > 0) {
-        flags.set(arg.slice(2, eq), arg.slice(eq + 1));
+        const key = arg.slice(2, eq);
+        const val = arg.slice(eq + 1);
+        flags.set(key, isBoolFlag(key) ? parseBooleanLiteral(key, val) : val);
       } else {
         const key = arg.slice(2);
+        if (key.startsWith("no-") && isBoolFlag(key.slice(3))) {
+          flags.set(key.slice(3), false);
+          continue;
+        }
         const next = args[i + 1];
-        if (
-          next !== undefined &&
-          !next.startsWith("-") &&
-          key !== "bot" &&
-          key !== "ui" &&
-          key !== "force" &&
-          key !== "json" &&
-          key !== "help" &&
-          key !== "dry-run" &&
-          key !== "skip-redirect-pic" &&
-          key !== "zero-disk" &&
-          key !== "standalone" &&
-          key !== "foreground" &&
-          key !== "hmr"
-        ) {
+        if (next !== undefined && !next.startsWith("-") && !isBoolFlag(key)) {
           flags.set(key, next);
           i++;
         } else {
@@ -125,6 +192,8 @@ function parseFlags(args: readonly string[]): {
     }
     if (arg === "-h") {
       flags.set("help", true);
+    } else if (arg === "-v") {
+      flags.set("version", true);
     } else if (arg === "-f") {
       flags.set("force", true);
     }
@@ -135,20 +204,27 @@ function parseFlags(args: readonly string[]): {
 
 function getHelpText(): string {
   return [
-    "Y7NT CLI — safe plugin tooling for Electron 40+ hosts",
+    `Y7NT CLI v${Y7NT_VERSION} — safe plugin tooling for Electron 40+ hosts`,
     "",
     "Usage:",
+    "  y7nt --version | -v",
     "  y7nt init [dir] [--bot | --ui] [--id <id>] [--name <name>] [--force]",
-    "  y7nt doctor [--qq-dir <dir>] [--json]",
+    "  y7nt doctor [--qq-dir <dir>] [--profile <dir>] [--json]",
+    "  y7nt status [--qq-dir <dir>] [--profile <dir>] [--json]",
+    "  y7nt plugin list [--profile <dir>] [--json]",
+    "  y7nt plugin enable <slug> [--profile <dir>] [--json]",
+    "  y7nt plugin disable <slug> [--profile <dir>] [--json]",
+    "  y7nt plugin install <path.zip|manifest.json|dir> [--profile <dir>] [--json]",
+    "  y7nt plugin remove <slug> [--profile <dir>] [--delete-data] [--immediate] [--json]",
     "  y7nt link --app-dir <resources/app> --entry <entry.js> [--profile <dir>]",
     "  y7nt unlink --app-dir <resources/app>",
     "  y7nt migrate --from <dir> [--to <dir>] [--skip-redirect-pic] [--dry-run]",
     "  y7nt launch --zero-disk --qq <QQ.exe> [--profile <dir>] [--mode gui|headless] [--dry-run]  (EXPERIMENTAL)",
-    "  y7nt daemon start|status|stop [--profile <dir>] [--standalone] [--port <port>] [--foreground] [--json]",
+    "  y7nt daemon start|status|stop [--profile <dir>] [--standalone[=false]] [--port <port>] [--foreground] [--json]",
     "  y7nt help",
     "",
     "Notes:",
-    "  - `doctor` is strictly read-only.",
+    "  - `doctor` and `status` are strictly read-only and never print tokens.",
     "  - `migrate` never modifies or deletes `--from` (skips .cache/, logs/, ll-perf-probe/perf.log*).",
     "  - `launch --zero-disk` is EXPERIMENTAL: sets child-scoped NODE_OPTIONS only (never modifies global env or app_launcher/index.js).",
     "  - `link`/`unlink` only manage app_launcher/index.js with atomic .bak-y7nt backup.",
@@ -165,10 +241,25 @@ export async function runCli(
     io.stdout(getHelpText());
     return 0;
   }
+  if (command === "--version" || command === "-v" || command === "version") {
+    io.stdout(Y7NT_VERSION);
+    return 0;
+  }
 
-  const { flags, positionals } = parseFlags(rest);
+  let flags: Map<string, string | boolean>;
+  let positionals: string[];
+  try {
+    ({ flags, positionals } = parseFlags(rest, command));
+  } catch (err) {
+    io.stderr(`Error: ${err instanceof Error ? err.message : String(err)}`);
+    return 1;
+  }
   if (flags.get("help")) {
     io.stdout(getHelpText());
+    return 0;
+  }
+  if (flags.get("version")) {
+    io.stdout(Y7NT_VERSION);
     return 0;
   }
 
@@ -202,88 +293,83 @@ export async function runCli(
           typeof flags.get("qq-dir") === "string"
             ? (flags.get("qq-dir") as string)
             : positionals[0];
-        const report = runDoctor({ qqDir });
+        const profileDir =
+          typeof flags.get("profile") === "string"
+            ? (flags.get("profile") as string)
+            : undefined;
+        const report = runDoctor({ qqDir, profile: profileDir });
 
-        // Read-only enrichment: security profile, preload bundle size, lazy settings UI.
-        const cfgPath = join(report.profile.configs, "y7nt-config.json");
-        const rtPath = join(report.profile.configs, "y7nt-runtime.json");
-        const bundlePath = join(report.profile.root, ".cache", "y7nt-preload-bundle.js");
-        const settingsUiPath = join(report.profile.root, ".cache", "y7nt-settings-ui.js");
+        // Read-only enrichment: runtime snapshot, daemon status, plugin health, router loopback check.
+        const runtime = readRuntimeSnapshot(report);
+        const pluginList = listPlugins({ profile: report.profile.root });
+        const daemonStatus = await getDaemonStatus({
+          profile: report.profile.root,
+          timeoutMs: 1_200,
+        });
+        const routerUrl =
+          (daemonStatus.running && daemonStatus.router?.url) || runtime.routerUrl || undefined;
+        const hasRouterToken =
+          (daemonStatus.running && Boolean(daemonStatus.router)) || runtime.hasRouterToken;
+        const routerProbe = await probeLoopbackRouter(routerUrl, hasRouterToken, 1_000);
 
-        let savedProfile: string | undefined;
-        let runtimeMode: string | undefined;
-        let runtimeProfile: string | undefined;
-        let runtimeBundleBytes: number | undefined;
-        let runtimeLazy: boolean | undefined;
+        const securityProfile = runtime.securityProfile ?? "safe";
+        const preloadBundleBytes = runtime.preloadBundleBytes ?? null;
+        const settingsUiLazy = runtime.settingsUiLazy;
+        const settingsUiBytes = runtime.settingsUiBytes ?? null;
 
-        try {
-          if (existsSync(cfgPath)) {
-            const parsed = JSON.parse(readFileSync(cfgPath, "utf8")) as {
-              securityProfile?: unknown;
-            };
-            if (parsed.securityProfile === "safe" || parsed.securityProfile === "bot") {
-              savedProfile = parsed.securityProfile;
-            }
-          }
-        } catch {
-          // Ignore unreadable config
-        }
-
-        try {
-          if (existsSync(rtPath)) {
-            const parsed = JSON.parse(readFileSync(rtPath, "utf8")) as {
-              securityProfile?: unknown;
-              mode?: unknown;
-              preloadBundleBytes?: unknown;
-              settingsUiLazy?: unknown;
-            };
-            if (parsed.securityProfile === "safe" || parsed.securityProfile === "bot") {
-              runtimeProfile = parsed.securityProfile;
-            }
-            if (typeof parsed.mode === "string") runtimeMode = parsed.mode;
-            if (typeof parsed.preloadBundleBytes === "number") {
-              runtimeBundleBytes = parsed.preloadBundleBytes;
-            }
-            if (typeof parsed.settingsUiLazy === "boolean") {
-              runtimeLazy = parsed.settingsUiLazy;
-            }
-          }
-        } catch {
-          // Ignore unreadable runtime snapshot
-        }
-
-        const securityProfile = runtimeProfile ?? savedProfile ?? "safe";
-        let preloadBundleBytes = runtimeBundleBytes;
-        try {
-          if (existsSync(bundlePath)) {
-            preloadBundleBytes = statSync(bundlePath).size;
-          }
-        } catch {
-          // Ignore stat error
-        }
-        const settingsUiLazy = runtimeLazy ?? existsSync(settingsUiPath);
-        let settingsUiBytes: number | undefined;
-        try {
-          if (existsSync(settingsUiPath)) {
-            settingsUiBytes = statSync(settingsUiPath).size;
-          }
-        } catch {
-          // Ignore stat error
-        }
+        const invalidPlugins = pluginList.plugins.filter((p) => !p.valid);
+        const pluginHealth = {
+          total: pluginList.plugins.length,
+          enabled: pluginList.plugins.filter((p) => !p.disabled && !p.pendingDelete).length,
+          disabled: pluginList.plugins.filter((p) => p.disabled && !p.pendingDelete).length,
+          pendingDelete: pluginList.plugins.filter((p) => p.pendingDelete).length,
+          invalid: invalidPlugins.length,
+          invalidSlugs: invalidPlugins.map((p) => p.slug),
+        };
 
         const extraWarnings = [...report.warnings];
-        if (securityProfile === "bot" && (runtimeMode ?? "gui") === "gui") {
+        if (securityProfile === "bot" && (runtime.mode ?? "gui") === "gui") {
           extraWarnings.push(
             "Security profile is set to 'bot' on a GUI profile (wrapper.node hook and local HTTP/WS port are active). Switch to 'safe' in Y7NT Settings or y7nt-config.json for lowest risk.",
+          );
+        }
+        if (runtime.present && runtime.stale) {
+          extraWarnings.push(
+            `Stale y7nt-runtime.json detected (pid ${runtime.pid} is no longer running).`,
+          );
+        }
+        if (invalidPlugins.length > 0) {
+          extraWarnings.push(
+            `${invalidPlugins.length} plugin(s) have invalid/missing manifest.json: ${invalidPlugins.map((p) => p.slug).join(", ")}`,
+          );
+        }
+        if (routerProbe.configured && !routerProbe.reachable) {
+          extraWarnings.push(
+            `Configured router loopback ${routerProbe.url} is unreachable (${routerProbe.error ?? "error"}).`,
           );
         }
 
         const enriched = {
           ...report,
           securityProfile,
-          preloadBundleBytes: preloadBundleBytes ?? null,
+          preloadBundleBytes,
           settingsUiLazy,
-          settingsUiBytes: settingsUiBytes ?? null,
+          settingsUiBytes,
+          runtime,
+          daemon: daemonStatus.running
+            ? {
+                running: true,
+                pid: daemonStatus.pid,
+                uptimeMs: daemonStatus.uptimeMs,
+                mode: daemonStatus.standalone ? "standalone" : "managed",
+                instanceCount: daemonStatus.instances.length,
+              }
+            : {
+                running: false,
+                reason: "reason" in daemonStatus ? daemonStatus.reason : "inactive",
+              },
+          plugins: pluginHealth,
+          router: routerProbe,
           warnings: extraWarnings,
         };
 
@@ -294,8 +380,12 @@ export async function runCli(
           const lines = [
             baseText,
             `Security Prof: ${securityProfile}${securityProfile === "safe" ? " (zero wrapper.node hook, zero local TCP port)" : " (native hook + local Bearer router enabled)"}`,
-            `Preload Size : ${preloadBundleBytes !== undefined ? `${(preloadBundleBytes / 1024).toFixed(1)} KB (${preloadBundleBytes} B)` : "not generated yet"}`,
-            `Settings UI  : ${settingsUiLazy ? `lazy (y7nt://internal/settings-ui.js${settingsUiBytes !== undefined ? `, ${(settingsUiBytes / 1024).toFixed(1)} KB` : ""})` : "inline / not generated"}`,
+            `Preload Size : ${preloadBundleBytes !== null ? `${(preloadBundleBytes / 1024).toFixed(1)} KB (${preloadBundleBytes} B)` : "not generated yet"}`,
+            `Settings UI  : ${settingsUiLazy ? `lazy (y7nt://internal/settings-ui.js${settingsUiBytes !== null ? `, ${(settingsUiBytes / 1024).toFixed(1)} KB` : ""})` : "inline / not generated"}`,
+            `Runtime File : ${runtime.present ? (runtime.stale ? `stale (pid ${runtime.pid} not running)` : `fresh${runtime.pid ? ` (pid ${runtime.pid})` : ""}`) : "not present"}`,
+            `Daemon       : ${daemonStatus.running ? `running (pid=${daemonStatus.pid}, ${daemonStatus.instances.length} instances)` : `stopped (${"reason" in daemonStatus ? daemonStatus.reason : "inactive"})`}`,
+            `Plugins Dir  : ${pluginHealth.total} total (${pluginHealth.enabled} enabled, ${pluginHealth.disabled} disabled, ${pluginHealth.invalid} invalid)`,
+            `Router Probe : ${routerProbe.configured ? `${routerProbe.url} (${routerProbe.reachable ? `HTTP ${routerProbe.statusCode} in ${routerProbe.latencyMs}ms` : `unreachable: ${routerProbe.error ?? "error"}`}, token: ${routerProbe.hasToken ? "redacted" : "none"})` : "disabled"}`,
           ];
           if (extraWarnings.length > 0) {
             lines.push("");
@@ -307,6 +397,103 @@ export async function runCli(
           io.stdout(lines.join("\n"));
         }
         return report.ok ? 0 : 1;
+      }
+
+      case "status": {
+        const qqDir =
+          typeof flags.get("qq-dir") === "string"
+            ? (flags.get("qq-dir") as string)
+            : undefined;
+        const profileDir =
+          typeof flags.get("profile") === "string"
+            ? (flags.get("profile") as string)
+            : undefined;
+        const status = await collectStatus({ qqDir, profile: profileDir });
+        if (flags.get("json")) {
+          io.stdout(JSON.stringify(status, null, 2));
+        } else {
+          io.stdout(formatStatusReport(status));
+        }
+        return 0;
+      }
+
+      case "plugin": {
+        const sub = positionals[0] ?? "list";
+        const profileDir =
+          typeof flags.get("profile") === "string"
+            ? (flags.get("profile") as string)
+            : undefined;
+        if (sub === "list") {
+          const res = listPlugins({ profile: profileDir });
+          if (flags.get("json")) {
+            io.stdout(JSON.stringify(res, null, 2));
+          } else {
+            io.stdout(formatPluginList(res));
+          }
+          return 0;
+        }
+        if (sub === "enable" || sub === "disable") {
+          const slug = positionals[1];
+          if (!slug) {
+            io.stderr(`Usage: y7nt plugin ${sub} <slug> [--profile <dir>] [--json]`);
+            return 1;
+          }
+          const res = setPluginEnabled(slug, sub === "enable", { profile: profileDir });
+          if (flags.get("json")) {
+            io.stdout(JSON.stringify(res, null, 2));
+          } else {
+            io.stdout(
+              res.changed
+                ? `[${res.action}] ${res.slug} (updated ${res.configPath})`
+                : `[noop] ${res.slug} is already ${res.action}`,
+            );
+          }
+          return 0;
+        }
+        if (sub === "install") {
+          const srcPath = positionals[1];
+          if (!srcPath) {
+            io.stderr("Usage: y7nt plugin install <path.zip|manifest.json|dir> [--profile <dir>] [--json]");
+            return 1;
+          }
+          const res = installPlugin(srcPath, { profile: profileDir });
+          if (flags.get("json")) {
+            io.stdout(JSON.stringify(res, null, 2));
+          } else {
+            io.stdout(
+              `[${res.replaced ? "updated" : "installed"}] ${res.slug} (${res.name} v${res.version}) -> ${res.destDir}`,
+            );
+          }
+          return 0;
+        }
+        if (sub === "remove") {
+          const slug = positionals[1];
+          if (!slug) {
+            io.stderr(
+              "Usage: y7nt plugin remove <slug> [--profile <dir>] [--delete-data] [--immediate] [--json]",
+            );
+            return 1;
+          }
+          const res = removePlugin(slug, {
+            profile: profileDir,
+            deleteData: Boolean(flags.get("delete-data")),
+            immediate: Boolean(flags.get("immediate")),
+          });
+          if (flags.get("json")) {
+            io.stdout(JSON.stringify(res, null, 2));
+          } else {
+            io.stdout(
+              res.action === "removed"
+                ? `[removed] ${res.slug} (${res.pluginDir})`
+                : `[queued] ${res.slug} marked for deletion on next restart (deleteData=${res.deleteData})`,
+            );
+          }
+          return 0;
+        }
+        io.stderr(
+          `Unknown plugin subcommand: "${sub}". Expected list, enable, disable, install, or remove.`,
+        );
+        return 1;
       }
 
       case "link": {

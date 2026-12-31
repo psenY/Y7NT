@@ -37,6 +37,7 @@ export interface MilkyMentionSegment {
   data: {
     user_id: number;
     name?: string;
+    at_nt_uid?: string;
   };
 }
 
@@ -196,6 +197,7 @@ export interface MilkyIncomingMessage {
   message_scene: MilkyMessageScene;
   peer_id: number;
   message_seq: number;
+  message_id?: string;
   sender_id: number;
   time: number;
   segments: MilkyMessageSegment[];
@@ -235,6 +237,7 @@ export interface MilkyMessageRecallData {
   message_scene: MilkyMessageScene;
   peer_id: number;
   message_seq: number;
+  message_id?: string;
   sender_id: number;
   operator_id: number;
   display_suffix?: string;

@@ -726,3 +726,263 @@ test("manifest v4 preserves permissions array and raw thumbnail alias key", () =
   assert.equal(withBoth.thumb, "./assets/canonical.png");
   assert.equal(withBoth.thumbnail, "./assets/legacy.png");
 });
+
+test("isSafePluginSlug rejects traversal slugs in parseManifestV4 and discoverLiteLoaderPlugins", () => {
+  const badSlugs = [
+    "",
+    ".",
+    "..",
+    "../escape",
+    "..\\escape",
+    "a/b",
+    "a\\b",
+    "foo..bar",
+    "bad\0slug",
+    "-leading-dash",
+  ];
+  for (const slug of badSlugs) {
+    assert.equal(compat.isSafePluginSlug(slug), false, `expected unsafe slug: ${JSON.stringify(slug)}`);
+    assert.throws(
+      () => compat.parseManifestV4({ ...HK_THEME_MANIFEST, slug }),
+      compat.LiteLoaderManifestError,
+      `parseManifestV4 must reject unsafe slug: ${JSON.stringify(slug)}`,
+    );
+  }
+  assert.equal(compat.isSafePluginSlug("valid_plugin-1.0"), true);
+
+  const tree = createTempPluginTree();
+  try {
+    const evilDir = join(tree.plugins, "evil-plugin");
+    mkdirSync(evilDir, { recursive: true });
+    writeFileSync(
+      join(evilDir, "manifest.json"),
+      JSON.stringify({ ...HK_THEME_MANIFEST, slug: "../../escaped" }),
+      "utf8",
+    );
+    const result = compat.discoverLiteLoaderPlugins(tree.plugins, tree.data, {
+      platform: "win32",
+    });
+    assert.equal(result.plugins.some((p) => p.manifest.slug.includes("escaped")), false);
+    assert.ok(result.warnings.some((w) => w.dir.endsWith("evil-plugin") && /unsafe plugin slug/i.test(w.reason)));
+  } finally {
+    tree.cleanup();
+  }
+});
+
+test("duplicate slug resolution picks higher semver deterministically and reports duplicates", () => {
+  const root = mkdtempSync(join(tmpdir(), "y7nt-dup-slug-"));
+  const pluginsDir = join(root, "plugins");
+  const dataDir = join(root, "data");
+  mkdirSync(pluginsDir, { recursive: true });
+  mkdirSync(dataDir, { recursive: true });
+  try {
+    const write = (folder, version, name) => {
+      const dir = join(pluginsDir, folder);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(
+        join(dir, "manifest.json"),
+        JSON.stringify({
+          manifest_version: 4,
+          type: "framework",
+          name,
+          slug: "euphony",
+          version,
+          platform: ["win32", "linux", "darwin"],
+        }),
+        "utf8",
+      );
+    };
+    // Deliberately put older version in a folder that sorts AFTER newer version
+    write("a-euphony-new", "1.1.1", "Euphony New");
+    write("z-euphony-old", "1.0.0", "Euphony Old");
+
+    assert.ok(compat.compareSemver("1.1.1", "1.0.0") > 0);
+    assert.ok(compat.compareSemver("1.0.0-alpha.1", "1.0.0") < 0);
+    assert.equal(compat.compareSemver("v1.2.3", "1.2.3"), 0);
+
+    const res = compat.discoverLiteLoaderPlugins(pluginsDir, dataDir, { platform: "win32" });
+    assert.equal(res.plugins.length, 1);
+    assert.equal(res.plugins[0].manifest.version, "1.1.1");
+    assert.equal(res.duplicates.length, 1);
+    assert.equal(res.duplicates[0].slug, "euphony");
+    assert.equal(res.duplicates[0].winnerVersion, "1.1.1");
+    assert.equal(res.duplicates[0].droppedVersion, "1.0.0");
+    assert.ok(res.warnings.some((w) => /duplicate slug/i.test(w.reason)));
+
+    // Also test when higher version sorts AFTER older version
+    const dirHigher = join(pluginsDir, "zz-euphony-higher");
+    mkdirSync(dirHigher, { recursive: true });
+    writeFileSync(
+      join(dirHigher, "manifest.json"),
+      JSON.stringify({
+        manifest_version: 4,
+        type: "framework",
+        name: "Euphony Highest",
+        slug: "euphony",
+        version: "1.2.0",
+        platform: ["win32", "linux", "darwin"],
+      }),
+      "utf8",
+    );
+    const res2 = compat.discoverLiteLoaderPlugins(pluginsDir, dataDir, { platform: "win32" });
+    assert.equal(res2.plugins.length, 1);
+    assert.equal(res2.plugins[0].manifest.version, "1.2.0");
+    assert.equal(res2.duplicates.length, 2);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("discovery and adapter expose cycles, missingDependencies, and disabledDependencies with warnings", () => {
+  const root = mkdtempSync(join(tmpdir(), "y7nt-deps-"));
+  const pluginsDir = join(root, "plugins");
+  const dataDir = join(root, "data");
+  mkdirSync(pluginsDir, { recursive: true });
+  mkdirSync(dataDir, { recursive: true });
+  try {
+    const write = (slug, deps = []) => {
+      const dir = join(pluginsDir, slug);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(
+        join(dir, "manifest.json"),
+        JSON.stringify({
+          manifest_version: 4,
+          type: "extension",
+          name: slug,
+          slug,
+          version: "1.0.0",
+          dependencies: deps,
+          platform: ["win32", "linux", "darwin"],
+        }),
+        "utf8",
+      );
+    };
+    write("cycle-a", ["cycle-b"]);
+    write("cycle-b", ["cycle-a"]);
+    write("disabled-lib", []);
+    write("needs-things", ["missing-lib", "disabled-lib"]);
+
+    const res = compat.discoverLiteLoaderPlugins(pluginsDir, dataDir, {
+      platform: "win32",
+      disabledSlugs: ["disabled-lib"],
+    });
+    assert.equal(res.cycles.length, 1);
+    assert.equal(res.missingDependencies.length, 1);
+    assert.equal(res.missingDependencies[0].dependency, "missing-lib");
+    assert.equal(res.disabledDependencies.length, 1);
+    assert.equal(res.disabledDependencies[0].dependency, "disabled-lib");
+    assert.equal(res.disabledDependencies[0].reason, "disabled");
+    assert.ok(res.warnings.some((w) => /cycle/i.test(w.reason)));
+    assert.ok(res.warnings.some((w) => /missing dependency/i.test(w.reason)));
+    assert.ok(res.warnings.some((w) => /disabled plugin/i.test(w.reason)));
+
+    const adapter = compat.createLiteLoaderCompatAdapter({
+      paths: { root, profile: root, data: dataDir, plugins: pluginsDir },
+      discoveryOptions: { platform: "win32", disabledSlugs: ["disabled-lib"] },
+    });
+    assert.equal(adapter.cycles.length, 1);
+    assert.equal(adapter.missingDependencies.length, 1);
+    assert.equal(adapter.disabledDependencies.length, 1);
+    adapter.dispose();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("local:// supports Range 206/416, HEAD, directory 403, new MIME/media exts, and case-insensitive %00 rejection", async () => {
+  const root = mkdtempSync(join(tmpdir(), "y7nt-local-range-"));
+  const outside = mkdtempSync(join(tmpdir(), "y7nt-local-range-out-"));
+  try {
+    const dataFile = join(root, "sample.bin");
+    writeFileSync(dataFile, Buffer.from("0123456789ABCDEF"));
+    const subDir = join(root, "subdir");
+    mkdirSync(subDir, { recursive: true });
+
+    const handler = compat.createLocalProtocolHandler({
+      allowedRoots: [root],
+      allowMediaOutsideRoots: true,
+      virtualAssets: new Map([
+        ["root/v.bin", { body: Buffer.from("ABCDEFGHIJ"), contentType: "application/octet-stream" }],
+      ]),
+    });
+
+    const dataUrl = compat.pathToLocalProtocolUrl(dataFile);
+
+    // 206 closed range
+    const r206 = await handler(new Request(dataUrl, { headers: { Range: "bytes=2-5" } }));
+    assert.equal(r206.status, 206);
+    assert.equal(r206.headers.get("accept-ranges"), "bytes");
+    assert.equal(r206.headers.get("content-range"), "bytes 2-5/16");
+    assert.equal(r206.headers.get("content-length"), "4");
+    assert.equal(await r206.text(), "2345");
+
+    // 206 suffix range
+    const rSuffix = await handler(new Request(dataUrl, { headers: { Range: "bytes=-4" } }));
+    assert.equal(rSuffix.status, 206);
+    assert.equal(rSuffix.headers.get("content-range"), "bytes 12-15/16");
+    assert.equal(await rSuffix.text(), "CDEF");
+
+    // 416 unsatisfiable range
+    const r416 = await handler(new Request(dataUrl, { headers: { Range: "bytes=99-100" } }));
+    assert.equal(r416.status, 416);
+    assert.equal(r416.headers.get("content-range"), "bytes */16");
+
+    // HEAD 200 and HEAD 206
+    const h200 = await handler(new Request(dataUrl, { method: "HEAD" }));
+    assert.equal(h200.status, 200);
+    assert.equal(h200.headers.get("content-length"), "16");
+    assert.equal(h200.headers.get("accept-ranges"), "bytes");
+    assert.equal((await h200.arrayBuffer()).byteLength, 0);
+
+    const h206 = await handler(new Request(dataUrl, { method: "HEAD", headers: { Range: "bytes=0-3" } }));
+    assert.equal(h206.status, 206);
+    assert.equal(h206.headers.get("content-range"), "bytes 0-3/16");
+    assert.equal((await h206.arrayBuffer()).byteLength, 0);
+
+    // Virtual asset Range & HEAD
+    const v206 = await handler(new Request("local://root/v.bin", { headers: { Range: "bytes=1-4" } }));
+    assert.equal(v206.status, 206);
+    assert.equal(await v206.text(), "BCDE");
+    const vHead = await handler(new Request("local://root/v.bin", { method: "HEAD" }));
+    assert.equal(vHead.status, 200);
+    assert.equal((await vHead.arrayBuffer()).byteLength, 0);
+
+    // Directory request returns 403 instead of 500 EISDIR
+    const dirResp = await handler(new Request(compat.pathToLocalProtocolUrl(subDir)));
+    assert.equal(dirResp.status, 403);
+
+    // New font/audio/video MIME types & allowMediaOutsideRoots allowlist
+    const expectedMimes = [
+      ["font.otf", "font/otf"],
+      ["font.eot", "application/vnd.ms-fontobject"],
+      ["voice.opus", "audio/opus"],
+      ["voice.aac", "audio/aac"],
+      ["clip.mkv", "video/x-matroska"],
+      ["clip.mov", "video/quicktime"],
+    ];
+    for (const [name, mime] of expectedMimes) {
+      const f = join(outside, name);
+      writeFileSync(f, Buffer.from("MEDIA"));
+      const resp = await handler(new Request(compat.pathToLocalProtocolUrl(f)));
+      assert.equal(resp.status, 200, `expected 200 for ${name}`);
+      assert.equal(resp.headers.get("content-type"), mime, `wrong MIME for ${name}`);
+    }
+
+    // Explicit platform: "linux" extname check for new media extension
+    assert.equal(
+      compat.resolveLocalProtocolUrl("local:///tmp/outside/clip.opus", {
+        allowedRoots: ["/tmp/profile"],
+        allowMediaOutsideRoots: true,
+        platform: "linux",
+      }),
+      "/tmp/outside/clip.opus",
+    );
+
+    // Null byte check
+    const nullResp = await handler({ url: `${compat.pathToLocalProtocolUrl(root)}/a%00b.js` });
+    assert.equal(nullResp.status, 403);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(outside, { recursive: true, force: true });
+  }
+});

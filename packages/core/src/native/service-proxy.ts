@@ -22,6 +22,7 @@ import type {
 import type { DualBridge } from "./dual-bridge";
 import { normalizeServiceName } from "./multicast-hub";
 import {
+  deleteInitRecord,
   getInitRecord,
   getNativeRelay,
   getRecordedProxy,
@@ -289,7 +290,7 @@ export function wrapEngineProxy(
       args,
       { bridge: options.bridge, defaultOrigin: options.defaultOrigin ?? "host" },
     );
-    markInitialized(rawEngine, ENGINE_INIT_KEY, result, relay);
+    recordInitWithRetryOnFailure(rawEngine, ENGINE_INIT_KEY, result, relay);
     return result;
   };
 
@@ -324,6 +325,49 @@ export function wrapEngineProxy(
   return recordProxy(rawEngine, proxy, "engine", relay);
 }
 
+function isFailedInitResult(result: unknown): boolean {
+  if (!result || typeof result !== "object") {
+    return false;
+  }
+  const rec = result as Record<string, unknown>;
+  if (typeof rec.result === "number" && rec.result !== 0) {
+    return true;
+  }
+  if (typeof rec.errCode === "number" && rec.errCode !== 0) {
+    return true;
+  }
+  return false;
+}
+
+function recordInitWithRetryOnFailure(
+  target: object,
+  key: string,
+  result: unknown,
+  relay: NativeRelay,
+): void {
+  if (isFailedInitResult(result)) {
+    deleteInitRecord(target, key, relay);
+    return;
+  }
+  markInitialized(target, key, result, relay);
+  if (
+    result !== null &&
+    (typeof result === "object" || typeof result === "function") &&
+    typeof (result as PromiseLike<unknown>).then === "function"
+  ) {
+    void (result as PromiseLike<unknown>).then(
+      (resolved) => {
+        if (isFailedInitResult(resolved)) {
+          deleteInitRecord(target, key, relay);
+        }
+      },
+      () => {
+        deleteInitRecord(target, key, relay);
+      },
+    );
+  }
+}
+
 export interface SessionProxyWrapper {
   readonly raw: NodeIQQNTWrapperSessionLike;
   readonly proxy: NodeIQQNTWrapperSessionLike;
@@ -331,6 +375,8 @@ export interface SessionProxyWrapper {
     name: string,
   ): KernelServiceProxy<TService> | undefined;
   listServices(): string[];
+  clearServiceCache(): void;
+  disposeObservers(): void;
 }
 
 function discoverServiceNames(rawSession: Record<string, unknown>): string[] {
@@ -530,7 +576,7 @@ function registerAndObserveSessionMethods(
   rawSession: NodeIQQNTWrapperSessionLike,
   options: ServiceProxyOptions,
   relay: NativeRelay,
-): void {
+): () => void {
   const state = getRelayState(rawSession, relay);
 
   let initObservers = state.meta.get(SESSION_INIT_OBSERVERS_META_KEY) as
@@ -549,12 +595,23 @@ function registerAndObserveSessionMethods(
     state.meta.set(SESSION_OFFLINE_OBSERVERS_META_KEY, offlineObservers);
   }
 
-  if (options.onSessionInitObserved) {
-    initObservers.add(options.onSessionInitObserved);
+  const initObs = options.onSessionInitObserved;
+  const offlineObs = options.onSessionOffline;
+  if (initObs) {
+    initObservers.add(initObs);
   }
-  if (options.onSessionOffline) {
-    offlineObservers.add(options.onSessionOffline);
+  if (offlineObs) {
+    offlineObservers.add(offlineObs);
   }
+
+  const unsubscribe = (): void => {
+    if (initObs) {
+      initObservers?.delete(initObs);
+    }
+    if (offlineObs) {
+      offlineObservers?.delete(offlineObs);
+    }
+  };
 
   let patchedSet = state.meta.get(SESSION_PATCHED_METHODS_KEY) as
     | Set<string>
@@ -656,6 +713,8 @@ function registerAndObserveSessionMethods(
       },
     patchedSet,
   );
+
+  return unsubscribe;
 }
 
 /**
@@ -680,14 +739,35 @@ export function wrapSessionProxy(
   ) {
     // Still register any newly supplied observers without double-wrapping.
     if (options.onSessionInitObserved || options.onSessionOffline) {
-      registerAndObserveSessionMethods(rawSession, options, relay);
+      const off = registerAndObserveSessionMethods(rawSession, options, relay);
+      const prevDispose = stateMap.disposeObservers;
+      (stateMap as { disposeObservers: () => void }).disposeObservers = () => {
+        off();
+        prevDispose?.();
+      };
     }
     return stateMap;
   }
 
-  registerAndObserveSessionMethods(rawSession, options, relay);
-
   const serviceCache = new Map<string, KernelServiceProxy>();
+  const clearServiceCache = (): void => {
+    serviceCache.clear();
+  };
+
+  const mergedOptions: ServiceProxyOptions = {
+    ...options,
+    onSessionOffline: (session, reason) => {
+      clearServiceCache();
+      deleteInitRecord(rawSession, SESSION_INIT_KEY, relay);
+      options.onSessionOffline?.(session, reason);
+    },
+  };
+
+  const offObservers = registerAndObserveSessionMethods(
+    rawSession,
+    mergedOptions,
+    relay,
+  );
 
   const getService = <TService = Record<string, unknown>>(
     name: string,
@@ -751,7 +831,7 @@ export function wrapSessionProxy(
               defaultOrigin: options.defaultOrigin ?? "host",
             },
           );
-          markInitialized(rawSession, SESSION_INIT_KEY, result, relay);
+          recordInitWithRetryOnFailure(rawSession, SESSION_INIT_KEY, result, relay);
           return result;
         };
       }
@@ -782,6 +862,8 @@ export function wrapSessionProxy(
       proxy,
       getService,
       listServices: () => discoverServiceNames(rawSession),
+      clearServiceCache,
+      disposeObservers: offObservers,
     },
     { [SESSION_WRAPPER_META_KEY]: true },
   );
@@ -997,6 +1079,21 @@ function wrapSessionCtorProxy(
  * observe and attach guarded proxies internally while ALWAYS returning the
  * **RAW** N-API instance to the caller (`major.node`) so `napi_unwrap` never fails.
  */
+const WRAPPER_CALLBACKS_META_KEY = Symbol.for("y7nt.wrapperCallbacksRef");
+
+interface WrapperCallbacksRef {
+  options: ServiceProxyOptions & {
+    onEngine?: (
+      engine: NodeIQQNTWrapperEngineLike,
+      rawEngine: NodeIQQNTWrapperEngineLike,
+    ) => void;
+    onSession?: (
+      session: SessionProxyWrapper,
+      rawSession: NodeIQQNTWrapperSessionLike,
+    ) => void;
+  };
+}
+
 export function wrapWrapperExports(
   rawExports: WrapperExports,
   options: ServiceProxyOptions & {
@@ -1011,23 +1108,72 @@ export function wrapWrapperExports(
   } = {},
 ): WrapperExports {
   const relay = options.relay ?? getNativeRelay();
+  const state = getRelayState(rawExports, relay);
+  const existingRef = state.meta.get(WRAPPER_CALLBACKS_META_KEY) as
+    | WrapperCallbacksRef
+    | undefined;
   const cached = getRecordedProxy<WrapperExports>(rawExports, relay);
   if (cached) {
+    // HMR safety: update active host callbacks so new onEngine/onSession handlers are never dropped.
+    if (existingRef) {
+      existingRef.options = options;
+    } else {
+      state.meta.set(WRAPPER_CALLBACKS_META_KEY, { options });
+    }
     return cached;
   }
+
+  const callbacksRef: WrapperCallbacksRef = { options };
+  state.meta.set(WRAPPER_CALLBACKS_META_KEY, callbacksRef);
+
+  const dynamicOptions: ServiceProxyOptions & {
+    onEngine?: (
+      engine: NodeIQQNTWrapperEngineLike,
+      rawEngine: NodeIQQNTWrapperEngineLike,
+    ) => void;
+    onSession?: (
+      session: SessionProxyWrapper,
+      rawSession: NodeIQQNTWrapperSessionLike,
+    ) => void;
+  } = {
+    get relay() {
+      return callbacksRef.options.relay;
+    },
+    get bridge() {
+      return callbacksRef.options.bridge;
+    },
+    get onWarn() {
+      return callbacksRef.options.onWarn;
+    },
+    get defaultOrigin() {
+      return callbacksRef.options.defaultOrigin;
+    },
+    get onSessionInitObserved() {
+      return callbacksRef.options.onSessionInitObserved;
+    },
+    get onSessionOffline() {
+      return callbacksRef.options.onSessionOffline;
+    },
+    onEngine: (engine, rawEngine) => {
+      callbacksRef.options.onEngine?.(engine, rawEngine);
+    },
+    onSession: (session, rawSession) => {
+      callbacksRef.options.onSession?.(session, rawSession);
+    },
+  };
 
   const origEngineCtor = rawExports.NodeIQQNTWrapperEngine;
   const proxiedEngineCtor =
     origEngineCtor &&
     (typeof origEngineCtor === "object" || typeof origEngineCtor === "function")
-      ? wrapEngineCtorProxy(origEngineCtor, options)
+      ? wrapEngineCtorProxy(origEngineCtor, dynamicOptions)
       : undefined;
 
   const origSessionCtor = rawExports.NodeIQQNTWrapperSession;
   const proxiedSessionCtor =
     origSessionCtor &&
     (typeof origSessionCtor === "object" || typeof origSessionCtor === "function")
-      ? wrapSessionCtorProxy(origSessionCtor, options)
+      ? wrapSessionCtorProxy(origSessionCtor, dynamicOptions)
       : undefined;
 
   const shadow = Object.create(null) as WrapperExports;

@@ -8,22 +8,24 @@
  * Clean-room MIT implementation.
  */
 
+import { fileURLToPath } from "node:url";
 import type { KernelServiceProxy, PluginContext } from "@y7nt/sdk";
 import {
   messageSceneToChatType,
   milkySegmentsToNtqqElements,
   ntqqFriendToMilky,
+  ntqqGroupFileToMilky,
+  ntqqGroupFolderToMilky,
   ntqqGroupMemberToMilky,
   ntqqGroupToMilky,
   ntqqMessageToMilkyMessage,
+  parseMessageScene,
   type NtqqRawMessage,
 } from "./mapper";
 import {
   MILKY_PROTOCOL_VERSION,
   MilkyError,
   type MilkyApiCategory,
-  type MilkyGroupFileEntity,
-  type MilkyGroupFolderEntity,
   type MilkyImplInfo,
   type MilkyMessageScene,
   type MilkyMessageSegment,
@@ -159,6 +161,71 @@ function isArgc3MismatchError(err: unknown): boolean {
   return /3\s+arguments?|argc\s*==\s*3/i.test(text);
 }
 
+const MAX_BASE64_UPLOAD_BYTES = 64 * 1024 * 1024; // 64 MiB
+
+function resolveSafeUploadSource(
+  fileUri: string | undefined,
+  fileBuffer: Uint8Array | undefined,
+): { filePath?: string; buffer?: Uint8Array } {
+  if (fileBuffer) {
+    return { buffer: fileBuffer };
+  }
+  if (!fileUri) {
+    throw new MilkyError(
+      'Either "file_uri" or "file_buffer" must be provided',
+      -400,
+      400,
+    );
+  }
+  if (fileUri.includes("\0")) {
+    throw new MilkyError('Invalid "file_uri": contains NUL byte', -400, 400);
+  }
+  if (fileUri.startsWith("base64://")) {
+    const b64 = fileUri.slice("base64://".length);
+    const estBytes = Math.floor((b64.length * 3) / 4);
+    if (estBytes > MAX_BASE64_UPLOAD_BYTES) {
+      throw new MilkyError("Base64 upload exceeds 64 MiB limit", -400, 400);
+    }
+    return { buffer: Buffer.from(b64, "base64") };
+  }
+  if (fileUri.startsWith("file://")) {
+    let localPath: string;
+    try {
+      localPath = fileURLToPath(fileUri);
+    } catch {
+      throw new MilkyError(`Invalid file:// URI "${fileUri}"`, -400, 400);
+    }
+    if (localPath.includes("\0") || localPath.split(/[\\/]+/).some((s) => s === "..")) {
+      throw new MilkyError("Invalid file:// URI path traversal rejected", -400, 400);
+    }
+    return { filePath: localPath };
+  }
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(fileUri)) {
+    throw new MilkyError(
+      `Unsupported upload URI scheme in "${fileUri}"; use file://, base64://, or file_buffer`,
+      -400,
+      400,
+    );
+  }
+  if (fileUri.split(/[\\/]+/).some((s) => s === "..")) {
+    throw new MilkyError('Invalid "file_uri": path traversal rejected', -400, 400);
+  }
+  return { filePath: fileUri };
+}
+
+function requireMessageScene(params: Record<string, unknown>, key = "message_scene"): MilkyMessageScene {
+  const raw = requireString(params, key);
+  const scene = parseMessageScene(raw);
+  if (!scene) {
+    throw new MilkyError(
+      `Invalid "${key}" value "${raw}"; expected "friend", "group", or "temp"`,
+      -400,
+      400,
+    );
+  }
+  return scene;
+}
+
 function extractWrappedList(
   raw: unknown,
   candidateKeys: readonly string[],
@@ -188,6 +255,9 @@ function extractWrappedList(
   if (Array.isArray(raw)) {
     return flattenIfNested(raw);
   }
+  if (raw instanceof Map) {
+    return flattenIfNested([...raw.values()]);
+  }
   if (!raw || typeof raw !== "object") {
     return [];
   }
@@ -196,6 +266,14 @@ function extractWrappedList(
     const val = rec[key];
     if (Array.isArray(val)) {
       return flattenIfNested(val);
+    }
+    if (val instanceof Map) {
+      return flattenIfNested([...val.values()]);
+    }
+    if (val && typeof val === "object" && key === "result") {
+      const inner = (val as Record<string, unknown>).infos;
+      if (inner instanceof Map) return flattenIfNested([...inner.values()]);
+      if (Array.isArray(inner)) return flattenIfNested(inner);
     }
   }
   return [];
@@ -213,6 +291,73 @@ function getProtocolPlatform(): MilkyImplInfo["qq_protocol_type"] {
 }
 
 function buildActionDefinitions(): MilkyActionDefinition[] {
+  const uidCache = new Map<string, string>();
+
+  const resolvePeerUid = async (
+    scene: MilkyMessageScene,
+    peerId: number,
+    ctx: PluginContext<MilkyPluginConfig>,
+  ): Promise<string> => {
+    const fallback = String(peerId);
+    if (scene === "group") return fallback;
+    const cached = uidCache.get(fallback);
+    if (cached) return cached;
+
+    try {
+      const buddySvc = ctx.native.getService("Buddy");
+      if (buddySvc) {
+        if (typeof buddySvc.raw.getUidByUin === "function") {
+          const res = await buddySvc.call<unknown>("getUidByUin", [fallback], { origin: "bot" });
+          if (typeof res === "string" && res.length > 0) {
+            uidCache.set(fallback, res);
+            return res;
+          }
+          if (res && typeof res === "object") {
+            const mapped = (res as Record<string, unknown>)[fallback] ?? (res as Record<string, unknown>).uid;
+            if (typeof mapped === "string" && mapped.length > 0) {
+              uidCache.set(fallback, mapped);
+              return mapped;
+            }
+          }
+        }
+        const getter = typeof buddySvc.raw.getBuddyInfo === "function" ? "getBuddyInfo" : undefined;
+        if (getter) {
+          const info = await buddySvc.call<Record<string, unknown> | undefined>(getter, [peerId, false], {
+            origin: "bot",
+          });
+          if (info && typeof info.uid === "string" && info.uid.length > 0) {
+            uidCache.set(fallback, info.uid);
+            return info.uid;
+          }
+        }
+      }
+    } catch {
+      // Fail soft to numeric string when service doesn't support uid resolution.
+    }
+    return fallback;
+  };
+
+  const enrichMentionUids = async (
+    segments: MilkyMessageSegment[],
+    ctx: PluginContext<MilkyPluginConfig>,
+  ): Promise<MilkyMessageSegment[]> => {
+    const out: MilkyMessageSegment[] = [];
+    for (const seg of segments) {
+      if (seg.type === "mention" && !seg.data.at_nt_uid && seg.data.user_id > 0) {
+        const resolved = await resolvePeerUid("friend", seg.data.user_id, ctx);
+        if (resolved && resolved !== String(seg.data.user_id)) {
+          out.push({
+            type: "mention",
+            data: { ...seg.data, at_nt_uid: resolved },
+          });
+          continue;
+        }
+      }
+      out.push(seg);
+    }
+    return out;
+  };
+
   const sendMessage = async (
     scene: MilkyMessageScene,
     peerId: number,
@@ -221,12 +366,14 @@ function buildActionDefinitions(): MilkyActionDefinition[] {
   ) => {
     requireLoggedIn(ctx);
     const msgSvc = requireService(ctx, "Msg");
+    const peerUid = await resolvePeerUid(scene, peerId, ctx);
     const peer = {
       chatType: messageSceneToChatType(scene),
-      peerUid: String(peerId),
+      peerUid,
       guildId: "",
     };
-    const elements = milkySegmentsToNtqqElements(segments);
+    const enrichedSegments = await enrichMentionUids(segments, ctx);
+    const elements = milkySegmentsToNtqqElements(enrichedSegments);
     const res = await callNativeMethod<Record<string, unknown>>(
       msgSvc,
       "sendMsg",
@@ -246,9 +393,10 @@ function buildActionDefinitions(): MilkyActionDefinition[] {
   ) => {
     requireLoggedIn(ctx);
     const msgSvc = requireService(ctx, "Msg");
+    const peerUid = await resolvePeerUid(scene, peerId, ctx);
     const peer = {
       chatType: messageSceneToChatType(scene),
-      peerUid: String(peerId),
+      peerUid,
       guildId: "",
     };
     await callNativeMethod(msgSvc, "recallMsg", [peer, [String(messageSeq)]]);
@@ -310,33 +458,48 @@ function buildActionDefinitions(): MilkyActionDefinition[] {
         const hasV2 = typeof buddySvc.raw.getBuddyListV2 === "function";
 
         let raw: unknown;
+        const callBuddyV2 = async (prefer3Args = false): Promise<unknown> => {
+          if (prefer3Args) {
+            try {
+              return await callNativeMethod<unknown>(buddySvc, "getBuddyListV2", [
+                noCache,
+                0,
+                "",
+              ]);
+            } catch (err) {
+              const text = err instanceof Error ? err.message : String(err);
+              if (/1\s+argument|argc\s*==\s*1/i.test(text)) {
+                return callNativeMethod<unknown>(buddySvc, "getBuddyListV2", [
+                  noCache,
+                ]);
+              }
+              throw err;
+            }
+          }
+          try {
+            return await callNativeMethod<unknown>(buddySvc, "getBuddyListV2", [
+              noCache,
+            ]);
+          } catch (err) {
+            if (isArgc3MismatchError(err)) {
+              return callNativeMethod<unknown>(buddySvc, "getBuddyListV2", [
+                noCache,
+                0,
+                "",
+              ]);
+            }
+            throw err;
+          }
+        };
         if (hasV1) {
           raw = await callNativeMethod<unknown>(buddySvc, "getBuddyList", [
             noCache,
           ]);
           if (!hasWrappedListKey(raw, buddyListKeys) && hasV2) {
-            raw = await callNativeMethod<unknown>(buddySvc, "getBuddyListV2", [
-              noCache,
-              0,
-              "",
-            ]);
+            raw = await callBuddyV2(true);
           }
         } else if (hasV2) {
-          try {
-            raw = await callNativeMethod<unknown>(buddySvc, "getBuddyListV2", [
-              noCache,
-            ]);
-          } catch (err) {
-            if (isArgc3MismatchError(err)) {
-              raw = await callNativeMethod<unknown>(
-                buddySvc,
-                "getBuddyListV2",
-                [noCache, 0, ""],
-              );
-            } else {
-              throw err;
-            }
-          }
+          raw = await callBuddyV2(false);
         } else {
           raw = await callNativeMethod<unknown>(buddySvc, "getBuddyList", [
             noCache,
@@ -415,6 +578,26 @@ function buildActionDefinitions(): MilkyActionDefinition[] {
       },
     },
 
+    {
+      name: "delete_friend",
+      category: "friend",
+      description: "Deletes a friend by user_id.",
+      handler: async (params, ctx) => {
+        requireLoggedIn(ctx);
+        const userId = requireNumber(params, "user_id");
+        const uid = await resolvePeerUid("friend", userId, ctx);
+        const buddySvc = requireService(ctx, "Buddy");
+        await callNativeMethod(buddySvc, "delBuddy", [
+          {
+            friendUid: uid,
+            tempBlock: Boolean(params.temp_block),
+            tempBothDel: Boolean(params.temp_both_del),
+          },
+        ]);
+        return {};
+      },
+    },
+
     // -----------------------------------------------------------------------
     // Category: group
     // -----------------------------------------------------------------------
@@ -473,7 +656,14 @@ function buildActionDefinitions(): MilkyActionDefinition[] {
           "getMemberList",
           [String(groupId), Boolean(params.no_cache)],
         );
-        const list = Array.isArray(raw) ? raw : [];
+        const list = extractWrappedList(raw, [
+          "infos",
+          "members",
+          "memberList",
+          "list",
+          "result",
+          "data",
+        ]);
         return {
           members: list.map((item) =>
             ntqqGroupMemberToMilky((item ?? {}) as Record<string, unknown>),
@@ -548,10 +738,67 @@ function buildActionDefinitions(): MilkyActionDefinition[] {
         const groupId = requireNumber(params, "group_id");
         const userId = requireNumber(params, "user_id");
         const duration = requireNumber(params, "duration");
+        const uid = await resolvePeerUid("friend", userId, ctx);
         const groupSvc = requireService(ctx, "Group");
         await callNativeMethod(groupSvc, "setMemberShutUp", [
           String(groupId),
-          [{ uid: String(userId), timeStamp: duration }],
+          [{ uid, timeStamp: duration }],
+        ]);
+        return {};
+      },
+    },
+    {
+      name: "set_group_whole_mute",
+      category: "group",
+      description: "Enables or disables whole-group mute.",
+      handler: async (params, ctx) => {
+        requireLoggedIn(ctx);
+        const groupId = requireNumber(params, "group_id");
+        const isMute = params.is_mute === undefined ? true : Boolean(params.is_mute);
+        const groupSvc = requireService(ctx, "Group");
+        await callNativeMethod(groupSvc, "setGroupShutUp", [
+          String(groupId),
+          isMute,
+        ]);
+        return {};
+      },
+    },
+    {
+      name: "set_group_member_admin",
+      category: "group",
+      description: "Promotes or demotes a group member's admin role.",
+      handler: async (params, ctx) => {
+        requireLoggedIn(ctx);
+        const groupId = requireNumber(params, "group_id");
+        const userId = requireNumber(params, "user_id");
+        const isSet = params.is_set === undefined ? true : Boolean(params.is_set);
+        const uid = await resolvePeerUid("friend", userId, ctx);
+        const groupSvc = requireService(ctx, "Group");
+        // NTQQ roles: 3 = admin, 2 = member
+        await callNativeMethod(groupSvc, "modifyMemberRole", [
+          String(groupId),
+          uid,
+          isSet ? 3 : 2,
+        ]);
+        return {};
+      },
+    },
+    {
+      name: "kick_group_member",
+      category: "group",
+      description: "Removes a member from a group.",
+      handler: async (params, ctx) => {
+        requireLoggedIn(ctx);
+        const groupId = requireNumber(params, "group_id");
+        const userId = requireNumber(params, "user_id");
+        const rejectAddRequest = Boolean(params.reject_add_request);
+        const uid = await resolvePeerUid("friend", userId, ctx);
+        const groupSvc = requireService(ctx, "Group");
+        await callNativeMethod(groupSvc, "kickMember", [
+          String(groupId),
+          [uid],
+          rejectAddRequest,
+          "",
         ]);
         return {};
       },
@@ -614,13 +861,14 @@ function buildActionDefinitions(): MilkyActionDefinition[] {
       description: "Fetches a message by scene, peer ID, and sequence number.",
       handler: async (params, ctx) => {
         requireLoggedIn(ctx);
-        const scene = requireString(params, "message_scene") as MilkyMessageScene;
+        const scene = requireMessageScene(params, "message_scene");
         const peerId = requireNumber(params, "peer_id");
         const messageSeq = requireNumber(params, "message_seq");
         const msgSvc = requireService(ctx, "Msg");
+        const peerUid = await resolvePeerUid(scene, peerId, ctx);
         const peer = {
           chatType: messageSceneToChatType(scene),
-          peerUid: String(peerId),
+          peerUid,
           guildId: "",
         };
         const raw = await callNativeMethod<NtqqRawMessage | undefined>(
@@ -632,6 +880,66 @@ function buildActionDefinitions(): MilkyActionDefinition[] {
           throw new MilkyError(`Message ${messageSeq} not found`, -404, 404);
         }
         return { message: ntqqMessageToMilkyMessage(raw) };
+      },
+    },
+    {
+      name: "get_history_messages",
+      category: "message",
+      description: "Fetches history messages for a conversation.",
+      handler: async (params, ctx) => {
+        requireLoggedIn(ctx);
+        const scene = requireMessageScene(params, "message_scene");
+        const peerId = requireNumber(params, "peer_id");
+        const limit =
+          params.limit !== undefined ? Math.max(1, Math.min(100, requireNumber(params, "limit"))) : 20;
+        const startSeq =
+          params.start_message_seq !== undefined ? String(requireNumber(params, "start_message_seq")) : "0";
+        const msgSvc = requireService(ctx, "Msg");
+        const peerUid = await resolvePeerUid(scene, peerId, ctx);
+        const peer = {
+          chatType: messageSceneToChatType(scene),
+          peerUid,
+          guildId: "",
+        };
+        const method =
+          typeof msgSvc.raw.getMsgsIncludeSelf === "function"
+            ? "getMsgsIncludeSelf"
+            : "getAioFirstViewLatestMsgs";
+        const raw = await callNativeMethod<unknown>(msgSvc, method, [
+          peer,
+          startSeq,
+          limit,
+          true,
+        ]);
+        const list = extractWrappedList(raw, ["msgList", "messages", "list", "data"]);
+        const messages = list.map((item) =>
+          ntqqMessageToMilkyMessage((item ?? {}) as NtqqRawMessage),
+        );
+        return {
+          messages,
+          ...(messages.length > 0
+            ? { next_message_seq: messages[messages.length - 1]!.message_seq }
+            : {}),
+        };
+      },
+    },
+    {
+      name: "mark_message_as_read",
+      category: "message",
+      description: "Marks a conversation's messages as read.",
+      handler: async (params, ctx) => {
+        requireLoggedIn(ctx);
+        const scene = requireMessageScene(params, "message_scene");
+        const peerId = requireNumber(params, "peer_id");
+        const msgSvc = requireService(ctx, "Msg");
+        const peerUid = await resolvePeerUid(scene, peerId, ctx);
+        const peer = {
+          chatType: messageSceneToChatType(scene),
+          peerUid,
+          guildId: "",
+        };
+        await callNativeMethod(msgSvc, "setMsgRead", [peer]);
+        return {};
       },
     },
     {
@@ -673,13 +981,7 @@ function buildActionDefinitions(): MilkyActionDefinition[] {
         const fileUri = typeof params.file_uri === "string" ? params.file_uri : undefined;
         const fileBuffer =
           params.file_buffer instanceof Uint8Array ? params.file_buffer : undefined;
-        if (!fileUri && !fileBuffer) {
-          throw new MilkyError(
-            'Either "file_uri" or "file_buffer" must be provided',
-            -400,
-            400,
-          );
-        }
+        const source = resolveSafeUploadSource(fileUri, fileBuffer);
         const richMedia = requireService(ctx, "RichMedia");
         const res = await callNativeMethod<Record<string, unknown>>(
           richMedia,
@@ -689,8 +991,8 @@ function buildActionDefinitions(): MilkyActionDefinition[] {
             {
               fileName,
               parentFolderId,
-              ...(fileUri ? { filePath: fileUri } : {}),
-              ...(fileBuffer ? { buffer: fileBuffer } : {}), // zero-copy ref
+              ...(source.filePath ? { filePath: source.filePath } : {}),
+              ...(source.buffer ? { buffer: source.buffer } : {}), // zero-copy ref
             },
           ],
         );
@@ -715,10 +1017,14 @@ function buildActionDefinitions(): MilkyActionDefinition[] {
           [String(groupId), parentFolderId],
         );
         const files = Array.isArray(raw?.files)
-          ? (raw.files as MilkyGroupFileEntity[])
+          ? raw.files.map((item) =>
+              ntqqGroupFileToMilky((item ?? {}) as Record<string, unknown>, groupId),
+            )
           : [];
         const folders = Array.isArray(raw?.folders)
-          ? (raw.folders as MilkyGroupFolderEntity[])
+          ? raw.folders.map((item) =>
+              ntqqGroupFolderToMilky((item ?? {}) as Record<string, unknown>, groupId),
+            )
           : [];
         return { files, folders };
       },

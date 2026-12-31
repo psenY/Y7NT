@@ -25,6 +25,8 @@ export interface PerfProfilerOptions {
   enableEventLoopMonitor?: boolean;
   /** Maximum distinct plugin entries tracked (default: 256). */
   maxPlugins?: number;
+  /** Rolling window duration in ms for event-loop histogram rotation (default: 60_000). */
+  windowMs?: number;
   /** Injectable clock in ms for deterministic testing. */
   now?: () => number;
 }
@@ -33,6 +35,7 @@ export interface EventLoopLagSnapshot {
   p50: number;
   p95: number;
   max: number;
+  bootMax?: number;
   samples: number;
 }
 
@@ -70,6 +73,8 @@ export interface PerfProfiler {
   }): PerfSnapshot;
   setAutoThrottle(enabled: boolean): void;
   isAutoThrottleEnabled(): boolean;
+  /** Rotates the rolling event-loop histogram while preserving `bootMax`. */
+  resetWindow(): void;
   reset(): void;
   dispose(): void;
 }
@@ -97,10 +102,14 @@ export function createPerfProfiler(options: PerfProfilerOptions = {}): PerfProfi
   const consecutiveSlowLimit = Math.max(1, options.consecutiveSlowLimit ?? 5);
   const cooldownMs = Math.max(100, options.cooldownMs ?? 30_000);
   const maxPlugins = Math.max(16, options.maxPlugins ?? 256);
+  const windowMs = Math.max(1_000, options.windowMs ?? 60_000);
   const now = options.now ?? (() => Date.now());
 
   let autoThrottle = options.autoThrottleSlowPlugins !== false;
   let disposed = false;
+  let windowStartedAt = now();
+  let bootMaxMs = 0;
+  let hasRecordedBootWindow = false;
   const pluginStats = new Map<string, InternalPluginRecord>();
 
   let histogram: EventLoopHistogram | undefined;
@@ -143,6 +152,24 @@ export function createPerfProfiler(options: PerfProfilerOptions = {}): PerfProfi
     return created;
   };
 
+  const rotateWindow = (ts: number): void => {
+    if (histogram) {
+      if (histogram.count > 0) {
+        const curMax = nsToMs(histogram.max);
+        if (!hasRecordedBootWindow || curMax > bootMaxMs) {
+          bootMaxMs = curMax;
+          hasRecordedBootWindow = true;
+        }
+      }
+      try {
+        histogram.reset();
+      } catch {
+        // Ignore reset error
+      }
+    }
+    windowStartedAt = ts;
+  };
+
   return {
     recordPluginTiming(pluginId, durationMs, scope) {
       if (disposed || !pluginId || typeof pluginId !== "string") return;
@@ -151,8 +178,11 @@ export function createPerfProfiler(options: PerfProfilerOptions = {}): PerfProfi
       const rec = getOrCreateRecord(pluginId);
       if (!rec) return;
 
-      const ts = now();
-      recoverIfExpired(rec, ts);
+      let ts: number | undefined;
+      if (rec.throttled) {
+        ts = now();
+        recoverIfExpired(rec, ts);
+      }
 
       rec.calls += 1;
       rec.totalMs += clampedMs;
@@ -164,7 +194,7 @@ export function createPerfProfiler(options: PerfProfilerOptions = {}): PerfProfi
         rec.consecutiveSlowCalls += 1;
         if (autoThrottle && rec.consecutiveSlowCalls >= consecutiveSlowLimit) {
           rec.throttled = true;
-          rec.throttledUntilMs = ts + cooldownMs;
+          rec.throttledUntilMs = (ts ?? now()) + cooldownMs;
         }
       } else {
         rec.consecutiveSlowCalls = 0;
@@ -189,17 +219,28 @@ export function createPerfProfiler(options: PerfProfilerOptions = {}): PerfProfi
         p50: 0,
         p95: 0,
         max: 0,
+        ...(hasRecordedBootWindow ? { bootMax: bootMaxMs } : {}),
         samples: 0,
       };
       if (histogram) {
         const samples = histogram.count;
         if (samples > 0) {
+          const curMax = nsToMs(histogram.max);
+          const effectiveBootMax = hasRecordedBootWindow
+            ? Math.max(bootMaxMs, curMax)
+            : curMax;
           eventLoopLag = {
             p50: nsToMs(histogram.percentile(50)),
             p95: nsToMs(histogram.percentile(95)),
-            max: nsToMs(histogram.max),
+            max: curMax,
+            bootMax: effectiveBootMax,
             samples,
           };
+          if (ts - windowStartedAt >= windowMs) {
+            rotateWindow(ts);
+          }
+        } else if (ts - windowStartedAt >= windowMs) {
+          windowStartedAt = ts;
         }
       }
 
@@ -258,8 +299,15 @@ export function createPerfProfiler(options: PerfProfilerOptions = {}): PerfProfi
       return autoThrottle;
     },
 
+    resetWindow() {
+      rotateWindow(now());
+    },
+
     reset() {
       pluginStats.clear();
+      bootMaxMs = 0;
+      hasRecordedBootWindow = false;
+      windowStartedAt = now();
       try {
         histogram?.reset();
       } catch {

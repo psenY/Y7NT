@@ -45,13 +45,46 @@ function isFrameType(v: number): v is DaemonFrameType {
   return v === FRAME_JSON || v === FRAME_BINARY || v === FRAME_FILE_REF;
 }
 
+const BRIDGE_DEFAULT_MAX_META_BYTES = 1024 * 1024; // 1 MiB
+const BRIDGE_DEFAULT_HEARTBEAT_TIMEOUT_MS = 45_000;
+
+function isValidBridgeFileRef(value: unknown): value is DaemonFileRef {
+  if (!value || typeof value !== "object") return false;
+  const ref = value as Record<string, unknown>;
+  if (typeof ref.path !== "string" || ref.path.length === 0) return false;
+  if (ref.path.includes("\0")) return false;
+  if (ref.path.split(/[\\/]+/).some((seg) => seg === "..")) return false;
+  if (typeof ref.size !== "number" || !Number.isFinite(ref.size) || ref.size < 0) return false;
+  if (ref.mime !== undefined && typeof ref.mime !== "string") return false;
+  if (ref.sha256 !== undefined && (typeof ref.sha256 !== "string" || !/^[0-9a-f]{64}$/i.test(ref.sha256))) {
+    return false;
+  }
+  return true;
+}
+
+function assertPositiveFinite(value: number, label: string): number {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
+    throw new RangeError(`${label} must be a finite number > 0, got ${String(value)}`);
+  }
+  return Math.trunc(value);
+}
+
 function encodeBridgeFrame(
   type: DaemonFrameType,
   meta: Record<string, unknown>,
   body?: Buffer | Uint8Array,
   maxFrameBytes: number = DAEMON_DEFAULT_MAX_FRAME_BYTES,
 ): Buffer {
-  const metaBuf = Buffer.from(JSON.stringify(meta), "utf8");
+  const limit = assertPositiveFinite(maxFrameBytes, "maxFrameBytes");
+  let metaJson: string;
+  try {
+    metaJson = JSON.stringify(meta);
+  } catch (err) {
+    throw new Error(
+      `Failed to serialize bridge frame metadata: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  const metaBuf = Buffer.from(metaJson, "utf8");
   const bodyBuf =
     !body || body.byteLength === 0
       ? Buffer.alloc(0)
@@ -59,8 +92,8 @@ function encodeBridgeFrame(
         ? body
         : Buffer.from(body.buffer, body.byteOffset, body.byteLength);
   const payloadBytes = metaBuf.length + bodyBuf.length;
-  if (payloadBytes > maxFrameBytes) {
-    throw new Error(`Bridge frame size ${payloadBytes} exceeds limit ${maxFrameBytes}`);
+  if (payloadBytes > limit) {
+    throw new Error(`Bridge frame size ${payloadBytes} exceeds limit ${limit}`);
   }
   const header = Buffer.allocUnsafe(DAEMON_FRAME_HEADER_SIZE);
   header[0] = type;
@@ -71,11 +104,35 @@ function encodeBridgeFrame(
     : Buffer.concat([header, metaBuf], DAEMON_FRAME_HEADER_SIZE + metaBuf.length);
 }
 
+function tryEncodeBridgeFrame(
+  type: DaemonFrameType,
+  meta: Record<string, unknown>,
+  body: Buffer | Uint8Array | undefined,
+  maxFrameBytes: number,
+  onError?: (err: unknown) => void,
+): Buffer | undefined {
+  try {
+    return encodeBridgeFrame(type, meta, body, maxFrameBytes);
+  } catch (err) {
+    onError?.(err);
+    return undefined;
+  }
+}
+
 class BridgeFrameDecoder {
   private chunks: Buffer[] = [];
   private bufferedLength = 0;
+  private readonly maxFrameBytes: number;
+  private readonly maxMetaBytes: number;
 
-  constructor(private readonly maxFrameBytes: number) {}
+  constructor(
+    maxFrameBytes: number = DAEMON_DEFAULT_MAX_FRAME_BYTES,
+    maxMetaBytes: number = BRIDGE_DEFAULT_MAX_META_BYTES,
+  ) {
+    this.maxFrameBytes = assertPositiveFinite(maxFrameBytes, "maxFrameBytes");
+    const validMeta = assertPositiveFinite(maxMetaBytes, "maxMetaBytes");
+    this.maxMetaBytes = Math.min(validMeta, this.maxFrameBytes);
+  }
 
   reset(): void {
     this.chunks = [];
@@ -140,6 +197,10 @@ class BridgeFrameDecoder {
       const metaLen = header.readUInt32BE(1);
       const bodyLen = header.readUInt32BE(5);
       const payloadBytes = metaLen + bodyLen;
+      if (metaLen > this.maxMetaBytes) {
+        this.reset();
+        throw new Error(`Incoming metadata size ${metaLen} exceeds limit ${this.maxMetaBytes}`);
+      }
       if (
         !Number.isSafeInteger(payloadBytes) ||
         metaLen > this.maxFrameBytes ||
@@ -154,7 +215,24 @@ class BridgeFrameDecoder {
       this.consume(DAEMON_FRAME_HEADER_SIZE);
       const metaBuf = this.consume(metaLen);
       const bodyBuf = this.consume(bodyLen);
-      const meta = JSON.parse(metaBuf.toString("utf8")) as Record<string, unknown>;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(metaBuf.toString("utf8"));
+      } catch (err) {
+        this.reset();
+        throw new Error(
+          `Malformed bridge JSON metadata: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        this.reset();
+        throw new Error("Bridge frame metadata must be a JSON object");
+      }
+      const meta = parsed as Record<string, unknown>;
+      if (rawType === FRAME_FILE_REF && !isValidBridgeFileRef(meta.fileRef)) {
+        this.reset();
+        throw new Error("Bridge FRAME_FILE_REF missing valid meta.fileRef descriptor");
+      }
       frames.push({ type: rawType, meta, body: bodyBuf });
     }
     return frames;
@@ -209,8 +287,12 @@ export interface DaemonBridgeOptions {
   maxBufferedEvents?: number;
   /** Maximum wire frame size (default: 32 MiB). */
   maxFrameBytes?: number;
+  /** Maximum metadata JSON size (default: 1 MiB). */
+  maxMetaBytes?: number;
   /** Connection/handshake timeout in milliseconds (default: 2000). */
   connectTimeoutMs?: number;
+  /** Client-side heartbeat timeout in milliseconds (default: 45000, 0 disables). */
+  heartbeatTimeoutMs?: number;
   /** Whether to schedule reconnect attempts after unexpected disconnect (default: true). */
   autoReconnect?: boolean;
   /** Base reconnect delay in milliseconds (default: 500). */
@@ -261,20 +343,29 @@ export function createDaemonBridge(options: DaemonBridgeOptions): DaemonBridge {
   const mode: RuntimeMode = options.mode ?? "gui";
   const maxBufferedEvents = options.maxBufferedEvents ?? 512;
   const maxFrameBytes = options.maxFrameBytes ?? DAEMON_DEFAULT_MAX_FRAME_BYTES;
+  const maxMetaBytes = options.maxMetaBytes ?? BRIDGE_DEFAULT_MAX_META_BYTES;
   const connectTimeoutMs = options.connectTimeoutMs ?? 2_000;
+  const heartbeatTimeoutMs = options.heartbeatTimeoutMs ?? BRIDGE_DEFAULT_HEARTBEAT_TIMEOUT_MS;
   const autoReconnect = options.autoReconnect !== false;
   const reconnectBaseMs = options.reconnectBaseMs ?? 500;
   const reconnectMaxMs = options.reconnectMaxMs ?? 10_000;
   const capabilities = options.capabilities ?? ["native", "ipc", "binary", "file-ref"];
 
   const ringBuffer: BufferedFrame[] = [];
+  const pendingRpcs = new Map<
+    string,
+    { resolve: (res: DaemonRpcResponse) => void; timer: ReturnType<typeof setTimeout> }
+  >();
   let droppedEventCount = 0;
   let socket: Socket | undefined;
   let connected = false;
   let disposed = false;
   let manuallyDisconnected = false;
+  let connectingPromise: Promise<DaemonBridgeConnectResult> | undefined;
   let reconnectAttempt = 0;
   let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+  let heartbeatTimer: ReturnType<typeof setTimeout> | undefined;
+  let lastHeartbeatAt = 0;
   let nextIdentitySeq = 1;
   let currentIdentity: { uin?: string; uid?: string } = {
     uin: options.native?.currentAccount?.uin,
@@ -317,11 +408,66 @@ export function createDaemonBridge(options: DaemonBridgeOptions): DaemonBridge {
     ringBuffer.push(frame);
   }
 
+  function clearHeartbeatWatchdog(): void {
+    if (heartbeatTimer) {
+      clearTimeout(heartbeatTimer);
+      heartbeatTimer = undefined;
+    }
+  }
+
+  function resetHeartbeatWatchdog(sock: Socket): void {
+    lastHeartbeatAt = Date.now();
+    clearHeartbeatWatchdog();
+    if (heartbeatTimeoutMs <= 0) return;
+    heartbeatTimer = setTimeout(() => {
+      heartbeatTimer = undefined;
+      if (socket === sock && connected && !disposed && !manuallyDisconnected) {
+        log(
+          "WARN",
+          `Daemon bridge (${instanceId}) heartbeat timed out after ${heartbeatTimeoutMs}ms; reconnecting`,
+        );
+        try {
+          sock.destroy();
+        } catch {
+          // Ignore
+        }
+      }
+    }, heartbeatTimeoutMs);
+    heartbeatTimer.unref?.();
+  }
+
+  function failPendingRpcs(message: string): void {
+    for (const [id, entry] of pendingRpcs) {
+      pendingRpcs.delete(id);
+      clearTimeout(entry.timer);
+      entry.resolve({
+        id,
+        ok: false,
+        error: { code: -32000, message },
+      });
+    }
+  }
+
   function flushBufferedEvents(): void {
     if (!connected || !socket) return;
     while (ringBuffer.length > 0 && connected && socket) {
       const item = ringBuffer.shift()!;
-      const encoded = encodeBridgeFrame(item.type, item.meta, item.body, maxFrameBytes);
+      const encoded = tryEncodeBridgeFrame(
+        item.type,
+        item.meta,
+        item.body,
+        maxFrameBytes,
+        (err) => {
+          droppedEventCount++;
+          log(
+            "WARN",
+            `Dropping unencodable buffered bridge event: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        },
+      );
+      if (!encoded) {
+        continue;
+      }
       if (!writeRaw(socket, encoded)) {
         ringBuffer.unshift(item);
         break;
@@ -342,7 +488,30 @@ export function createDaemonBridge(options: DaemonBridgeOptions): DaemonBridge {
       : opts?.body && opts.body.byteLength > 0
         ? FRAME_BINARY
         : FRAME_JSON;
-    writeRaw(sock, encodeBridgeFrame(type, meta, opts?.body, maxFrameBytes));
+    const encoded = tryEncodeBridgeFrame(type, meta, opts?.body, maxFrameBytes);
+    if (encoded) {
+      writeRaw(sock, encoded);
+      return;
+    }
+    const fallback = tryEncodeBridgeFrame(
+      FRAME_JSON,
+      {
+        kind: "rpc_response",
+        response: {
+          id: response.id,
+          ok: false,
+          error: {
+            code: -32000,
+            message: "Bridge RPC response could not be serialized or exceeded frame limit",
+          },
+        },
+      },
+      undefined,
+      maxFrameBytes,
+    );
+    if (fallback) {
+      writeRaw(sock, fallback);
+    }
   }
 
   async function handleRpcRequest(
@@ -470,21 +639,70 @@ export function createDaemonBridge(options: DaemonBridgeOptions): DaemonBridge {
 
   function scheduleReconnect(): void {
     if (!autoReconnect || disposed || manuallyDisconnected || reconnectTimer) return;
-    const delay = Math.min(reconnectMaxMs, reconnectBaseMs * 2 ** reconnectAttempt);
+    const baseDelay = Math.min(reconnectMaxMs, reconnectBaseMs * 2 ** Math.min(reconnectAttempt, 10));
+    // Bounded jitter in [0.85, 1.15] capped at reconnectMaxMs.
+    const jittered = Math.min(reconnectMaxMs, Math.round(baseDelay * (0.85 + Math.random() * 0.3)));
     reconnectAttempt++;
     reconnectTimer = setTimeout(() => {
       reconnectTimer = undefined;
       if (!disposed && !manuallyDisconnected) {
-        void connect();
+        void connect().then((res) => {
+          if (!res.connected && !disposed && !manuallyDisconnected) {
+            scheduleReconnect();
+          }
+        });
       }
-    }, delay);
+    }, Math.max(10, jittered));
     reconnectTimer.unref?.();
+  }
+
+  function processActiveFrame(sock: Socket, frame: BridgeDecodedFrame): void {
+    const kind = frame.meta.kind;
+    if (kind === "ping") {
+      resetHeartbeatWatchdog(sock);
+      const pong = tryEncodeBridgeFrame(
+        FRAME_JSON,
+        { kind: "pong", timestamp: Date.now() },
+        undefined,
+        maxFrameBytes,
+      );
+      if (pong) writeRaw(sock, pong);
+      return;
+    }
+    if (kind === "pong" || kind === "heartbeat") {
+      resetHeartbeatWatchdog(sock);
+      return;
+    }
+    if (kind === "rpc_response") {
+      const response = frame.meta.response as DaemonRpcResponse | undefined;
+      if (response && typeof response.id === "string") {
+        const entry = pendingRpcs.get(response.id);
+        if (entry) {
+          pendingRpcs.delete(response.id);
+          clearTimeout(entry.timer);
+          entry.resolve(response);
+        }
+      }
+      return;
+    }
+    if (kind === "rpc_request") {
+      const req = frame.meta.request as DaemonRpcRequest | undefined;
+      if (req && typeof req.id === "string" && typeof req.method === "string") {
+        void handleRpcRequest(sock, req, frame.body).catch((err) => {
+          log(
+            "ERROR",
+            `Unhandled bridge RPC error (${req.method}): ${err instanceof Error ? err.message : String(err)}`,
+          );
+        });
+      }
+    }
   }
 
   function attachActiveSocket(sock: Socket, decoder: BridgeFrameDecoder): void {
     socket = sock;
     connected = true;
     reconnectAttempt = 0;
+    resetHeartbeatWatchdog(sock);
 
     sock.on("data", (chunk: Buffer) => {
       let frames: BridgeDecodedFrame[];
@@ -496,20 +714,7 @@ export function createDaemonBridge(options: DaemonBridgeOptions): DaemonBridge {
         return;
       }
       for (const frame of frames) {
-        const kind = frame.meta.kind;
-        if (kind === "ping") {
-          writeRaw(
-            sock,
-            encodeBridgeFrame(FRAME_JSON, { kind: "pong", timestamp: Date.now() }, undefined, maxFrameBytes),
-          );
-          continue;
-        }
-        if (kind === "rpc_request") {
-          const req = frame.meta.request as DaemonRpcRequest | undefined;
-          if (req && typeof req.id === "string" && typeof req.method === "string") {
-            void handleRpcRequest(sock, req, frame.body);
-          }
-        }
+        processActiveFrame(sock, frame);
       }
     });
 
@@ -517,9 +722,10 @@ export function createDaemonBridge(options: DaemonBridgeOptions): DaemonBridge {
       if (socket === sock) {
         socket = undefined;
       }
-      const wasConnected = connected;
+      clearHeartbeatWatchdog();
       connected = false;
-      if (wasConnected && !disposed && !manuallyDisconnected) {
+      failPendingRpcs("Bridge disconnected from daemon");
+      if (!disposed && !manuallyDisconnected) {
         scheduleReconnect();
       }
     };
@@ -538,6 +744,9 @@ export function createDaemonBridge(options: DaemonBridgeOptions): DaemonBridge {
     if (connected) {
       return Promise.resolve({ connected: true });
     }
+    if (connectingPromise) {
+      return connectingPromise;
+    }
     manuallyDisconnected = false;
     const target = resolveConnectionTarget();
     if (!target) {
@@ -545,10 +754,10 @@ export function createDaemonBridge(options: DaemonBridgeOptions): DaemonBridge {
       return Promise.resolve({ connected: false, fallbackReason: reason });
     }
 
-    return new Promise((resolveConn) => {
+    const attempt = new Promise<DaemonBridgeConnectResult>((resolveConn) => {
       let settled = false;
       const sock = net.createConnection(target.pipePath);
-      const decoder = new BridgeFrameDecoder(maxFrameBytes);
+      const decoder = new BridgeFrameDecoder(maxFrameBytes, maxMetaBytes);
 
       const fail = (reason: string) => {
         if (settled) return;
@@ -592,15 +801,9 @@ export function createDaemonBridge(options: DaemonBridgeOptions): DaemonBridge {
         sock.removeListener("error", onError);
         sock.removeListener("close", onClose);
         attachActiveSocket(sock, decoder);
-        // Handle any trailing frames received in the same chunk as handshake_ack.
+        // Handle any trailing frames received in the same chunk as handshake_ack (including ping/rpc/response).
         for (let i = 1; i < frames.length; i++) {
-          const f = frames[i]!;
-          if (f.meta.kind === "rpc_request") {
-            const req = f.meta.request as DaemonRpcRequest | undefined;
-            if (req && typeof req.id === "string" && typeof req.method === "string") {
-              void handleRpcRequest(sock, req, f.body);
-            }
-          }
+          processActiveFrame(sock, frames[i]!);
         }
         log("INFO", `Connected thin bridge (${instanceId}) to daemon pipe ${target.pipePath}`);
         resolveConn({ connected: true, pipePath: target.pipePath });
@@ -615,7 +818,7 @@ export function createDaemonBridge(options: DaemonBridgeOptions): DaemonBridge {
       sock.once("connect", () => {
         const uin = options.native?.currentAccount?.uin ?? currentIdentity.uin;
         const uid = options.native?.currentAccount?.uid ?? currentIdentity.uid;
-        const hs = encodeBridgeFrame(
+        const hs = tryEncodeBridgeFrame(
           FRAME_JSON,
           {
             kind: "handshake",
@@ -632,11 +835,16 @@ export function createDaemonBridge(options: DaemonBridgeOptions): DaemonBridge {
           undefined,
           maxFrameBytes,
         );
-        if (!writeRaw(sock, hs)) {
+        if (!hs || !writeRaw(sock, hs)) {
           fail("Failed to send bridge handshake frame");
         }
       });
+    }).finally(() => {
+      connectingPromise = undefined;
     });
+
+    connectingPromise = attempt;
+    return attempt;
   }
 
   function emitEvent(
@@ -644,6 +852,11 @@ export function createDaemonBridge(options: DaemonBridgeOptions): DaemonBridge {
     payload?: unknown,
     opts?: { body?: Buffer | Uint8Array; fileRef?: DaemonFileRef },
   ): boolean {
+    if (opts?.fileRef && !isValidBridgeFileRef(opts.fileRef)) {
+      droppedEventCount++;
+      log("WARN", `Dropped bridge event "${event}": invalid fileRef`);
+      return false;
+    }
     const type: DaemonFrameType = opts?.fileRef
       ? FRAME_FILE_REF
       : opts?.body
@@ -658,7 +871,22 @@ export function createDaemonBridge(options: DaemonBridgeOptions): DaemonBridge {
       ...(opts?.fileRef ? { fileRef: opts.fileRef } : {}),
     };
     if (connected && socket) {
-      const encoded = encodeBridgeFrame(type, meta, opts?.body, maxFrameBytes);
+      const encoded = tryEncodeBridgeFrame(
+        type,
+        meta,
+        opts?.body,
+        maxFrameBytes,
+        (err) => {
+          droppedEventCount++;
+          log(
+            "WARN",
+            `Failed to encode bridge event "${event}": ${err instanceof Error ? err.message : String(err)}`,
+          );
+        },
+      );
+      if (!encoded) {
+        return false;
+      }
       if (writeRaw(socket, encoded)) return true;
     }
     enqueueFrame({ type, meta, body: opts?.body });
@@ -670,23 +898,53 @@ export function createDaemonBridge(options: DaemonBridgeOptions): DaemonBridge {
     uid?: string;
     services?: string[];
   }): Promise<boolean> {
-    if (identity.uin !== undefined) currentIdentity.uin = identity.uin;
-    if (identity.uid !== undefined) currentIdentity.uid = identity.uid;
+    if (identity.uin !== undefined && identity.uin.trim().length > 0) {
+      currentIdentity.uin = identity.uin.trim();
+    }
+    if (identity.uid !== undefined && identity.uid.trim().length > 0) {
+      currentIdentity.uid = identity.uid.trim();
+    }
     if (!connected || !socket) {
       if (identity.uin || identity.uid) {
         emitEvent("native.login", { uin: identity.uin, uid: identity.uid });
       }
       return false;
     }
+    const id = `bi-${nextIdentitySeq++}`;
     const req: DaemonRpcRequest = {
-      id: `bi-${nextIdentitySeq++}`,
+      id,
       method: "bridge.updateIdentity",
       params: identity,
     };
-    return writeRaw(
-      socket,
-      encodeBridgeFrame(FRAME_JSON, { kind: "rpc_request", request: req }, undefined, maxFrameBytes),
+    const encoded = tryEncodeBridgeFrame(
+      FRAME_JSON,
+      { kind: "rpc_request", request: req },
+      undefined,
+      maxFrameBytes,
     );
+    if (!encoded) {
+      return false;
+    }
+    return new Promise<boolean>((resolveUpdate) => {
+      const timer = setTimeout(() => {
+        pendingRpcs.delete(id);
+        resolveUpdate(false);
+      }, connectTimeoutMs);
+      timer.unref?.();
+
+      pendingRpcs.set(id, {
+        resolve: (response) => {
+          resolveUpdate(Boolean(response.ok));
+        },
+        timer,
+      });
+
+      if (!writeRaw(socket, encoded)) {
+        pendingRpcs.delete(id);
+        clearTimeout(timer);
+        resolveUpdate(false);
+      }
+    });
   }
 
   function disconnect(): void {
@@ -695,7 +953,9 @@ export function createDaemonBridge(options: DaemonBridgeOptions): DaemonBridge {
       clearTimeout(reconnectTimer);
       reconnectTimer = undefined;
     }
+    clearHeartbeatWatchdog();
     connected = false;
+    failPendingRpcs("Bridge manually disconnected");
     const sock = socket;
     socket = undefined;
     if (sock && !sock.destroyed) {

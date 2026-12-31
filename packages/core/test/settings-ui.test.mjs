@@ -1771,4 +1771,173 @@ describe("preload-bundle/v061-blank-pool-and-pending-registry", () => {
     await new Promise((r) => setImmediate(r));
     assert.equal(view.querySelector(".y7nt-banner").classList.contains("is-visible"), true);
   });
+
+  it("supports keyboard navigation (/ & Esc), SettingModal a11y + focus restore, drag-and-drop install, rich plugin cards, sanitized diagnostic export, direct-only divider cleanup, and async hook error handling", async () => {
+    const env = createMockDomEnv({
+      hash: "",
+      pathname: "/setting/settings/common",
+      bootMeta: { version: Y7NT_UI_VERSION, installVueHelper: false, settingsUiLazy: true },
+    });
+    // Upgrade mock document with activeElement + keydown dispatch for a11y/keyboard tests
+    const docListeners = new Map();
+    env.document.activeElement = null;
+    env.document.addEventListener = (type, fn) => {
+      if (!docListeners.has(type)) docListeners.set(type, []);
+      docListeners.get(type).push(fn);
+    };
+    env.document.removeEventListener = (type, fn) => {
+      const arr = docListeners.get(type);
+      if (arr) docListeners.set(type, arr.filter((f) => f !== fn));
+    };
+    const emitKey = (key, target = env.document.body) => {
+      const ev = { key, target, preventDefault() {}, stopPropagation() {} };
+      for (const fn of [...(docListeners.get("keydown") || [])]) fn(ev);
+    };
+
+    const secretToken = "TOP_SECRET_DIAG_TOKEN";
+    env.sandbox.y7nt.settings.getState = async () => ({
+      y7ntVersion: Y7NT_UI_VERSION,
+      mode: "gui",
+      securityProfile: "bot",
+      versions: { electron: "40.2.0", chrome: "144.0.0", node: "24.0.0" },
+      profile: "C:\\mock\\profile",
+      routerUrl: "http://127.0.0.1:45678",
+      hasRouterToken: true,
+      routerToken: secretToken,
+      uin: "123456789",
+      perf: {
+        eventLoopLag: { p50: 1.0, p95: 3.0, max: 9.0 },
+        preloadBundleBytes: 10240,
+        settingsUiLazy: true,
+        plugins: [
+          { slug: "rich-plugin", calls: 8, avgMs: 26.5, maxMs: 32.0, slowCalls: 3, throttled: false },
+        ],
+      },
+      plugins: [
+        {
+          slug: "rich-plugin",
+          name: "Rich Plugin",
+          version: "2.1.0",
+          type: "extension",
+          description: "Full metadata",
+          authors: [{ name: "Bob" }, "Carol"],
+          repository: "https://github.com/example/rich-plugin",
+          dependencies: ["dep-a", "dep-b"],
+          thumb: "local:///thumb.png",
+          disabled: false,
+        },
+        {
+          slug: "unsafe-repo",
+          name: "Unsafe Repo",
+          version: "1.0.0",
+          type: "extension",
+          repository: "javascript:alert(1)",
+          disabled: false,
+        },
+      ],
+    });
+
+    vm.runInNewContext(serializeSettingsUiSource(), env.sandbox);
+    const dom = env.buildSettingsDom();
+
+    // Register plugin with rejecting async onSettingWindowCreated (must not crash)
+    env.sandbox.__y7ntRendererRegistry.register({
+      slug: "async-fail-plug",
+      name: "Async Fail",
+      module: {
+        async onSettingWindowCreated() {
+          throw new Error("boom");
+        },
+      },
+    });
+
+    env.sandbox.__y7ntRendererRegistry.mountSettingsNow();
+    await new Promise((r) => setImmediate(r));
+
+    // 1. Direct-only SettingList._updateDividers() leaves nested list dividers untouched
+    const outerList = env.document.createElement("setting-list");
+    const innerList = env.document.createElement("setting-list");
+    const nestedDivider = env.document.createElement("setting-divider");
+    nestedDivider.setAttribute("data-nested", "1");
+    innerList.appendChild(nestedDivider);
+    outerList.appendChild(innerList);
+    outerList.shadowRoot.querySelector("slot").assignedElements = () => [innerList];
+    outerList._updateDividers();
+    assert.equal(innerList.children.includes(nestedDivider), true, "nested setting-divider must not be removed by outer list");
+
+    // 2. Sanitized diagnostic export strips token and UIN/account IDs
+    const infoTab = dom.settingTab.querySelector('.y7nt-nav-bar .nav-item[data-slug="y7nt"]');
+    const pluginsTab = dom.settingTab.querySelector('.y7nt-nav-bar .nav-item[data-slug="y7nt-plugins"]');
+    infoTab.click();
+    const view = dom.mainContent.querySelector(".y7nt-setting-view");
+    const diagBtn = [...view.querySelectorAll("button")].find((b) => b.textContent.includes("复制诊断信息"));
+    assert.ok(diagBtn, "复制诊断信息 button must exist");
+    diagBtn.click();
+    await new Promise((r) => setImmediate(r));
+    assert.equal(env.clipboardWrites.length, 1);
+    const exportedRaw = env.clipboardWrites[0];
+    assert.equal(exportedRaw.includes(secretToken), false, "diagnostics must strip router token");
+    assert.equal(exportedRaw.includes("123456789"), false, "diagnostics must strip UIN");
+    const exported = JSON.parse(exportedRaw);
+    assert.equal(exported.securityProfile, "bot");
+    assert.equal(exported.plugins.length, 2);
+
+    // 3. Rich plugin cards: authors, safe repo link (blocks javascript:), deps chips, slow-call warning badge
+    pluginsTab.click();
+    const richCard = view.querySelector('.y7nt-plugin-card[data-slug="rich-plugin"]');
+    assert.ok(richCard);
+    assert.equal(richCard.textContent.includes("Bob, Carol"), true);
+    assert.equal(richCard.textContent.includes("dep-a"), true);
+    assert.equal(richCard.textContent.includes("dep-b"), true);
+    assert.equal(richCard.textContent.includes("慢调用 3/5"), true);
+    const repoLink = richCard.querySelector("a.y7nt-repo-link");
+    assert.ok(repoLink && repoLink.getAttribute("href") === "https://github.com/example/rich-plugin");
+    const unsafeCard = view.querySelector('.y7nt-plugin-card[data-slug="unsafe-repo"]');
+    assert.equal(unsafeCard.querySelector("a.y7nt-repo-link"), null, "javascript: repo URL must be rejected");
+
+    // 4. Drag-and-drop install zone
+    const dropzone = view.querySelector(".y7nt-dropzone");
+    assert.ok(dropzone);
+    dropzone.dispatchEvent({ type: "dragover", preventDefault() {}, dataTransfer: {} });
+    assert.equal(dropzone.classList.contains("is-dragover"), true);
+    dropzone.dispatchEvent({
+      type: "drop",
+      preventDefault() {},
+      dataTransfer: { files: [{ name: "dropped.zip" }] },
+    });
+    assert.equal(dropzone.classList.contains("is-dragover"), false);
+    await new Promise((r) => setImmediate(r));
+    assert.deepEqual(env.installCalls, ["resolved:dropped.zip"]);
+
+    // 5. Keyboard navigation: '/' focuses search, 'Esc' clears search or closes modal
+    const searchInput = view.querySelector(".y7nt-search-input");
+    let focusedCount = 0;
+    searchInput.focus = () => {
+      focusedCount += 1;
+      env.document.activeElement = searchInput;
+    };
+    emitKey("/", env.document.body);
+    assert.equal(focusedCount, 1);
+    searchInput.value = "rich";
+    searchInput.dispatchEvent({ type: "input", target: searchInput });
+    emitKey("Escape", searchInput);
+    assert.equal(searchInput.value, "");
+
+    // 6. SettingModal role="dialog", aria-modal="true", Escape close, and focus restoration
+    const triggerBtn = env.document.createElement("button");
+    let restored = false;
+    triggerBtn.focus = () => {
+      restored = true;
+      env.document.activeElement = triggerBtn;
+    };
+    env.document.activeElement = triggerBtn;
+    const modal = view.querySelector("setting-modal");
+    assert.equal(modal.getAttribute("role"), "dialog");
+    assert.equal(modal.getAttribute("aria-modal"), "true");
+    modal.setActive(true);
+    assert.equal(modal.getActive(), true);
+    emitKey("Escape", env.document.body);
+    assert.equal(modal.getActive(), false);
+    assert.equal(restored, true, "closing SettingModal must restore previous focus");
+  });
 });

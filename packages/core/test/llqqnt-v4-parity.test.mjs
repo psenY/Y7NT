@@ -866,3 +866,378 @@ describe("llqqnt-v4-parity/v08-registry-89-fixes", () => {
     }
   });
 });
+
+describe("llqqnt-v4-parity/wave2-security-install-cache-and-shadow", () => {
+  it("enforces slug traversal in config API, blocks openExternal unsafe schemes, evicts config cache on delete, and exposes plugin metadata in settings state", async () => {
+    const profileDir = makeTempDir("y7nt-par-w2-");
+    const outsideDir = makeTempDir("y7nt-par-w2-out-");
+    const pluginsDir = join(profileDir, "plugins");
+    const dataDir = join(profileDir, "data");
+    mkdirSync(join(dataDir, "LiteLoader"), { recursive: true });
+    writeFileSync(
+      join(dataDir, "LiteLoader", "config.json"),
+      JSON.stringify({ enable_plugins: true, disabled_plugins: [], deleting_plugins: {} }),
+      "utf8",
+    );
+
+    const tinyPng = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=",
+      "base64",
+    );
+
+    // Plugin with rich metadata & thumbnail alias
+    writePlugin(
+      pluginsDir,
+      "meta-plugin",
+      {
+        manifest_version: 4,
+        type: "extension",
+        name: "Meta Plugin",
+        slug: "meta-plugin",
+        version: "2.0.0",
+        authors: [{ name: "Alice", link: "https://example.com" }],
+        repository: { repo: "alice/meta-plugin", branch: "main" },
+        dependencies: ["ipc_interceptor"],
+        thumbnail: "./thumb.png",
+        platform: ["win32", "linux", "darwin"],
+      },
+      { "thumb.png": tinyPng },
+    );
+
+    // Plugin slated for immediate delete + data cache eviction test
+    const delDir = writePlugin(pluginsDir, "evict-me", {
+      manifest_version: 4,
+      type: "extension",
+      name: "Evict Me",
+      slug: "evict-me",
+      version: "1.0.0",
+      platform: ["win32", "linux", "darwin"],
+    });
+    const delDataDir = join(dataDir, "evict-me");
+    mkdirSync(delDataDir, { recursive: true });
+    writeFileSync(join(delDataDir, "config.json"), '{"old":true}', "utf8");
+
+    // Symlinked parent dir inside profile pointing outside (for non-existent child escape test)
+    const linkDir = join(profileDir, "escape-link");
+    let linkCreated = false;
+    try {
+      symlinkSync(outsideDir, linkDir, process.platform === "win32" ? "junction" : "dir");
+      linkCreated = true;
+    } catch {
+      // Ignore if OS denies symlink/junction
+    }
+
+    const mock = createMockElectron();
+    const fakeCache = { electron: { exports: mock.electronModule } };
+    const fakeRequire = (id) => (id === "electron" ? fakeCache.electron.exports : require(id));
+    fakeRequire.resolve = (id) => (id === "electron" ? "electron" : require.resolve(id));
+    fakeRequire.cache = fakeCache;
+
+    const handle = startLiveLauncher({
+      process: {
+        execPath: "C:\\Program Files\\Tencent\\QQNT\\QQ.exe",
+        argv: ["QQ.exe"],
+        processType: "browser",
+      },
+      profileOverride: profileDir,
+      resourcesPath: profileDir,
+      securityProfile: "safe",
+      chainToQQ: false,
+      enableMilky: false,
+      requireFn: fakeRequire,
+    });
+
+    try {
+      await handle.ready;
+
+      // 1. config.get / config.set block traversal slugs
+      const sentinel = join(profileDir, "escaped-config.json");
+      for (const bad of ["../../escaped", "../escaped", "a/b", "a\\b", ".", "..", "bad\0slug"]) {
+        const res = handle.liteLoader.api.config.get(bad, { fallback: 1 });
+        assert.deepEqual(res, { fallback: 1 });
+        assert.equal(handle.liteLoader.api.config.set(bad, { hacked: true }), false);
+      }
+      assert.equal(existsSync(sentinel), false);
+
+      // 2. openPath blocks non-existent path inside symlinked parent escaping root
+      if (linkCreated) {
+        const nonExistentEscape = join(linkDir, "nonexistent-subdir", "file.txt");
+        assert.equal(await handle.liteLoader.api.openPath(nonExistentEscape), false);
+      }
+
+      // 3. openExternal allows http/https/mailto and blocks file/ms-settings/javascript/custom
+      assert.equal(await handle.liteLoader.api.openExternal("https://example.com"), true);
+      assert.equal(await handle.liteLoader.api.openExternal("http://example.com"), true);
+      assert.equal(await handle.liteLoader.api.openExternal("mailto:user@example.com"), true);
+      for (const blocked of [
+        "file:///C:/Windows/win.ini",
+        "ms-settings:developers",
+        "javascript:alert(1)",
+        "customscheme://payload",
+        "not-a-url",
+      ]) {
+        assert.equal(await handle.liteLoader.api.openExternal(blocked), false, `must block ${blocked}`);
+      }
+      assert.deepEqual(mock.openExternalCalls, [
+        "https://example.com/",
+        "http://example.com/",
+        "mailto:user@example.com",
+      ]);
+
+      // 4. In-memory LiteLoader.plugins[slug].disabled updates on disable()
+      assert.equal(handle.liteLoader.plugins["meta-plugin"].disabled, false);
+      handle.liteLoader.api.plugin.disable("meta-plugin", false);
+      assert.equal(handle.liteLoader.plugins["meta-plugin"].disabled, true);
+      handle.liteLoader.api.plugin.disable("meta-plugin", true);
+      assert.equal(handle.liteLoader.plugins["meta-plugin"].disabled, false);
+
+      // 5. buildSettingsPluginList exposes authors, repository, dependencies, thumb
+      const getState = mock.ipcHandlers.get("y7nt:settings:getState");
+      assert.equal(typeof getState, "function");
+      const state = getState({});
+      const metaEntry = state.plugins.find((p) => p.slug === "meta-plugin");
+      assert.ok(metaEntry);
+      assert.deepEqual(metaEntry.authors, [{ name: "Alice", link: "https://example.com" }]);
+      assert.deepEqual(metaEntry.repository, { repo: "alice/meta-plugin", branch: "main" });
+      assert.deepEqual(metaEntry.dependencies, ["ipc_interceptor"]);
+      assert.ok(metaEntry.thumb.startsWith("local:///") && metaEntry.thumb.endsWith("/thumb.png"));
+
+      // 6. Config cache evicted on immediate delete so deleted config is NOT resurrected on flush
+      assert.equal(handle.liteLoader.api.config.set("evict-me", { dirty: true }), true);
+      assert.equal(handle.liteLoader.api.plugin.delete("evict-me", [true, true], true), true);
+      assert.equal(existsSync(delDir), false);
+      assert.equal(existsSync(delDataDir), false);
+      assert.equal(handle.liteLoader.plugins["evict-me"], undefined);
+      await new Promise((r) => setTimeout(r, 120));
+      assert.equal(existsSync(join(delDataDir, "config.json")), false, "deleted plugin config must NOT be resurrected");
+    } finally {
+      await handle.dispose();
+      assert.equal(existsSync(join(delDataDir, "config.json")), false, "exit flush must NOT resurrect deleted config");
+      rmSync(profileDir, { recursive: true, force: true });
+      rmSync(outsideDir, { recursive: true, force: true });
+    }
+  });
+
+  it("installs atomically (cleans stale files, skips symlinks, validates manifest v4) and hardens zip extraction", async () => {
+    const profileDir = makeTempDir("y7nt-par-install-");
+    const srcRoot = makeTempDir("y7nt-par-src-");
+    const pluginsDir = join(profileDir, "plugins");
+    mkdirSync(join(profileDir, "data", "LiteLoader"), { recursive: true });
+    writeFileSync(
+      join(profileDir, "data", "LiteLoader", "config.json"),
+      JSON.stringify({ enable_plugins: true, disabled_plugins: [], deleting_plugins: {} }),
+      "utf8",
+    );
+
+    // Seed existing v1 plugin with a stale file that v2 does NOT include
+    writePlugin(
+      pluginsDir,
+      "atomic-demo",
+      {
+        manifest_version: 4,
+        type: "extension",
+        name: "Atomic Demo",
+        slug: "atomic-demo",
+        version: "1.0.0",
+        platform: ["win32", "linux", "darwin"],
+      },
+      { "stale.txt": "remove-me", "index.js": "// v1" },
+    );
+
+    // Prepare v2 folder with a symlink inside (symlink should be skipped)
+    const v2Dir = join(srcRoot, "atomic-v2");
+    writePlugin(
+      srcRoot,
+      "atomic-v2",
+      {
+        manifest_version: 4,
+        type: "extension",
+        name: "Atomic Demo",
+        slug: "atomic-demo",
+        version: "2.0.0",
+        platform: ["win32", "linux", "darwin"],
+      },
+      { "index.js": "// v2" },
+    );
+    const outsideSecret = join(srcRoot, "secret.txt");
+    writeFileSync(outsideSecret, "SECRET", "utf8");
+    let createdSym = false;
+    try {
+      symlinkSync(outsideSecret, join(v2Dir, "evil-link.txt"));
+      createdSym = true;
+    } catch {
+      // Ignore when OS blocks file symlinks
+    }
+
+    // Invalid manifest (missing version)
+    const invalidDir = join(srcRoot, "invalid-plug");
+    mkdirSync(invalidDir, { recursive: true });
+    writeFileSync(
+      join(invalidDir, "manifest.json"),
+      JSON.stringify({ manifest_version: 4, slug: "atomic-demo", name: "Bad" }),
+      "utf8",
+    );
+
+    // Mock major.node internal_admzip for zip-security unit checks
+    let mockZipEntries = [];
+    let mockZipExtractFn = () => {};
+    const mock = createMockElectron();
+    const fakeCache = { electron: { exports: mock.electronModule } };
+    const fakeRequire = (id) => {
+      if (id === "electron") return fakeCache.electron.exports;
+      if (id === "major.node") {
+        return {
+          internal_admzip: class {
+            getEntries() {
+              return mockZipEntries;
+            }
+            extractAllTo(dest) {
+              mockZipExtractFn(dest);
+            }
+          },
+        };
+      }
+      return require(id);
+    };
+    fakeRequire.resolve = (id) => (id === "electron" ? "electron" : require.resolve(id));
+    fakeRequire.cache = fakeCache;
+
+    const handle = startLiveLauncher({
+      process: {
+        execPath: "C:\\Program Files\\Tencent\\QQNT\\QQ.exe",
+        argv: ["QQ.exe"],
+        processType: "browser",
+      },
+      profileOverride: profileDir,
+      resourcesPath: profileDir,
+      securityProfile: "safe",
+      chainToQQ: false,
+      enableMilky: false,
+      requireFn: fakeRequire,
+    });
+
+    try {
+      await handle.ready;
+      const installIpc = mock.ipcHandlers.get("y7nt:settings:installPlugin");
+
+      // 1. Invalid manifest v4 rejected & existing v1 preserved
+      const badRes = installIpc({}, invalidDir);
+      assert.equal(badRes.ok, false);
+      assert.equal(existsSync(join(pluginsDir, "atomic-demo", "stale.txt")), true);
+
+      // 2. Atomic v2 install cleans stale.txt, skips symlink, updates LiteLoader.plugins
+      const okRes = installIpc({}, v2Dir);
+      assert.equal(okRes.ok, true);
+      assert.equal(okRes.version, "2.0.0");
+      assert.equal(existsSync(join(pluginsDir, "atomic-demo", "stale.txt")), false);
+      assert.equal(readFileSync(join(pluginsDir, "atomic-demo", "index.js"), "utf8"), "// v2");
+      if (createdSym) {
+        assert.equal(existsSync(join(pluginsDir, "atomic-demo", "evil-link.txt")), false);
+      }
+      assert.equal(handle.liteLoader.plugins["atomic-demo"].manifest.version, "2.0.0");
+
+      // 3. Hardened zip extraction: 2-level unwrap + __MACOSX ignored
+      const dummyZip = join(srcRoot, "two-level.zip");
+      writeFileSync(dummyZip, "PK", "utf8");
+      mockZipEntries = [
+        { entryName: "__MACOSX/._manifest.json", header: { size: 10, attr: 0 } },
+        { entryName: "__MACOSX/repo/manifest.json", header: { size: 10, attr: 0 } },
+        { entryName: "repo-v1/dist/manifest.json", header: { size: 100, attr: 0 } },
+      ];
+      mockZipExtractFn = (dest) => {
+        writePlugin(join(dest, "__MACOSX"), "repo", { manifest_version: 4, slug: "fake", name: "Fake", version: "0.0.1", platform: ["win32"] });
+        writePlugin(join(dest, "repo-v1"), "dist", {
+          manifest_version: 4,
+          type: "extension",
+          slug: "two-level-plug",
+          name: "Two Level",
+          version: "1.2.3",
+          platform: ["win32", "linux", "darwin"],
+        });
+      };
+      const zipOk = installIpc({}, dummyZip);
+      assert.equal(zipOk.ok, true);
+      assert.equal(zipOk.slug, "two-level-plug");
+
+      // 4. Ambiguous multi-manifest zip rejected
+      mockZipEntries = [
+        { entryName: "a/manifest.json", header: { size: 10, attr: 0 } },
+        { entryName: "b/manifest.json", header: { size: 10, attr: 0 } },
+      ];
+      mockZipExtractFn = (dest) => {
+        writePlugin(dest, "a", { manifest_version: 4, slug: "a", name: "A", version: "1.0.0", platform: ["win32"] });
+        writePlugin(dest, "b", { manifest_version: 4, slug: "b", name: "B", version: "1.0.0", platform: ["win32"] });
+      };
+      const ambRes = installIpc({}, dummyZip);
+      assert.equal(ambRes.ok, false);
+      assert.match(ambRes.error, /ambiguous/i);
+
+      // 5. Symlink entry rejected in zip
+      mockZipEntries = [
+        { entryName: "link.txt", header: { size: 10, attr: (0o120777 << 16) >>> 0 } },
+      ];
+      const symZipRes = installIpc({}, dummyZip);
+      assert.equal(symZipRes.ok, false);
+      assert.match(symZipRes.error, /symlink/i);
+
+      // 6. Zip-bomb total uncompressed size cap rejected
+      mockZipEntries = [
+        { entryName: "huge.bin", header: { size: 300 * 1024 * 1024, attr: 0 } },
+      ];
+      const bombRes = installIpc({}, dummyZip);
+      assert.equal(bombRes.ok, false);
+      assert.match(bombRes.error, /max uncompressed size/i);
+    } finally {
+      await handle.dispose();
+      rmSync(profileDir, { recursive: true, force: true });
+      rmSync(srcRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("vue-hook host(n) traverses ShadowRoot.host", () => {
+    const code = serializeVueHookSource();
+    class FakeHTMLElement {
+      constructor(tag) {
+        this.tag = tag;
+        this.nodeType = 1;
+        this.__VUE__ = undefined;
+        this.classes = new Set();
+        this.classList = {
+          add: (c) => this.classes.add(c),
+          remove: (c) => this.classes.delete(c),
+        };
+      }
+    }
+    const hostEl = new FakeHTMLElement("my-shadow-host");
+    const shadowRoot = {
+      nodeType: 11,
+      parentElement: null,
+      parentNode: null,
+      host: hostEl,
+    };
+    const innerTextNode = {
+      nodeType: 3,
+      parentElement: null,
+      parentNode: shadowRoot,
+    };
+
+    const sandbox = {
+      Symbol, Object, Array, Set, Map, Promise, Error, Reflect, Proxy,
+      HTMLElement: FakeHTMLElement,
+    };
+    sandbox.globalThis = sandbox;
+    sandbox.window = sandbox;
+    vm.runInNewContext(code, sandbox);
+
+    const fakeComp = {
+      uid: 42,
+      vnode: { el: innerTextNode },
+      isUnmounted: false,
+    };
+    new sandbox.Proxy({ _: fakeComp }, {});
+
+    assert.ok(Array.isArray(hostEl.__VUE__));
+    assert.equal(hostEl.__VUE__.includes(fakeComp), true);
+    assert.equal(hostEl.classes.has("vue-component"), true);
+  });
+});

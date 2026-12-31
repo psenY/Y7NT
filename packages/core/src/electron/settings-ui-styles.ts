@@ -66,12 +66,6 @@ export const Y7NT_UPLOAD_SVG =
   '<path d="M8 10.2V2.8M5.2 5.4L8 2.6l2.8 2.8M2.8 10.5v1.3a1.6 1.6 0 001.6 1.6h7.2a1.6 1.6 0 001.6-1.6v-1.3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>' +
   "</svg>";
 
-/** Plus icon for compact add actions. */
-export const Y7NT_PLUS_SVG =
-  '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">' +
-  '<path d="M8 3v10M3 8h10" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>' +
-  "</svg>";
-
 /** Folder icon for quick-open directory actions. */
 export const Y7NT_FOLDER_SVG =
   '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">' +
@@ -219,9 +213,13 @@ export const SETTINGS_UI_PANEL_CSS = [
   '.y7nt-btn-primary:active{background:var(--nt_brand_standard_2_overlay_pressed_brand_2_mix,#0080d6);border-color:var(--nt_brand_standard_2_overlay_pressed_brand_2_mix,#0080d6)}',
   '.y7nt-btn-danger-ghost{border-color:transparent;color:#d03050;color:var(--dg)}.y7nt-btn-danger-ghost:hover{background:rgba(208,48,80,.12);border-color:var(--dgb)}',
   '.y7nt-btn-danger{background:#d03050;border-color:#d03050;color:#fff;font-weight:600}.y7nt-btn-danger:hover{filter:brightness(1.06)}',
-  '.y7nt-plugins-header{padding:14px 16px}.y7nt-plugins-header-main{gap:6px;min-width:0}',
+  '.y7nt-plugins-header{padding:14px 16px;transition:border-color .14s,background-color .14s}.y7nt-plugins-header-main{gap:6px;min-width:0}',
+  '.y7nt-dropzone.is-dragover{border:1.5px dashed var(--b);background:rgba(0,153,255,.08)}',
   '.y7nt-plugins-header-cta{display:flex;flex-direction:column;align-items:flex-end;gap:4px}',
   '.y7nt-plugins-hint{font-size:11px;color:var(--i2)}',
+  '.y7nt-plugin-deps{display:flex;flex-wrap:wrap;align-items:center;gap:4px;margin-top:2px}',
+  '.y7nt-chip-dep{padding:1px 6px;border-radius:4px;font:500 10px/1.4 var(--m);background:var(--si);border:1px solid var(--bd);color:var(--i2)}',
+  '.y7nt-repo-link{color:var(--bi);text-decoration:none;cursor:pointer}.y7nt-repo-link:hover{text-decoration:underline}',
   '.y7nt-stat{display:inline-flex;align-items:baseline;gap:4px;font-size:12px;color:var(--i2);font-variant-numeric:tabular-nums}',
   '.y7nt-stat strong{font-size:13px;font-weight:700;color:var(--i)}.y7nt-stat-ok strong{color:var(--ok)}.y7nt-stat-warn strong{color:var(--wa)}',
   '.y7nt-search-box{position:relative;display:flex;align-items:center;flex:1 1 210px;min-width:170px;max-width:300px}',

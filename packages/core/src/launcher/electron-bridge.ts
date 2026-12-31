@@ -24,7 +24,7 @@ import type { CompatPluginHooks } from "./compat-loader";
 import type { LiveIpcInterceptor } from "./compat-ipc";
 import { formatErrorDetail, type BootLogger } from "./runtime-state";
 
-const SAFE_CSS_BOOST = "/* y7nt safe css boost */\n.vue-component { contain: layout style; }\n";
+const SAFE_CSS_BOOST = "/* y7nt safe css boost */\n.vue-component { contain: style; }\n";
 
 export interface LauncherProtocolHandleLike extends ElectronProtocolLike {
   handle?(
@@ -104,6 +104,7 @@ export const LOCAL_SCHEME_PRIVILEGES: SchemeDefinition = {
     standard: false,
     secure: true,
     supportFetchAPI: true,
+    corsEnabled: true,
     bypassCSP: true,
     allowServiceWorkers: true,
     stream: true,
@@ -190,6 +191,10 @@ export interface InstallElectronBridgeOptions {
   profileDir?: string;
   allowMediaOutsideRoots?: boolean;
   virtualAssets?: ReadonlyMap<string, { body: string; contentType: string }>;
+  lazyVirtualAssets?: ReadonlyMap<
+    string,
+    () => Promise<{ body: string; contentType: string }>
+  >;
   localVirtualAssets?: ReadonlyMap<
     string,
     { body: string | Uint8Array; contentType: string }
@@ -248,6 +253,7 @@ export function installElectronBridge(options: InstallElectronBridgeOptions): vo
     profileDir,
     allowMediaOutsideRoots = false,
     virtualAssets,
+    lazyVirtualAssets,
     localVirtualAssets,
     perfBoost = true,
     rendererCssBoost = false,
@@ -283,7 +289,31 @@ export function installElectronBridge(options: InstallElectronBridgeOptions): vo
         virtualAssets: mergedLocalVirtualAssets,
       })
     : createSafeAssetHandler({ allowedRoots, virtualAssets });
-  const y7ntHandler = createSafeAssetHandler({ allowedRoots, virtualAssets });
+  const baseY7ntHandler = createSafeAssetHandler({ allowedRoots, virtualAssets });
+  const y7ntHandler =
+    lazyVirtualAssets && lazyVirtualAssets.size > 0
+      ? async (req: Request): Promise<Response> => {
+          try {
+            const parsed = new URL(req.url);
+            const key = `${parsed.hostname}${parsed.pathname}`.replace(/^\/+/, "");
+            const loader = lazyVirtualAssets.get(key);
+            if (loader) {
+              const asset = await loader();
+              return new Response(asset.body, {
+                status: 200,
+                headers: {
+                  "content-type": asset.contentType,
+                  "access-control-allow-origin": "*",
+                  "cache-control": "no-store",
+                },
+              });
+            }
+          } catch {
+            // Fall through to standard safe asset handler
+          }
+          return baseY7ntHandler(req);
+        }
+      : baseY7ntHandler;
 
   appendFetchSchemesSwitch(rawElectron.app);
 
@@ -374,24 +404,21 @@ export function installElectronBridge(options: InstallElectronBridgeOptions): vo
       const cachedWcId = wc.id;
       electronHost.ipc.attachWebContents(wc);
 
-      if (perfBoost) {
+      const applyBackgroundThrottling = (role: string) => {
+        if (!perfBoost) return;
         try {
-          const initialRole = classifyDetailedWindowRole(wc.getURL(), wc.getTitle());
-          if (initialRole !== "main" && initialRole !== "chat") {
-            (wc as { setBackgroundThrottling?: (allowed: boolean) => void })
-              .setBackgroundThrottling?.(true);
-          }
+          const shouldThrottle = role !== "main" && role !== "chat";
+          (wc as { setBackgroundThrottling?: (allowed: boolean) => void })
+            .setBackgroundThrottling?.(shouldThrottle);
         } catch {
           // Safe optional Electron API
         }
-      }
+      };
 
-      const maybeApplyCssBoost = () => {
+      const maybeApplyCssBoost = (role: string) => {
         if (!rendererCssBoost || cssBoostedWindows.has(win)) return;
+        if (role !== "main" && role !== "chat") return;
         try {
-          if (wc.isDestroyed()) return;
-          const role = classifyDetailedWindowRole(wc.getURL(), wc.getTitle());
-          if (role !== "main" && role !== "chat") return;
           const insertCss = (wc as { insertCSS?: (css: string) => unknown }).insertCSS;
           if (typeof insertCss === "function") {
             cssBoostedWindows.add(win);
@@ -402,45 +429,83 @@ export function installElectronBridge(options: InstallElectronBridgeOptions): vo
         }
       };
 
+      let navDetached = false;
+      const detachNavListeners = () => {
+        if (navDetached) return;
+        navDetached = true;
+        wc.removeListener?.("dom-ready", maybeNotifySettings);
+        wc.removeListener?.("did-navigate", maybeNotifySettings);
+      };
+
       const maybeNotifySettings = () => {
-        maybeApplyCssBoost();
-        if (settingsNotifiedWindows.has(win)) return;
         try {
-          if (wc.isDestroyed()) return;
-          const role = classifyDetailedWindowRole(wc.getURL(), wc.getTitle());
-          if (role !== "settings") return;
-          settingsNotifiedWindows.add(win);
-          for (const [slug, hooks] of compatHooks) {
-            if (typeof hooks.onSettingWindowCreated !== "function") continue;
-            if (perfProfiler?.shouldSkipPlugin(slug)) continue;
-            const t0 = perfProfiler ? performance.now() : 0;
-            try {
-              void hooks.onSettingWindowCreated(win);
-            } catch (err) {
-              logBoot(
-                "ERROR",
-                `Compat plugin "${slug}" threw in onSettingWindowCreated: ${err instanceof Error ? err.message : String(err)}`,
-              );
-            } finally {
-              if (perfProfiler) {
-                perfProfiler.recordPluginTiming(
-                  slug,
-                  performance.now() - t0,
-                  "onSettingWindowCreated",
+          if (wc.isDestroyed()) {
+            detachNavListeners();
+            return;
+          }
+          const url = wc.getURL();
+          const title = wc.getTitle();
+          if (!url && !title) return;
+          const role = classifyDetailedWindowRole(url, title);
+          applyBackgroundThrottling(role);
+          maybeApplyCssBoost(role);
+          if (!settingsNotifiedWindows.has(win) && role === "settings") {
+            settingsNotifiedWindows.add(win);
+            for (const [slug, hooks] of compatHooks) {
+              if (typeof hooks.onSettingWindowCreated !== "function") continue;
+              if (perfProfiler?.shouldSkipPlugin(slug)) continue;
+              const t0 = perfProfiler ? performance.now() : 0;
+              try {
+                void hooks.onSettingWindowCreated(win);
+              } catch (err) {
+                logBoot(
+                  "ERROR",
+                  `Compat plugin "${slug}" threw in onSettingWindowCreated: ${err instanceof Error ? err.message : String(err)}`,
                 );
+              } finally {
+                if (perfProfiler) {
+                  perfProfiler.recordPluginTiming(
+                    slug,
+                    performance.now() - t0,
+                    "onSettingWindowCreated",
+                  );
+                }
               }
             }
+          }
+          const cssDone =
+            !rendererCssBoost || cssBoostedWindows.has(win) || role === "settings";
+          if (settingsNotifiedWindows.has(win) && cssDone) {
+            detachNavListeners();
           }
         } catch {
           // Ignore destroyed window race
         }
       };
+
+      // Evaluate immediately only if URL or title is already populated;
+      // otherwise wait for dom-ready / did-navigate instead of always seeing role="other".
+      try {
+        const initUrl = wc.getURL();
+        const initTitle = wc.getTitle();
+        if (initUrl || initTitle) {
+          applyBackgroundThrottling(classifyDetailedWindowRole(initUrl, initTitle));
+        }
+      } catch {
+        // Ignore optional Electron API errors
+      }
+
+      const onDestroyed = () => {
+        detachNavListeners();
+        wc.removeListener?.("destroyed", onDestroyed);
+        ipcInterceptor?.cleanupWindow(cachedWcId);
+      };
       wc.on("dom-ready", maybeNotifySettings);
       wc.on("did-navigate", maybeNotifySettings);
-      wc.on("destroyed", () => {
-        ipcInterceptor?.cleanupWindow(cachedWcId);
-      });
-      ipcInterceptor?.interceptWindowSession(cachedWcId);
+      wc.on("destroyed", onDestroyed);
+      if (ipcInterceptor && ipcInterceptor.getListenerCount() > 0) {
+        ipcInterceptor.interceptWindowSession(cachedWcId);
+      }
     }
 
     electronHost.windows.trackWindow(win);

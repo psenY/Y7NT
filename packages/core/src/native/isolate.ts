@@ -160,6 +160,7 @@ export class FileAccountIsolateStore implements NamespacedAccountIsolateStore {
   private readonly namespaces = new Map<string, FileAccountIsolateStore>();
   private readonly autoPersist: boolean;
   private dirty = false;
+  private writeGeneration = 0;
 
   constructor(
     accountId: string,
@@ -181,6 +182,7 @@ export class FileAccountIsolateStore implements NamespacedAccountIsolateStore {
 
   public set<T = unknown>(key: string, value: T): void {
     this.entries.set(key, value);
+    this.writeGeneration += 1;
     this.dirty = true;
     if (this.autoPersist) {
       this.persistSync();
@@ -190,6 +192,7 @@ export class FileAccountIsolateStore implements NamespacedAccountIsolateStore {
   public delete(key: string): boolean {
     const existed = this.entries.delete(key);
     if (existed) {
+      this.writeGeneration += 1;
       this.dirty = true;
       if (this.autoPersist) {
         this.persistSync();
@@ -208,8 +211,9 @@ export class FileAccountIsolateStore implements NamespacedAccountIsolateStore {
 
   public clear(options?: { removeFiles?: boolean }): void {
     this.entries.clear();
-    this.dirty = false;
+    this.writeGeneration += 1;
     if (options?.removeFiles) {
+      this.dirty = false;
       try {
         fs.unlinkSync(this.storePath);
       } catch {
@@ -218,14 +222,26 @@ export class FileAccountIsolateStore implements NamespacedAccountIsolateStore {
       for (const ns of this.namespaces.values()) {
         ns.clear({ removeFiles: true });
       }
+    } else {
+      this.dirty = true;
+      if (this.autoPersist && fs.existsSync(this.storePath)) {
+        this.persistSync();
+      }
+      for (const ns of this.namespaces.values()) {
+        ns.clear();
+      }
     }
   }
 
   public async flush(): Promise<void> {
     if (this.dirty || !fs.existsSync(this.storePath)) {
+      const gen = this.writeGeneration;
       const payload = this.serialize();
       await atomicWriteAsync(this.storePath, payload);
-      this.dirty = false;
+      // Do not clobber dirty flag if a concurrent set()/delete()/clear() happened during write.
+      if (this.writeGeneration === gen) {
+        this.dirty = false;
+      }
     }
     for (const ns of this.namespaces.values()) {
       await ns.flush();
@@ -262,6 +278,13 @@ export class FileAccountIsolateStore implements NamespacedAccountIsolateStore {
   }
 
   public dispose(): void {
+    if (this.dirty) {
+      try {
+        this.persistSync();
+      } catch {
+        // Do not block cleanup on final flush failure.
+      }
+    }
     for (const ns of this.namespaces.values()) {
       ns.dispose();
     }

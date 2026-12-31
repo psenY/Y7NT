@@ -7,12 +7,14 @@
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import {
-  cpSync,
+  copyFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   statSync,
 } from "node:fs";
@@ -58,6 +60,36 @@ export interface LiteLoaderConfigFile {
   deleting_plugins?: Record<string, unknown>;
 }
 
+const MAX_ZIP_ENTRIES = 5000;
+const MAX_ZIP_UNCOMPRESSED_BYTES = 256 * 1024 * 1024;
+const ZIP_TIMEOUT_MS = 30_000;
+const ZIP_MAX_BUFFER_BYTES = 10 * 1024 * 1024;
+const ALLOWED_EXTERNAL_PROTOCOLS = new Set(["http:", "https:", "mailto:"]);
+const VALID_MANIFEST_TYPES = new Set(["extension", "theme", "framework"]);
+const VALID_MANIFEST_PLATFORMS = new Set(["win32", "windows", "linux", "darwin", "macos"]);
+
+export interface DuplicatePluginSummary {
+  slug: string;
+  winnerDir: string;
+  winnerVersion: string;
+  droppedDir: string;
+  droppedVersion: string;
+  reason: string;
+}
+
+export interface MissingDependencySummary {
+  slug: string;
+  dependency: string;
+  dir: string;
+}
+
+export interface DisabledDependencySummary {
+  slug: string;
+  dependency: string;
+  reason: "disabled" | "incompatible";
+  dir: string;
+}
+
 export interface CompatPluginRecord {
   manifest: {
     manifest_version: 4;
@@ -69,6 +101,8 @@ export interface CompatPluginRecord {
     platform: string[];
     thumb?: string | null;
     thumbnail?: string | null;
+    authors?: Array<{ name: string; link?: string }>;
+    repository?: { repo?: string; branch?: string };
     dependencies?: string[];
     permissions?: string[];
     injects?: { main?: string; preload?: string; renderer?: string };
@@ -106,7 +140,12 @@ export interface CompatModuleExports {
   ): {
     plugins: CompatPluginRecord[];
     warnings: Array<{ dir: string; reason: string }>;
+    cycles?: string[][];
+    duplicates?: DuplicatePluginSummary[];
+    missingDependencies?: MissingDependencySummary[];
+    disabledDependencies?: DisabledDependencySummary[];
   };
+  parseManifestV4?(raw: unknown, sourcePath?: string): CompatPluginRecord["manifest"];
   createLocalProtocolHandler(options: {
     allowedRoots: readonly string[];
     rootDir?: string;
@@ -319,17 +358,40 @@ export function pathToLocalUrl(filePath: string): string {
 }
 
 export function isSafePluginSlug(slug: string): boolean {
-  if (!slug || !SAFE_SLUG_RE.test(slug)) return false;
+  if (!slug || typeof slug !== "string" || !SAFE_SLUG_RE.test(slug)) return false;
   if (
     slug === "." ||
     slug === ".." ||
     slug.includes("..") ||
     slug.includes("/") ||
-    slug.includes("\\")
+    slug.includes("\\") ||
+    slug.includes("\0")
   ) {
     return false;
   }
   return true;
+}
+
+function resolveRealPathWithAncestors(targetPath: string): string {
+  const abs = resolve(targetPath);
+  const tail: string[] = [];
+  let current = abs;
+  while (true) {
+    if (existsSync(current)) {
+      try {
+        const realAncestor = realpathSync(current);
+        return tail.length > 0 ? join(realAncestor, ...tail.reverse()) : realAncestor;
+      } catch {
+        // Unreadable ancestor or broken symlink; continue walking upward
+      }
+    }
+    const parent = dirname(current);
+    if (parent === current) {
+      return abs;
+    }
+    tail.push(basename(current));
+    current = parent;
+  }
 }
 
 export function isPathWithinRoots(
@@ -337,27 +399,17 @@ export function isPathWithinRoots(
   allowedRoots: readonly string[],
 ): boolean {
   if (!candidatePath || typeof candidatePath !== "string") return false;
-  const resolvedCandidate = resolve(candidatePath);
-  const realCandidate = existsSync(resolvedCandidate)
-    ? realpathSync(resolvedCandidate)
-    : resolvedCandidate;
+  const realCandidate = resolveRealPathWithAncestors(candidatePath);
 
   for (const root of allowedRoots) {
     if (!root) continue;
-    const resolvedRoot = resolve(root);
-    const realRoot = existsSync(resolvedRoot) ? realpathSync(resolvedRoot) : resolvedRoot;
-    const checkPairs: Array<[string, string]> = [[realRoot, realCandidate]];
-    if (realRoot !== resolvedRoot || realCandidate !== resolvedCandidate) {
-      checkPairs.push([resolvedRoot, resolvedCandidate]);
-    }
-    for (const [r, c] of checkPairs) {
-      const cmpRoot = process.platform === "win32" ? r.toLowerCase() : r;
-      const cmpTarget = process.platform === "win32" ? c.toLowerCase() : c;
-      if (cmpTarget === cmpRoot) return true;
-      const rel = relative(cmpRoot, cmpTarget);
-      if (rel && !rel.startsWith("..") && !isAbsolute(rel)) {
-        return true;
-      }
+    const realRoot = resolveRealPathWithAncestors(root);
+    const cmpRoot = process.platform === "win32" ? realRoot.toLowerCase() : realRoot;
+    const cmpTarget = process.platform === "win32" ? realCandidate.toLowerCase() : realCandidate;
+    if (cmpTarget === cmpRoot) return true;
+    const rel = relative(cmpRoot, cmpTarget);
+    if (rel && !rel.startsWith("..") && !isAbsolute(rel)) {
+      return true;
     }
   }
   return false;
@@ -369,26 +421,82 @@ export function isSkippedCompatPlugin(rec: CompatPluginRecord): boolean {
   return SKIPPED_COMPAT_DIRS.has(baseName);
 }
 
-function findManifestRootDir(extractedRoot: string): string | undefined {
-  const direct = join(extractedRoot, "manifest.json");
-  if (existsSync(direct)) return extractedRoot;
+function listNonIgnoredDirs(dir: string): string[] {
   let entries: string[];
   try {
-    entries = readdirSync(extractedRoot);
+    entries = readdirSync(dir).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   } catch {
-    return undefined;
+    return [];
   }
+  const out: string[] = [];
   for (const name of entries) {
-    const child = join(extractedRoot, name);
+    if (name === "__MACOSX") continue;
+    const child = join(dir, name);
     try {
-      if (statSync(child).isDirectory() && existsSync(join(child, "manifest.json"))) {
-        return child;
+      const st = lstatSync(child);
+      if (st.isDirectory() && !st.isSymbolicLink()) {
+        out.push(child);
       }
     } catch {
       // Ignore unreadable entry
     }
   }
+  return out;
+}
+
+function findManifestRootDir(extractedRoot: string): string | undefined {
+  const direct = join(extractedRoot, "manifest.json");
+  if (existsSync(direct)) return extractedRoot;
+
+  // Level 1 unwrap (e.g. repo-tag/manifest.json), ignoring __MACOSX
+  const level1Dirs = listNonIgnoredDirs(extractedRoot);
+  const level1Matches = level1Dirs.filter((dir) => existsSync(join(dir, "manifest.json")));
+  if (level1Matches.length > 1) {
+    throw new Error("Ambiguous zip archive: multiple manifest.json files found");
+  }
+  if (level1Matches.length === 1) {
+    return level1Matches[0];
+  }
+
+  // Level 2 unwrap (e.g. repo-tag/dist/manifest.json), ignoring __MACOSX
+  const level2Matches: string[] = [];
+  for (const l1 of level1Dirs) {
+    for (const l2 of listNonIgnoredDirs(l1)) {
+      if (existsSync(join(l2, "manifest.json"))) {
+        level2Matches.push(l2);
+      }
+    }
+  }
+  if (level2Matches.length > 1) {
+    throw new Error("Ambiguous zip archive: multiple manifest.json files found");
+  }
+  if (level2Matches.length === 1) {
+    return level2Matches[0];
+  }
+
   return undefined;
+}
+
+function isUnsafeZipEntryPath(entryName: string): boolean {
+  if (!entryName || entryName.includes("\0")) return true;
+  const normalized = entryName.replace(/\\/g, "/");
+  if (
+    normalized.startsWith("/") ||
+    /^[a-zA-Z]:/.test(normalized) ||
+    normalized.split("/").some((seg) => seg === "..")
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function isZipSecurityOrExtractionError(err: unknown): boolean {
+  return (
+    err instanceof Error &&
+    /Unsafe zip entry|escapes destination|symlink|zip-bomb|too many entries|max uncompressed|uncompressed size|Ambiguous zip/i.test(
+      err.message,
+    )
+  );
 }
 
 function safeExtractZipToDir(
@@ -400,36 +508,62 @@ function safeExtractZipToDir(
   const normalizedDest = resolve(destDir);
 
   if (reqFn) {
+    let admZipCtor:
+      | (new (file: string) => {
+          getEntries(): Array<{
+            entryName: string;
+            header?: { size?: number; attr?: number };
+            attr?: number;
+          }>;
+          extractAllTo(target: string, overwrite: boolean): void;
+        })
+      | undefined;
     try {
       const mod = reqFn("major.node") as {
-        internal_admzip?: new (file: string) => {
-          getEntries(): Array<{ entryName: string }>;
-          extractAllTo(target: string, overwrite: boolean): void;
-        };
+        internal_admzip?: typeof admZipCtor;
       };
       if (typeof mod?.internal_admzip === "function") {
-        const zip = new mod.internal_admzip(zipPath);
-        for (const entry of zip.getEntries()) {
-          const entryName = String(entry.entryName ?? "").replace(/\\/g, "/");
-          if (
-            entryName.startsWith("/") ||
-            /^[a-zA-Z]:/.test(entryName) ||
-            entryName.split("/").some((seg) => seg === "..")
-          ) {
-            throw new Error(`Unsafe zip entry path rejected: ${entryName}`);
-          }
-          const target = resolve(normalizedDest, entryName);
-          if (target !== normalizedDest && !target.startsWith(normalizedDest + sep)) {
-            throw new Error(`Zip entry escapes destination: ${entryName}`);
+        admZipCtor = mod.internal_admzip;
+      }
+    } catch {
+      // major.node unavailable in this environment; fall through to OS extractor
+    }
+
+    if (admZipCtor) {
+      const zip = new admZipCtor(zipPath);
+      const entries = zip.getEntries();
+      if (entries.length > MAX_ZIP_ENTRIES) {
+        throw new Error(
+          `Zip archive has too many entries (${entries.length} > ${MAX_ZIP_ENTRIES})`,
+        );
+      }
+      let totalBytes = 0;
+      for (const entry of entries) {
+        const rawName = String(entry.entryName ?? "");
+        const entryName = rawName.replace(/\\/g, "/");
+        if (isUnsafeZipEntryPath(entryName)) {
+          throw new Error(`Unsafe zip entry path rejected: ${entryName}`);
+        }
+        const attr = Number(entry.header?.attr ?? entry.attr ?? 0);
+        if (((attr >>> 16) & 0o170000) === 0o120000) {
+          throw new Error(`Zip symlink entry rejected: ${entryName}`);
+        }
+        const declaredSize = Number(entry.header?.size ?? 0);
+        if (Number.isFinite(declaredSize) && declaredSize > 0) {
+          totalBytes += declaredSize;
+          if (totalBytes > MAX_ZIP_UNCOMPRESSED_BYTES) {
+            throw new Error(
+              `Zip archive exceeds max uncompressed size (${MAX_ZIP_UNCOMPRESSED_BYTES} bytes)`,
+            );
           }
         }
-        zip.extractAllTo(normalizedDest, true);
-        return;
+        const target = resolve(normalizedDest, entryName);
+        if (target !== normalizedDest && !target.startsWith(normalizedDest + sep)) {
+          throw new Error(`Zip entry escapes destination: ${entryName}`);
+        }
       }
-    } catch (err) {
-      if (err instanceof Error && /Unsafe zip entry|escapes destination/i.test(err.message)) {
-        throw err;
-      }
+      zip.extractAllTo(normalizedDest, true);
+      return;
     }
   }
 
@@ -439,18 +573,35 @@ function safeExtractZipToDir(
       "Add-Type -AssemblyName System.IO.Compression.FileSystem",
       "$src = $env:Y7NT_ZIP_SRC",
       "$dest = [System.IO.Path]::GetFullPath($env:Y7NT_ZIP_DEST)",
+      "$maxEntries = [int]$env:Y7NT_ZIP_MAX_ENTRIES",
+      "$maxBytes = [int64]$env:Y7NT_ZIP_MAX_BYTES",
       "$zip = [System.IO.Compression.ZipFile]::OpenRead($src)",
       "try {",
+      "  if ($zip.Entries.Count -gt $maxEntries) {",
+      "    throw \"Zip archive has too many entries ($($zip.Entries.Count) > $maxEntries)\"",
+      "  }",
+      "  [int64]$totalBytes = 0",
       "  foreach ($entry in $zip.Entries) {",
       "    $name = $entry.FullName.Replace('\\', '/')",
-      "    if ($name.StartsWith('/') -or $name -match '^[a-zA-Z]:' -or ($name.Split('/') -contains '..')) {",
+      "    if ($name.Contains([char]0) -or $name.StartsWith('/') -or $name -match '^[a-zA-Z]:' -or ($name.Split('/') -contains '..')) {",
       "      throw \"Unsafe zip entry path rejected: $name\"",
+      "    }",
+      "    $mode = (($entry.ExternalAttributes -shr 16) -band 0xF000)",
+      "    if ($mode -eq 0xA000) {",
+      "      throw \"Zip symlink entry rejected: $name\"",
+      "    }",
+      "    $totalBytes += [int64]$entry.Length",
+      "    if ($totalBytes -gt $maxBytes) {",
+      "      throw \"Zip archive exceeds max uncompressed size ($maxBytes bytes)\"",
       "    }",
       "    $target = [System.IO.Path]::GetFullPath((Join-Path $dest $entry.FullName))",
       "    $prefix = if ($dest.EndsWith([System.IO.Path]::DirectorySeparatorChar)) { $dest } else { $dest + [System.IO.Path]::DirectorySeparatorChar }",
       "    if ($target -ne $dest -and -not $target.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)) {",
       "      throw \"Zip entry escapes destination: $name\"",
       "    }",
+      "  }",
+      "  foreach ($entry in $zip.Entries) {",
+      "    $target = [System.IO.Path]::GetFullPath((Join-Path $dest $entry.FullName))",
       "    if ([string]::IsNullOrEmpty($entry.Name)) {",
       "      New-Item -ItemType Directory -Force -Path $target | Out-Null",
       "    } else {",
@@ -465,15 +616,251 @@ function safeExtractZipToDir(
       "powershell.exe",
       ["-NoProfile", "-NonInteractive", "-Command", psScript],
       {
-        env: { ...process.env, Y7NT_ZIP_SRC: zipPath, Y7NT_ZIP_DEST: normalizedDest },
+        env: {
+          ...process.env,
+          Y7NT_ZIP_SRC: zipPath,
+          Y7NT_ZIP_DEST: normalizedDest,
+          Y7NT_ZIP_MAX_ENTRIES: String(MAX_ZIP_ENTRIES),
+          Y7NT_ZIP_MAX_BYTES: String(MAX_ZIP_UNCOMPRESSED_BYTES),
+        },
         stdio: "pipe",
         windowsHide: true,
+        timeout: ZIP_TIMEOUT_MS,
+        maxBuffer: ZIP_MAX_BUFFER_BYTES,
       },
     );
     return;
   }
 
+  // POSIX fallback: prefer python3 zipfile (safe pre-validation + streaming size cap), then unzip
+  const pyScript = [
+    "import os, stat, sys, zipfile",
+    "src, dest, max_entries, max_bytes = sys.argv[1], os.path.realpath(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])",
+    "with zipfile.ZipFile(src, 'r') as zf:",
+    "    infos = zf.infolist()",
+    "    if len(infos) > max_entries:",
+    "        raise SystemExit(f'Zip archive has too many entries ({len(infos)} > {max_entries})')",
+    "    total = 0",
+    "    for info in infos:",
+    "        name = info.filename.replace('\\\\', '/')",
+    "        if '\\x00' in name or name.startswith('/') or (len(name) >= 2 and name[1] == ':') or ('..' in name.split('/')):",
+    "            raise SystemExit(f'Unsafe zip entry path rejected: {name}')",
+    "        if stat.S_ISLNK(info.external_attr >> 16):",
+    "            raise SystemExit(f'Zip symlink entry rejected: {name}')",
+    "        total += max(0, info.file_size)",
+    "        if total > max_bytes:",
+    "            raise SystemExit(f'Zip archive exceeds max uncompressed size ({max_bytes} bytes)')",
+    "        target = os.path.realpath(os.path.join(dest, name))",
+    "        if target != dest and not target.startswith(dest + os.sep):",
+    "            raise SystemExit(f'Zip entry escapes destination: {name}')",
+    "    written = 0",
+    "    for info in infos:",
+    "        target = os.path.realpath(os.path.join(dest, info.filename.replace('\\\\', '/')))",
+    "        if info.is_dir():",
+    "            os.makedirs(target, exist_ok=True)",
+    "        else:",
+    "            os.makedirs(os.path.dirname(target), exist_ok=True)",
+    "            with zf.open(info, 'r') as src_f, open(target, 'wb') as out_f:",
+    "                while True:",
+    "                    chunk = src_f.read(65536)",
+    "                    if not chunk: break",
+    "                    written += len(chunk)",
+    "                    if written > max_bytes:",
+    "                        raise SystemExit(f'Zip archive exceeds max uncompressed size ({max_bytes} bytes)')",
+    "                    out_f.write(chunk)",
+  ].join("\n");
+
+  let pythonUnavailable = false;
+  try {
+    execFileSync(
+      "python3",
+      [
+        "-c",
+        pyScript,
+        zipPath,
+        normalizedDest,
+        String(MAX_ZIP_ENTRIES),
+        String(MAX_ZIP_UNCOMPRESSED_BYTES),
+      ],
+      {
+        stdio: "pipe",
+        timeout: ZIP_TIMEOUT_MS,
+        maxBuffer: ZIP_MAX_BUFFER_BYTES,
+      },
+    );
+    return;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code === "ENOENT") {
+      pythonUnavailable = true;
+    } else {
+      const stderr = String((err as { stderr?: Buffer | string })?.stderr ?? "");
+      if (stderr.trim()) {
+        throw new Error(stderr.trim());
+      }
+      throw err;
+    }
+  }
+
+  if (pythonUnavailable) {
+    let listing: string;
+    try {
+      listing = execFileSync("unzip", ["-Z", "-l", zipPath], {
+        encoding: "utf8",
+        stdio: "pipe",
+        timeout: ZIP_TIMEOUT_MS,
+        maxBuffer: ZIP_MAX_BUFFER_BYTES,
+      });
+    } catch (err) {
+      if (isZipSecurityOrExtractionError(err)) throw err;
+      throw new Error("ZIP extraction is unavailable in this environment");
+    }
+    const lines = listing
+      .split(/\r?\n/)
+      .filter((line) => /^[dlrwxstST-]{10}\s+/.test(line));
+    if (lines.length > MAX_ZIP_ENTRIES) {
+      throw new Error(
+        `Zip archive has too many entries (${lines.length} > ${MAX_ZIP_ENTRIES})`,
+      );
+    }
+    let totalBytes = 0;
+    for (const line of lines) {
+      if (line.startsWith("l")) {
+        throw new Error(`Zip symlink entry rejected: ${line}`);
+      }
+      const m =
+        /^[dlrwxstST-]{10}\s+\S+\s+\S+\s+(\d+)\s+\S+\s+\S+\s+\S+\s+\S+\s+(.*)$/.exec(line);
+      if (!m) {
+        throw new Error(`Unsafe or unparseable zip listing entry rejected: ${line}`);
+      }
+      const entrySize = Number(m[1]);
+      const entryName = m[2] ?? "";
+      if (isUnsafeZipEntryPath(entryName)) {
+        throw new Error(`Unsafe zip entry path rejected: ${entryName}`);
+      }
+      totalBytes += entrySize;
+      if (totalBytes > MAX_ZIP_UNCOMPRESSED_BYTES) {
+        throw new Error(
+          `Zip archive exceeds max uncompressed size (${MAX_ZIP_UNCOMPRESSED_BYTES} bytes)`,
+        );
+      }
+      const target = resolve(normalizedDest, entryName);
+      if (target !== normalizedDest && !target.startsWith(normalizedDest + sep)) {
+        throw new Error(`Zip entry escapes destination: ${entryName}`);
+      }
+    }
+    execFileSync("unzip", ["-o", "-qq", zipPath, "-d", normalizedDest], {
+      stdio: "pipe",
+      timeout: ZIP_TIMEOUT_MS,
+      maxBuffer: ZIP_MAX_BUFFER_BYTES,
+    });
+    return;
+  }
+
   throw new Error("ZIP extraction is unavailable in this environment");
+}
+
+function copyDirSkippingSymlinks(srcDir: string, destDir: string): void {
+  mkdirSync(destDir, { recursive: true });
+  const entries = readdirSync(srcDir, { withFileTypes: true });
+  for (const entry of entries) {
+    const srcPath = join(srcDir, entry.name);
+    const destPath = join(destDir, entry.name);
+    const st = lstatSync(srcPath);
+    if (st.isSymbolicLink()) {
+      continue;
+    }
+    if (st.isDirectory()) {
+      copyDirSkippingSymlinks(srcPath, destPath);
+    } else if (st.isFile()) {
+      copyFileSync(srcPath, destPath);
+    }
+  }
+}
+
+function validateManifestV4ForInstall(
+  raw: unknown,
+  sourcePath: string,
+): CompatPluginRecord["manifest"] {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error(`Manifest must be a JSON object (${sourcePath})`);
+  }
+  const rec = raw as Record<string, unknown>;
+  if (rec.manifest_version !== 4) {
+    throw new Error(
+      `Unsupported manifest_version: expected 4, received ${String(rec.manifest_version)}`,
+    );
+  }
+  const slug = typeof rec.slug === "string" ? rec.slug.trim() : "";
+  if (!isSafePluginSlug(slug)) {
+    throw new Error("Invalid or unsafe plugin slug in manifest.json");
+  }
+  const name = typeof rec.name === "string" ? rec.name.trim() : "";
+  if (!name) {
+    throw new Error("Manifest missing non-empty string 'name'");
+  }
+  const version = typeof rec.version === "string" ? rec.version.trim() : "";
+  if (!version) {
+    throw new Error("Manifest missing non-empty string 'version'");
+  }
+  const rawType = rec.type ?? "extension";
+  if (typeof rawType !== "string" || !VALID_MANIFEST_TYPES.has(rawType)) {
+    throw new Error(`Invalid plugin type "${String(rawType)}"`);
+  }
+  if (!Array.isArray(rec.platform) || rec.platform.length === 0) {
+    throw new Error("Manifest 'platform' must be a non-empty array");
+  }
+  const platform: string[] = [];
+  for (const p of rec.platform) {
+    if (typeof p !== "string" || !VALID_MANIFEST_PLATFORMS.has(p)) {
+      throw new Error(`Unsupported platform entry "${String(p)}"`);
+    }
+    platform.push(p);
+  }
+  let dependencies: string[] | undefined;
+  if (rec.dependencies !== undefined) {
+    if (!Array.isArray(rec.dependencies)) {
+      throw new Error("Manifest 'dependencies' must be an array");
+    }
+    dependencies = [];
+    for (const d of rec.dependencies) {
+      if (typeof d !== "string" || d.trim().length === 0) {
+        throw new Error("Manifest 'dependencies' entries must be non-empty strings");
+      }
+      dependencies.push(d.trim());
+    }
+  }
+  let injects: { main?: string; preload?: string; renderer?: string } | undefined;
+  if (rec.injects !== undefined) {
+    if (!rec.injects || typeof rec.injects !== "object" || Array.isArray(rec.injects)) {
+      throw new Error("Manifest 'injects' must be an object");
+    }
+    injects = {};
+    const inj = rec.injects as Record<string, unknown>;
+    for (const key of ["main", "preload", "renderer"] as const) {
+      const val = inj[key];
+      if (val === undefined || val === null || val === "") continue;
+      if (typeof val !== "string") {
+        throw new Error(`Manifest 'injects.${key}' must be a string path`);
+      }
+      injects[key] = val;
+    }
+  }
+  return {
+    manifest_version: 4,
+    type: rawType,
+    name,
+    slug,
+    version,
+    platform,
+    ...(typeof rec.description === "string" ? { description: rec.description } : {}),
+    ...(rec.thumb === null || typeof rec.thumb === "string" ? { thumb: rec.thumb } : {}),
+    ...(rec.thumbnail === null || typeof rec.thumbnail === "string"
+      ? { thumbnail: rec.thumbnail }
+      : {}),
+    ...(dependencies ? { dependencies } : {}),
+    ...(injects ? { injects } : {}),
+  };
 }
 
 function hasVueHookPermission(rec: CompatPluginRecord): boolean {
@@ -509,6 +896,10 @@ export function discoverCompatPlugins(options: {
   discovery: {
     plugins: CompatPluginRecord[];
     warnings: Array<{ dir: string; reason: string }>;
+    cycles?: string[][];
+    duplicates?: DuplicatePluginSummary[];
+    missingDependencies?: MissingDependencySummary[];
+    disabledDependencies?: DisabledDependencySummary[];
   };
   enabledCompatRecords: CompatPluginRecord[];
   loadedSkipped: { skippedPlugins: string[] };
@@ -553,8 +944,33 @@ export function discoverCompatPlugins(options: {
       })
     : { plugins: [] as CompatPluginRecord[], warnings: [] };
 
+  const loggedWarningReasons = new Set<string>();
   for (const warn of discovery.warnings) {
+    loggedWarningReasons.add(warn.reason);
     logBoot("WARN", `Compat plugin discovery warning (${warn.dir}): ${warn.reason}`);
+  }
+  for (const dup of discovery.duplicates ?? []) {
+    if (!loggedWarningReasons.has(dup.reason)) {
+      logBoot("WARN", `Compat plugin duplicate slug (${dup.droppedDir}): ${dup.reason}`);
+    }
+  }
+  for (const cycle of discovery.cycles ?? []) {
+    const msg = `Dependency cycle detected: ${cycle.join(" -> ")}`;
+    if (!loggedWarningReasons.has(msg)) {
+      logBoot("WARN", `Compat plugin ${msg}`);
+    }
+  }
+  for (const missing of discovery.missingDependencies ?? []) {
+    const msg = `Plugin "${missing.slug}" requires missing dependency "${missing.dependency}"`;
+    if (!loggedWarningReasons.has(msg)) {
+      logBoot("WARN", `Compat plugin ${msg}`);
+    }
+  }
+  for (const disabled of discovery.disabledDependencies ?? []) {
+    const msg = `Plugin "${disabled.slug}" depends on ${disabled.reason} plugin "${disabled.dependency}"`;
+    if (!loggedWarningReasons.has(msg)) {
+      logBoot("WARN", `Compat plugin ${msg}`);
+    }
   }
 
   const liteLoaderPluginsMap: Record<string, Record<string, unknown>> = {};
@@ -746,6 +1162,7 @@ export interface CompatLoaderBridgeOptions {
   getRouterToken: () => string | undefined;
   getMilkyStatus: () => { loaded: boolean; version: string; actionsCount: number };
   addCleanup: (fn: () => void) => void;
+  parseManifestV4?: (raw: unknown, sourcePath?: string) => CompatPluginRecord["manifest"];
 }
 
 export interface CompatLoaderBridge {
@@ -810,6 +1227,7 @@ export function installCompatLoaderBridge(
     dirtyConfigSlugs.clear();
     configFlushInFlight = (async () => {
       for (const slug of slugs) {
+        if (!isSafePluginSlug(slug)) continue;
         const data = configCache.get(slug);
         if (data === undefined) continue;
         try {
@@ -841,6 +1259,7 @@ export function installCompatLoaderBridge(
     const slugs = [...dirtyConfigSlugs];
     dirtyConfigSlugs.clear();
     for (const slug of slugs) {
+      if (!isSafePluginSlug(slug)) continue;
       const data = configCache.get(slug);
       if (data === undefined) continue;
       try {
@@ -869,6 +1288,9 @@ export function installCompatLoaderBridge(
 
   const getPluginConfig = (slug: string, defaultConfig: unknown = {}) => {
     const defaults = cloneConfigObj(defaultConfig);
+    if (!isSafePluginSlug(slug)) {
+      return defaults;
+    }
     if (!configCache.has(slug)) {
       const configPath = join(profile.data, slug, "config.json");
       if (!existsSync(configPath)) {
@@ -889,6 +1311,9 @@ export function installCompatLoaderBridge(
   };
 
   const setPluginConfig = (slug: string, nextConfig: unknown): boolean => {
+    if (!isSafePluginSlug(slug)) {
+      return false;
+    }
     try {
       configCache.set(slug, cloneConfigObj(nextConfig));
       dirtyConfigSlugs.add(slug);
@@ -897,6 +1322,14 @@ export function installCompatLoaderBridge(
     } catch {
       return false;
     }
+  };
+
+  const getMutablePluginsMap = (): Record<string, Record<string, unknown>> | undefined => {
+    const plugins = liteLoaderGlobal.plugins;
+    if (plugins && typeof plugins === "object" && !Array.isArray(plugins)) {
+      return plugins as Record<string, Record<string, unknown>>;
+    }
+    return undefined;
   };
 
   const setPluginDisabled = (slug: string, disabled: boolean): boolean => {
@@ -914,6 +1347,12 @@ export function installCompatLoaderBridge(
     cfg.disabled_plugins = [...list];
     try {
       atomicWriteFile(llConfigPath, JSON.stringify(cfg, null, 2));
+      const pluginsMap = getMutablePluginsMap();
+      const entry = pluginsMap?.[slug];
+      if (entry && typeof entry === "object") {
+        const found = discoveryPlugins.find((p) => p.manifest.slug === slug);
+        entry.disabled = found && isSkippedCompatPlugin(found) ? false : disabled;
+      }
       return true;
     } catch {
       return false;
@@ -983,8 +1422,18 @@ export function installCompatLoaderBridge(
         if (deleteData && !safeRemoveJailedDir(dataPath, profile.data)) {
           return { ok: false, error: "Target plugin data directory escapes data root" };
         }
+        if (deleteData) {
+          configCache.delete(slug);
+          dirtyConfigSlugs.delete(slug);
+        }
         delete existingDeleting[slug];
-        if (deleteSelf) disabledList.delete(slug);
+        if (deleteSelf) {
+          disabledList.delete(slug);
+          const pluginsMap = getMutablePluginsMap();
+          if (pluginsMap && Object.prototype.hasOwnProperty.call(pluginsMap, slug)) {
+            delete pluginsMap[slug];
+          }
+        }
         cfg.deleting_plugins = existingDeleting;
         cfg.disabled_plugins = [...disabledList];
         atomicWriteFile(llConfigPath, JSON.stringify(cfg, null, 2));
@@ -1012,6 +1461,15 @@ export function installCompatLoaderBridge(
     cfg.disabled_plugins = [...disabledList];
     try {
       atomicWriteFile(llConfigPath, JSON.stringify(cfg, null, 2));
+      if (deleteData) {
+        configCache.delete(slug);
+        dirtyConfigSlugs.delete(slug);
+      }
+      const pluginsMap = getMutablePluginsMap();
+      const entry = pluginsMap?.[slug];
+      if (entry && typeof entry === "object") {
+        entry.disabled = true;
+      }
       return {
         ok: true,
         slug,
@@ -1076,6 +1534,19 @@ export function installCompatLoaderBridge(
     for (const rec of discoveryPlugins) {
       const skipped = isSkippedCompatPlugin(rec);
       if (rec.manifest.slug === "ipc_interceptor") hasIpcShimEntry = true;
+      const rawThumb =
+        typeof rec.manifest.thumb === "string" && rec.manifest.thumb.length > 0
+          ? rec.manifest.thumb
+          : typeof rec.manifest.thumbnail === "string" && rec.manifest.thumbnail.length > 0
+            ? rec.manifest.thumbnail
+            : undefined;
+      let thumbUrl: string | undefined;
+      if (rawThumb) {
+        const candidateThumb = resolve(rec.path.plugin, rawThumb);
+        if (existsSync(candidateThumb) && isPathWithinRoots(candidateThumb, [rec.path.plugin])) {
+          thumbUrl = pathToLocalUrl(candidateThumb);
+        }
+      }
       list.push({
         slug: rec.manifest.slug,
         name: rec.manifest.name,
@@ -1091,6 +1562,10 @@ export function installCompatLoaderBridge(
           rec.manifest.slug,
         ),
         pluginPath: rec.path.plugin,
+        ...(rec.manifest.authors ? { authors: rec.manifest.authors } : {}),
+        ...(rec.manifest.repository ? { repository: rec.manifest.repository } : {}),
+        ...(rec.manifest.dependencies ? { dependencies: rec.manifest.dependencies } : {}),
+        ...(thumbUrl ? { thumb: thumbUrl } : {}),
       });
     }
 
@@ -1126,6 +1601,9 @@ export function installCompatLoaderBridge(
     }
 
     let tempExtractDir: string | undefined;
+    let stageDir: string | undefined;
+    let backupDir: string | undefined;
+    let movedToBackup = false;
     try {
       let sourceRoot: string;
       const lower = sourcePath.toLowerCase();
@@ -1152,11 +1630,10 @@ export function installCompatLoaderBridge(
       if (!existsSync(manifestPath)) {
         return { ok: false, error: "manifest.json not found" };
       }
-      const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as {
-        slug?: unknown;
-        name?: unknown;
-        version?: unknown;
-      };
+      const rawManifest: unknown = JSON.parse(readFileSync(manifestPath, "utf8"));
+      const manifest = options.parseManifestV4
+        ? options.parseManifestV4(rawManifest, manifestPath)
+        : validateManifestV4ForInstall(rawManifest, manifestPath);
       const slug = typeof manifest.slug === "string" ? manifest.slug.trim() : "";
       if (!isSafePluginSlug(slug)) {
         return { ok: false, error: "Invalid or unsafe plugin slug in manifest.json" };
@@ -1166,17 +1643,90 @@ export function installCompatLoaderBridge(
         return { ok: false, error: "Target plugin directory escapes plugins root" };
       }
       mkdirSync(profile.plugins, { recursive: true });
-      cpSync(sourceRoot, destDir, { recursive: true, force: true });
+
+      const nonce = `${process.pid}-${randomBytes(6).toString("hex")}`;
+      stageDir = join(profile.plugins, `.${slug}.staging-${nonce}`);
+      backupDir = join(profile.plugins, `.${slug}.backup-${nonce}`);
+      copyDirSkippingSymlinks(sourceRoot, stageDir);
+
+      if (existsSync(destDir)) {
+        renameSync(destDir, backupDir);
+        movedToBackup = true;
+      }
+      renameSync(stageDir, destDir);
+      stageDir = undefined;
+
+      if (movedToBackup && existsSync(backupDir)) {
+        try {
+          rmSync(backupDir, { recursive: true, force: true });
+        } catch {
+          // Best-effort backup cleanup
+        }
+        movedToBackup = false;
+      }
+
+      const resolveInject = (rel?: string): string | null =>
+        rel ? resolve(destDir, rel) : null;
+      const pluginsMap = getMutablePluginsMap();
+      if (pluginsMap) {
+        const liveCfg = readJsonFile<LiteLoaderConfigFile>(llConfigPath, {});
+        const liveDisabled = new Set<string>(
+          Array.isArray(liveCfg.disabled_plugins) ? liveCfg.disabled_plugins : [],
+        );
+        pluginsMap[slug] = {
+          manifest: structuredClone(manifest),
+          disabled: liveDisabled.has(slug),
+          incompatible: false,
+          path: {
+            plugin: destDir,
+            data: join(profile.data, slug),
+            injects: {
+              main: resolveInject(manifest.injects?.main),
+              preload: resolveInject(manifest.injects?.preload),
+              renderer: resolveInject(manifest.injects?.renderer),
+            },
+          },
+        };
+      }
+
       return {
         ok: true,
         slug,
-        name: typeof manifest.name === "string" ? manifest.name : slug,
-        version: typeof manifest.version === "string" ? manifest.version : "0.0.0",
+        name: manifest.name,
+        version: manifest.version,
         restartRequired: true,
       };
     } catch (err) {
+      if (movedToBackup && backupDir && existsSync(backupDir)) {
+        try {
+          const rawErrMsg = err instanceof Error ? err.message : String(err);
+          const slugMatch = /^\.(.+)\.backup-/.exec(basename(backupDir));
+          const rollbackDest = slugMatch ? resolve(profile.plugins, slugMatch[1]!) : "";
+          if (rollbackDest && !existsSync(rollbackDest)) {
+            renameSync(backupDir, rollbackDest);
+            movedToBackup = false;
+          }
+          return { ok: false, error: rawErrMsg };
+        } catch {
+          // Preserve original error
+        }
+      }
       return { ok: false, error: err instanceof Error ? err.message : String(err) };
     } finally {
+      if (stageDir) {
+        try {
+          rmSync(stageDir, { recursive: true, force: true });
+        } catch {
+          // Ignore staging cleanup error
+        }
+      }
+      if (movedToBackup && backupDir) {
+        try {
+          rmSync(backupDir, { recursive: true, force: true });
+        } catch {
+          // Ignore leftover backup cleanup error
+        }
+      }
       if (tempExtractDir) {
         try {
           rmSync(tempExtractDir, { recursive: true, force: true });
@@ -1190,8 +1740,17 @@ export function installCompatLoaderBridge(
   const safeOpenExternal = async (url: string): Promise<boolean> => {
     const fn = rawElectron?.shell?.openExternal;
     if (typeof fn !== "function") return false;
+    let parsed: URL;
     try {
-      await fn(String(url ?? ""));
+      parsed = new URL(String(url ?? ""));
+    } catch {
+      return false;
+    }
+    if (!ALLOWED_EXTERNAL_PROTOCOLS.has(parsed.protocol)) {
+      return false;
+    }
+    try {
+      await fn(parsed.href);
       return true;
     } catch {
       return false;

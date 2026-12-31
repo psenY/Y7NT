@@ -8,8 +8,9 @@
  */
 
 import { AsyncLocalStorage } from "node:async_hooks";
-import { existsSync, unlinkSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, unlinkSync } from "node:fs";
 import net, { type Server, type Socket } from "node:net";
+import { dirname } from "node:path";
 import type {
   AccountIdentity,
   BridgeInstanceInfo,
@@ -52,17 +53,21 @@ import {
   type MilkyPluginInstance,
 } from "@y7nt/bot-milky";
 import {
+  DAEMON_DEFAULT_MAX_META_BYTES,
   encodeBinaryFrame,
   encodeFileRefFrame,
   encodeJsonFrame,
   FrameDecoder,
   generateHandshakeToken,
+  isPidAlive,
   isValidFileRef,
+  readDaemonState,
   removeDaemonState,
   resolveDaemonEndpoint,
   verifyHandshakeToken,
   writeDaemonStateAtomic,
   writeFrame,
+  writeFrameVectored,
   type DecodedFrame,
 } from "./transport";
 
@@ -134,6 +139,49 @@ const DEFAULT_HEARTBEAT_INTERVAL_MS = 10_000;
 const DEFAULT_HEARTBEAT_TIMEOUT_MS = 30_000;
 const DEFAULT_HANDSHAKE_TIMEOUT_MS = 5_000;
 const DEFAULT_IDLE_EXIT_MS = 5_000;
+const DEFAULT_MAX_CONNECTIONS = 64;
+const PRE_AUTH_MAX_FRAME_BYTES = 64 * 1024;
+const DEFAULT_SHUTDOWN_TIMEOUT_MS = 5_000;
+
+type ExtendedDaemonConfig = DaemonConfig & {
+  maxConnections?: number;
+  maxMetaBytes?: number;
+  shutdownTimeoutMs?: number;
+};
+
+function withTimeout(promise: Promise<void>, timeoutMs: number): Promise<void> {
+  if (timeoutMs <= 0) return promise;
+  return new Promise<void>((resolve) => {
+    const timer = setTimeout(resolve, timeoutMs);
+    timer.unref?.();
+    promise.finally(() => {
+      clearTimeout(timer);
+      resolve();
+    });
+  });
+}
+
+function probeUnixSocketAlive(sockPath: string, timeoutMs = 400): Promise<boolean> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (alive: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        sock.destroy();
+      } catch {
+        // Ignore
+      }
+      resolve(alive);
+    };
+    const sock = net.createConnection(sockPath);
+    const timer = setTimeout(() => done(false), timeoutMs);
+    timer.unref?.();
+    sock.once("connect", () => done(true));
+    sock.once("error", () => done(false));
+  });
+}
 
 function redactToken(text: string, token: string): string {
   if (!token) return text;
@@ -144,6 +192,7 @@ function redactToken(text: string, token: string): string {
  * Creates a Y7NT out-of-process daemon instance.
  */
 export function createY7NTDaemon(config: DaemonConfig = {}): Y7NTDaemon {
+  const extConfig = config as ExtendedDaemonConfig;
   const profile = resolveProfile({ overrideRoot: config.profileRoot });
   const endpoint = resolveDaemonEndpoint(profile.root, {
     pipePath: config.pipePath,
@@ -151,6 +200,9 @@ export function createY7NTDaemon(config: DaemonConfig = {}): Y7NTDaemon {
   });
   const token = config.authToken ?? generateHandshakeToken();
   const maxFrameBytes = config.maxFrameBytes ?? DAEMON_DEFAULT_MAX_FRAME_BYTES;
+  const maxMetaBytes = extConfig.maxMetaBytes ?? DAEMON_DEFAULT_MAX_META_BYTES;
+  const maxConnections = extConfig.maxConnections ?? DEFAULT_MAX_CONNECTIONS;
+  const shutdownTimeoutMs = extConfig.shutdownTimeoutMs ?? DEFAULT_SHUTDOWN_TIMEOUT_MS;
   const standalone = Boolean(config.standalone);
   const idleExit = Boolean(config.idleExit) && !standalone;
   const idleExitMs = config.idleExitMs ?? DEFAULT_IDLE_EXIT_MS;
@@ -198,6 +250,13 @@ export function createY7NTDaemon(config: DaemonConfig = {}): Y7NTDaemon {
   let milkyLoaded = false;
 
   const multicastHub = new NativeMulticastHub({
+    contextProvider: () => {
+      const alsCtx = targetAls.getStore();
+      return {
+        uin: alsCtx?.uin,
+        sessionId: alsCtx?.instanceId,
+      };
+    },
     onError: (err, ctx) => {
       log(
         "ERROR",
@@ -478,12 +537,20 @@ export function createY7NTDaemon(config: DaemonConfig = {}): Y7NTDaemon {
       ...evt,
     };
     let encoded: Buffer;
-    if (options?.fileRef) {
-      encoded = encodeFileRefFrame(options.fileRef, baseMeta, maxFrameBytes);
-    } else if (options?.body) {
-      encoded = encodeBinaryFrame(baseMeta, options.body, maxFrameBytes);
-    } else {
-      encoded = encodeJsonFrame(baseMeta, maxFrameBytes);
+    try {
+      if (options?.fileRef) {
+        encoded = encodeFileRefFrame(options.fileRef, baseMeta, maxFrameBytes);
+      } else if (options?.body) {
+        encoded = encodeBinaryFrame(baseMeta, options.body, maxFrameBytes);
+      } else {
+        encoded = encodeJsonFrame(baseMeta, maxFrameBytes);
+      }
+    } catch (err) {
+      log(
+        "WARN",
+        `Failed to encode broadcast event "${event}": ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return;
     }
     for (const peer of peers) {
       if (!peer.authenticated) continue;
@@ -583,6 +650,7 @@ export function createY7NTDaemon(config: DaemonConfig = {}): Y7NTDaemon {
     if (peer.info && bridges.get(peer.info.instanceId) === peer) {
       const removedInfo = peer.info;
       bridges.delete(removedInfo.instanceId);
+      serviceProxyCache.clear();
       if (primaryInstanceId === removedInfo.instanceId) {
         primaryInstanceId = bridges.keys().next().value;
       }
@@ -615,12 +683,40 @@ export function createY7NTDaemon(config: DaemonConfig = {}): Y7NTDaemon {
     options?: { body?: Buffer; fileRef?: DaemonFileRef },
   ): void {
     const meta: Record<string, unknown> = { kind: "rpc_response", response };
-    if (options?.fileRef) {
-      writeFrame(peer.socket, encodeFileRefFrame(options.fileRef, meta, maxFrameBytes));
-    } else if (options?.body && options.body.length > 0) {
-      writeFrame(peer.socket, encodeBinaryFrame(meta, options.body, maxFrameBytes));
-    } else {
-      writeFrame(peer.socket, encodeJsonFrame(meta, maxFrameBytes));
+    try {
+      if (options?.fileRef) {
+        writeFrame(peer.socket, encodeFileRefFrame(options.fileRef, meta, maxFrameBytes));
+      } else if (options?.body && options.body.length > 0) {
+        writeFrameVectored(peer.socket, FRAME_BINARY, meta, options.body, maxFrameBytes);
+      } else {
+        writeFrame(peer.socket, encodeJsonFrame(meta, maxFrameBytes));
+      }
+    } catch (err) {
+      log(
+        "WARN",
+        `Failed to encode RPC response for "${response.id}": ${err instanceof Error ? err.message : String(err)}`,
+      );
+      try {
+        writeFrame(
+          peer.socket,
+          encodeJsonFrame(
+            {
+              kind: "rpc_response",
+              response: {
+                id: response.id,
+                ok: false,
+                error: {
+                  code: -32000,
+                  message: `Response encoding failed: ${err instanceof Error ? err.message : String(err)}`,
+                },
+              },
+            },
+            maxFrameBytes,
+          ),
+        );
+      } catch {
+        // Ignore fallback error
+      }
     }
   }
 
@@ -694,12 +790,33 @@ export function createY7NTDaemon(config: DaemonConfig = {}): Y7NTDaemon {
         }
         case "bridge.updateIdentity": {
           if (peer.info) {
-            if (typeof params.uin === "string") peer.info.uin = params.uin;
-            if (typeof params.uid === "string") peer.info.uid = params.uid;
+            const hasUin = params.uin !== undefined;
+            const newUin = typeof params.uin === "string" ? params.uin.trim() : "";
+            const newUid = typeof params.uid === "string" ? params.uid.trim() : undefined;
+            if (hasUin && newUin.length === 0) {
+              sendRpcResponse(peer, {
+                id: req.id,
+                ok: false,
+                error: { code: -32602, message: 'Parameter "uin" must be a non-empty string' },
+              });
+              return;
+            }
+            const prevUin = peer.info.uin;
+            const prevUid = peer.info.uid;
+            if (newUin) peer.info.uin = newUin;
+            if (newUid !== undefined && newUid.length > 0) peer.info.uid = newUid;
             if (Array.isArray(params.services)) {
               peer.info.services = params.services.filter(
                 (s): s is string => typeof s === "string",
               );
+            }
+            if (prevUin && newUin && prevUin !== newUin) {
+              serviceProxyCache.clear();
+              emitLifecycle("onLogout", {
+                uin: prevUin,
+                uid: prevUid,
+                reason: "account-switch",
+              });
             }
             if (peer.info.uin || peer.info.uid) {
               emitLifecycle("onLogin", {
@@ -708,6 +825,10 @@ export function createY7NTDaemon(config: DaemonConfig = {}): Y7NTDaemon {
                 sessionId: peer.info.instanceId,
               });
             }
+            broadcastEvent("bridge.identityUpdated", peer.info, {
+              instanceId: peer.info.instanceId,
+              uin: peer.info.uin,
+            });
           }
           sendRpcResponse(peer, { id: req.id, ok: true, result: peer.info ?? null });
           return;
@@ -804,12 +925,13 @@ export function createY7NTDaemon(config: DaemonConfig = {}): Y7NTDaemon {
   }
 
   function handleAuthenticatedFrame(peer: ConnectedPeer, frame: DecodedFrame): void {
-    peer.lastHeartbeat = Date.now();
-    if (peer.info) {
-      peer.info.lastHeartbeat = peer.lastHeartbeat;
-    }
-
     const kind = frame.meta.kind;
+    if (kind === "ping" || kind === "pong" || kind === "heartbeat") {
+      peer.lastHeartbeat = Date.now();
+      if (peer.info) {
+        peer.info.lastHeartbeat = peer.lastHeartbeat;
+      }
+    }
     if (kind === "ping") {
       writeFrame(
         peer.socket,
@@ -817,7 +939,7 @@ export function createY7NTDaemon(config: DaemonConfig = {}): Y7NTDaemon {
       );
       return;
     }
-    if (kind === "pong") {
+    if (kind === "pong" || kind === "heartbeat") {
       return;
     }
     if (kind === "rpc_response") {
@@ -911,7 +1033,16 @@ export function createY7NTDaemon(config: DaemonConfig = {}): Y7NTDaemon {
         const args = Array.isArray(payload.args) ? payload.args : [];
         const origin = (typeof payload.origin === "string" ? payload.origin : "kernel") as KernelOrigin;
         if (service && ev) {
-          multicastHub.dispatch(service, ev, args, origin);
+          targetAls.run(
+            { instanceId: peer.info?.instanceId, uin: peer.info?.uin },
+            () => {
+              multicastHub.dispatchWithResult(service, ev, args, {
+                origin,
+                mirrored: true,
+                source: peer.info?.instanceId,
+              });
+            },
+          );
         }
       } else if (eventName === "native.login" && peer.info && payload) {
         if (typeof payload.uin === "string") peer.info.uin = payload.uin;
@@ -988,9 +1119,6 @@ export function createY7NTDaemon(config: DaemonConfig = {}): Y7NTDaemon {
           ? frame.meta.instanceId
           : `qq-${peer.id}`;
       const existing = bridges.get(requestedId);
-      if (existing && existing !== peer) {
-        disconnectPeer(existing, "replaced by duplicate instanceId");
-      }
       const mode: RuntimeMode = frame.meta.mode === "gui" ? "gui" : "headless";
       const info: BridgeInstanceInfo = {
         instanceId: requestedId,
@@ -1013,8 +1141,21 @@ export function createY7NTDaemon(config: DaemonConfig = {}): Y7NTDaemon {
       };
       peer.info = info;
       bridges.set(info.instanceId, peer);
+      serviceProxyCache.clear();
       if (!primaryInstanceId) {
         primaryInstanceId = info.instanceId;
+      }
+      if (existing && existing !== peer) {
+        const replacedInfo = existing.info;
+        // Disconnect stale duplicate AFTER registering replacement so primaryInstanceId stays put.
+        disconnectPeer(existing, "replaced by duplicate instanceId");
+        if (replacedInfo) {
+          emitLifecycle("onLogout", {
+            uin: replacedInfo.uin,
+            uid: replacedInfo.uid,
+            reason: "replaced by duplicate instanceId",
+          });
+        }
       }
       cancelIdleExit();
       log(
@@ -1047,11 +1188,22 @@ export function createY7NTDaemon(config: DaemonConfig = {}): Y7NTDaemon {
   }
 
   function onConnection(socket: Socket): void {
+    if (peers.size >= maxConnections) {
+      log("WARN", `Rejecting connection: maxConnections (${maxConnections}) reached`);
+      try {
+        socket.destroy();
+      } catch {
+        // Ignore
+      }
+      return;
+    }
+
+    const preAuthLimit = Math.min(maxFrameBytes, PRE_AUTH_MAX_FRAME_BYTES);
     const peer: ConnectedPeer = {
       id: `p-${nextPeerSeq++}`,
       role: "client",
       socket,
-      decoder: new FrameDecoder(maxFrameBytes),
+      decoder: new FrameDecoder(preAuthLimit, Math.min(maxMetaBytes, preAuthLimit)),
       authenticated: false,
       lastHeartbeat: Date.now(),
       pending: new Map(),
@@ -1079,8 +1231,26 @@ export function createY7NTDaemon(config: DaemonConfig = {}): Y7NTDaemon {
       }
       for (const frame of frames) {
         if (!peer.authenticated) {
+          const remainder = peer.decoder.drainRemainder();
           handleHandshake(peer, frame);
           if (!peer.authenticated) return;
+          // Upgrade to full frame/meta limits after successful authentication.
+          peer.decoder = new FrameDecoder(maxFrameBytes, maxMetaBytes);
+          if (remainder.length > 0) {
+            try {
+              const trailing = peer.decoder.push(remainder);
+              for (const tf of trailing) {
+                handleAuthenticatedFrame(peer, tf);
+              }
+            } catch (err) {
+              log(
+                "WARN",
+                `Closing peer ${peer.id} due to trailing frame error: ${err instanceof Error ? err.message : String(err)}`,
+              );
+              disconnectPeer(peer, "frame decode error");
+              return;
+            }
+          }
         } else {
           handleAuthenticatedFrame(peer, frame);
         }
@@ -1166,13 +1336,33 @@ export function createY7NTDaemon(config: DaemonConfig = {}): Y7NTDaemon {
     startedAtMs = Date.now();
     startedAt = new Date(startedAtMs).toISOString();
 
-    // Clean stale POSIX socket file if present (never unlink Windows named pipes).
-    if (endpoint.transport === "unix" && existsSync(endpoint.path)) {
-      try {
-        unlinkSync(endpoint.path);
-      } catch {
-        // Ignore
+    // Protect live POSIX daemons from socket hijacking; prepare socket directory with 0o700.
+    if (endpoint.transport === "unix") {
+      const existingState = readDaemonState(endpoint.statePath);
+      if (
+        existingState &&
+        existingState.pid !== process.pid &&
+        existingState.pipePath === endpoint.path &&
+        isPidAlive(existingState.pid)
+      ) {
+        throw new Error(
+          `Another live Y7NT daemon (pid=${existingState.pid}) already owns ${endpoint.path}`,
+        );
       }
+      if (existsSync(endpoint.path)) {
+        const alive = await probeUnixSocketAlive(endpoint.path);
+        if (alive) {
+          throw new Error(
+            `Refusing to hijack active Unix domain socket at ${endpoint.path}`,
+          );
+        }
+        try {
+          unlinkSync(endpoint.path);
+        } catch {
+          // Ignore stale unlink failure
+        }
+      }
+      mkdirSync(dirname(endpoint.path), { recursive: true, mode: 0o700 });
     }
 
     // Start Layer 3 runtime inside the daemon process.
@@ -1194,6 +1384,13 @@ export function createY7NTDaemon(config: DaemonConfig = {}): Y7NTDaemon {
       srv.once("error", rejectListen);
       srv.listen(endpoint.path, () => {
         srv.removeListener("error", rejectListen);
+        if (endpoint.transport === "unix") {
+          try {
+            chmodSync(endpoint.path, 0o600);
+          } catch {
+            // Ignore chmod errors on filesystems that disallow it
+          }
+        }
         server = srv;
         resolveListen();
       });
@@ -1255,6 +1452,9 @@ export function createY7NTDaemon(config: DaemonConfig = {}): Y7NTDaemon {
     stopped = true;
     cancelIdleExit();
 
+    // Remove state file BEFORE closing server so new clients stop discovering a dying daemon.
+    removeDaemonState(endpoint.statePath, process.pid);
+
     if (heartbeatTimer) {
       clearInterval(heartbeatTimer);
       heartbeatTimer = undefined;
@@ -1267,9 +1467,12 @@ export function createY7NTDaemon(config: DaemonConfig = {}): Y7NTDaemon {
     const srv = server;
     server = undefined;
     if (srv) {
-      await new Promise<void>((resolveClose) => {
-        srv.close(() => resolveClose());
-      });
+      await withTimeout(
+        new Promise<void>((resolveClose) => {
+          srv.close(() => resolveClose());
+        }),
+        shutdownTimeoutMs,
+      );
     }
 
     if (endpoint.transport === "unix" && existsSync(endpoint.path)) {
@@ -1280,11 +1483,11 @@ export function createY7NTDaemon(config: DaemonConfig = {}): Y7NTDaemon {
       }
     }
 
-    removeDaemonState(endpoint.statePath, process.pid);
+    serviceProxyCache.clear();
     milkyInstance = undefined;
     milkyLoaded = false;
     multicastHub.dispose();
-    await runtime.stop();
+    await withTimeout(runtime.stop(), shutdownTimeoutMs);
     started = false;
     log("INFO", "Y7NT daemon stopped cleanly");
   }

@@ -17,6 +17,7 @@ export {
 
 export {
   DAEMON_DEFAULT_MAX_FRAME_BYTES,
+  DAEMON_DEFAULT_MAX_META_BYTES,
   DAEMON_FRAME_HEADER_SIZE,
   DAEMON_STATE_FILENAME,
   FRAME_BINARY,
@@ -40,6 +41,7 @@ export {
   verifyHandshakeToken,
   writeDaemonStateAtomic,
   writeFrame,
+  writeFrameVectored,
   type DaemonClientFrameEvent,
   type DaemonClientOptions,
   type DecodedFrame,
@@ -119,6 +121,8 @@ if (isMainEntry()) {
     },
     onShutdownRequested: () => {
       process.exitCode = 0;
+      const forceExit = setTimeout(() => process.exit(0), 2_000);
+      forceExit.unref?.();
     },
   });
 

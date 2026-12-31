@@ -17,6 +17,7 @@
  */
 
 import type { EffectDisposer, KernelServiceProxy } from "@y7nt/sdk";
+import { getNativeRelay, type NativeRelay } from "./relay";
 import { KernelContractError, parseDjinniArgcError } from "./service-proxy";
 
 export const RAW_PROTOCOL_ARGC = {
@@ -61,6 +62,8 @@ export type RawProtocolObserver = (
 export interface RawProtocolObserveOptions {
   /** Invoked when an observer throws (never breaks the original listener). */
   onError?: (error: unknown, meta: RawProtocolEventMeta) => void;
+  /** Optional HMR-safe relay instance (defaults to global relay). */
+  relay?: NativeRelay;
 }
 
 function isServiceProxy<TService>(
@@ -107,14 +110,15 @@ function callRawMethod<TResult>(
     });
   }
 
-  if (args.length !== expectedArgc) {
+  // Require at least `expectedArgc` arguments while allowing optional trailing NTQQ args.
+  if (args.length < expectedArgc) {
     throw new KernelContractError({
       kind: "argc-mismatch",
       serviceName,
       methodName,
       expectedArgc,
       actualArgc: args.length,
-      rawMessage: `${serviceName}.${methodName} expects ${expectedArgc} argument(s), got ${args.length}`,
+      rawMessage: `${serviceName}.${methodName} expects at least ${expectedArgc} argument(s), got ${args.length}`,
     });
   }
 
@@ -195,13 +199,14 @@ export function sendSsoCmdReqByContend<TResult = unknown>(
   service: RawProtocolServiceInput<NodeIKernelMsgRawProtocolLike>,
   cmd: string,
   payload: unknown,
+  ...rest: unknown[]
 ): TResult {
   return callRawMethod<TResult>(
     "NodeIKernelMsgService",
     service,
     "sendSsoCmdReqByContend",
     RAW_PROTOCOL_ARGC.sendSsoCmdReqByContend,
-    [cmd, payload],
+    [cmd, payload, ...rest],
   );
 }
 
@@ -221,8 +226,6 @@ interface InboundSlot {
   readonly wrapperFn: (...args: unknown[]) => unknown;
 }
 
-const inboundSlotsByTarget = new WeakMap<object, Map<string, InboundSlot>>();
-
 function observeInboundMethod(
   targetInput: object,
   methodName: RawProtocolEventMeta["method"],
@@ -230,6 +233,12 @@ function observeInboundMethod(
   handler: RawProtocolObserver,
   options?: RawProtocolObserveOptions,
 ): EffectDisposer {
+  const relay = options?.relay ?? getNativeRelay();
+  const inboundSlotsByTarget = relay.inboundSlotsByTarget as WeakMap<
+    object,
+    Map<string, InboundSlot>
+  >;
+
   const target = (
     targetInput &&
     typeof targetInput === "object" &&

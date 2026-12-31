@@ -195,28 +195,40 @@ export class SessionLifecycleMachine {
     session: NodeIQQNTWrapperSessionLike,
     uinOrIdentity?: string | Partial<AccountIdentity>,
   ): void {
+    const sessionChanged =
+      this.currentSession !== undefined && this.currentSession !== session;
+    if (sessionChanged && this.currentAccount) {
+      this.onLogout({
+        uin: this.currentAccount.uin,
+        uid: this.currentAccount.uid,
+        reason: "new-session",
+      });
+    }
     this.currentSession = session;
     const identity: Partial<AccountIdentity> | undefined =
       typeof uinOrIdentity === "string"
         ? { uin: uinOrIdentity }
         : uinOrIdentity;
-    if (this.currentState !== "logged-in") {
+    if (this.currentState !== "logged-in" || sessionChanged) {
       this.currentState = "session-created";
     }
     this.emit("onSessionCreated", session, identity);
   }
 
   public onLogin(input: LoginTransitionInput): void {
-    // Handle seamless account switch by tearing down the previous post-login tier first.
+    // Tear down previous post-login tier on account switch OR same-UIN re-login on a new session.
     if (
       this.currentState === "logged-in" &&
       this.currentAccount &&
-      this.currentAccount.uin !== input.uin
+      (this.currentAccount.uin !== input.uin || this.currentSession !== input.session)
     ) {
       this.onLogout({
         uin: this.currentAccount.uin,
         uid: this.currentAccount.uid,
-        reason: "account-switch",
+        reason:
+          this.currentAccount.uin !== input.uin
+            ? "account-switch"
+            : "re-login",
       });
     }
 

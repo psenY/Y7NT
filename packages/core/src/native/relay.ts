@@ -60,6 +60,7 @@ export interface NativeRelay {
   readonly proxies: WeakMap<object, object>;
   readonly seenWrappers: WeakSet<object>;
   readonly dlopenHooks: WeakMap<object, InstalledDlopenState>;
+  readonly inboundSlotsByTarget: WeakMap<object, Map<string, unknown>>;
   activeWrapper: WrapperExports | undefined;
   generation: number;
 }
@@ -74,6 +75,7 @@ function createRelayInstance(): NativeRelay {
     proxies: new WeakMap<object, object>(),
     seenWrappers: new WeakSet<object>(),
     dlopenHooks: new WeakMap<object, InstalledDlopenState>(),
+    inboundSlotsByTarget: new WeakMap<object, Map<string, unknown>>(),
     activeWrapper: undefined,
     generation: 1,
   };
@@ -143,6 +145,14 @@ export function getInitRecord(
   relay: NativeRelay = getNativeRelay(),
 ): RelayInitRecord | undefined {
   return relay.states.get(target)?.initRecords.get(key);
+}
+
+export function deleteInitRecord(
+  target: object,
+  key: string,
+  relay: NativeRelay = getNativeRelay(),
+): boolean {
+  return relay.states.get(target)?.initRecords.delete(key) ?? false;
 }
 
 export function recordProxy<T extends object>(

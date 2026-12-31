@@ -67,6 +67,16 @@ export interface IpcBusLogger {
 
 export type IpcSnapshotMode = "shallow" | "deep-clone";
 
+/**
+ * Optional zero-allocation pre-filter evaluated before `AsyncLocalStorage.run`,
+ * `Date.now()`, argument slicing, or freezing on hot IPC paths.
+ */
+export type IpcPacketPredicate = (
+  channel: string,
+  args: readonly unknown[],
+  argsStart?: number,
+) => boolean;
+
 export interface IpcObserveOptions {
   direction?: IpcDirection;
   pluginId?: string;
@@ -77,6 +87,8 @@ export interface IpcObserveOptions {
    * Defaults to `"shallow"` for wildcard `"*"` observers and `"deep-clone"` otherwise (unless overridden on `IpcBusOptions`).
    */
   snapshotMode?: IpcSnapshotMode;
+  /** Optional zero-allocation predicate to skip unmatched packets before snapshotting. */
+  predicate?: IpcPacketPredicate;
 }
 
 export interface IpcBusOptions {
@@ -294,6 +306,7 @@ interface ObserverRecord {
   direction?: IpcDirection;
   pluginId?: string;
   snapshotMode: IpcSnapshotMode;
+  predicate?: IpcPacketPredicate;
 }
 
 interface TransformRecord {
@@ -302,6 +315,7 @@ interface TransformRecord {
   priority: number;
   order: number;
   pluginId?: string;
+  predicate?: IpcPacketPredicate;
 }
 
 /**
@@ -352,7 +366,7 @@ export function createIpcBus(options?: IpcBusOptions): ExtendedIpcBus {
   const transforms = new Map<string, TransformRecord[]>();
 
   // O(1) circular ring buffer for audit records
-  const auditRing: Array<IpcAuditRecord | undefined> =
+  let auditRing: Array<IpcAuditRecord | undefined> =
     maxAuditEntries > 0 ? new Array<IpcAuditRecord | undefined>(maxAuditEntries) : [];
   let auditHead = 0;
   let auditSize = 0;
@@ -364,6 +378,10 @@ export function createIpcBus(options?: IpcBusOptions): ExtendedIpcBus {
   let wildcardObsDown = 0;
   let wildcardTrUp = 0;
   let wildcardTrDown = 0;
+  let wildcardObsUpUnfiltered = 0;
+  let wildcardObsDownUnfiltered = 0;
+  let wildcardTrUpUnfiltered = 0;
+  let wildcardTrDownUnfiltered = 0;
 
   let nextOrder = 1;
   let correlationSeq = 0;
@@ -371,7 +389,7 @@ export function createIpcBus(options?: IpcBusOptions): ExtendedIpcBus {
   const nextCorrelationId = (): string => `ipc-${++correlationSeq}`;
 
   const pushAudit = (record: IpcAuditRecord): void => {
-    if (maxAuditEntries <= 0) return;
+    if (maxAuditEntries <= 0 || auditRing.length === 0) return;
     auditRing[auditHead] = record;
     auditHead = (auditHead + 1) % maxAuditEntries;
     if (auditSize < maxAuditEntries) {
@@ -431,6 +449,55 @@ export function createIpcBus(options?: IpcBusOptions): ExtendedIpcBus {
     return false;
   };
 
+  const hasMatchedListenersForArgs = (
+    channel: string,
+    direction: IpcDirection,
+    args: readonly unknown[],
+    argsStart = 0,
+  ): boolean => {
+    if (totalObservers === 0 && totalTransforms === 0) return false;
+    if (direction === "down") {
+      if (wildcardObsDownUnfiltered > 0 || wildcardTrDownUnfiltered > 0) return true;
+    } else if (wildcardObsUpUnfiltered > 0 || wildcardTrUpUnfiltered > 0) {
+      return true;
+    }
+    const obsSet = observers.get(channel);
+    if (obsSet && obsSet.size > 0) {
+      for (const rec of obsSet) {
+        if (rec.direction && rec.direction !== direction) continue;
+        if (!rec.predicate || rec.predicate(channel, args, argsStart)) return true;
+      }
+    }
+    const trList = transforms.get(channel);
+    if (trList && trList.length > 0) {
+      for (let i = 0; i < trList.length; i++) {
+        const rec = trList[i]!;
+        if (rec.direction && rec.direction !== direction) continue;
+        if (!rec.predicate || rec.predicate(channel, args, argsStart)) return true;
+      }
+    }
+    if (direction === "down" ? wildcardObsDown > 0 : wildcardObsUp > 0) {
+      const wildcardObs = observers.get("*");
+      if (wildcardObs && wildcardObs.size > 0) {
+        for (const rec of wildcardObs) {
+          if (rec.direction && rec.direction !== direction) continue;
+          if (!rec.predicate || rec.predicate(channel, args, argsStart)) return true;
+        }
+      }
+    }
+    if (direction === "down" ? wildcardTrDown > 0 : wildcardTrUp > 0) {
+      const wildcardTr = transforms.get("*");
+      if (wildcardTr && wildcardTr.length > 0) {
+        for (let i = 0; i < wildcardTr.length; i++) {
+          const rec = wildcardTr[i]!;
+          if (rec.direction && rec.direction !== direction) continue;
+          if (!rec.predicate || rec.predicate(channel, args, argsStart)) return true;
+        }
+      }
+    }
+    return false;
+  };
+
   const observe: ExtendedIpcBus["observe"] = (channel, handler, opts) => {
     let set = observers.get(channel);
     if (!set) {
@@ -442,17 +509,25 @@ export function createIpcBus(options?: IpcBusOptions): ExtendedIpcBus {
       options?.snapshotMode ??
       (channel === "*" ? "shallow" : "deep-clone");
     const direction = opts?.direction;
+    const predicate = opts?.predicate;
     const record: ObserverRecord = {
       handler: handler as IpcObserveHandler,
       direction,
       pluginId: opts?.pluginId,
       snapshotMode,
+      predicate,
     };
     set.add(record);
     totalObservers += 1;
     if (channel === "*") {
-      if (!direction || direction === "up") wildcardObsUp += 1;
-      if (!direction || direction === "down") wildcardObsDown += 1;
+      if (!direction || direction === "up") {
+        wildcardObsUp += 1;
+        if (!predicate) wildcardObsUpUnfiltered += 1;
+      }
+      if (!direction || direction === "down") {
+        wildcardObsDown += 1;
+        if (!predicate) wildcardObsDownUnfiltered += 1;
+      }
     }
     let disposed = false;
     return () => {
@@ -461,8 +536,14 @@ export function createIpcBus(options?: IpcBusOptions): ExtendedIpcBus {
       if (set!.delete(record)) {
         totalObservers -= 1;
         if (channel === "*") {
-          if (!direction || direction === "up") wildcardObsUp -= 1;
-          if (!direction || direction === "down") wildcardObsDown -= 1;
+          if (!direction || direction === "up") {
+            wildcardObsUp -= 1;
+            if (!predicate) wildcardObsUpUnfiltered -= 1;
+          }
+          if (!direction || direction === "down") {
+            wildcardObsDown -= 1;
+            if (!predicate) wildcardObsDownUnfiltered -= 1;
+          }
         }
         if (set!.size === 0) {
           observers.delete(channel);
@@ -478,19 +559,27 @@ export function createIpcBus(options?: IpcBusOptions): ExtendedIpcBus {
       transforms.set(channel, list);
     }
     const direction = opts?.direction;
+    const predicate = (opts as { predicate?: IpcPacketPredicate } | undefined)?.predicate;
     const record: TransformRecord = {
       handler: handler as IpcTransformHandler,
       direction,
       priority: opts?.priority ?? 0,
       order: nextOrder++,
       pluginId: opts?.pluginId,
+      predicate,
     };
     list.push(record);
     list.sort((a, b) => b.priority - a.priority || a.order - b.order);
     totalTransforms += 1;
     if (channel === "*") {
-      if (!direction || direction === "up") wildcardTrUp += 1;
-      if (!direction || direction === "down") wildcardTrDown += 1;
+      if (!direction || direction === "up") {
+        wildcardTrUp += 1;
+        if (!predicate) wildcardTrUpUnfiltered += 1;
+      }
+      if (!direction || direction === "down") {
+        wildcardTrDown += 1;
+        if (!predicate) wildcardTrDownUnfiltered += 1;
+      }
     }
     let disposed = false;
     return () => {
@@ -503,8 +592,14 @@ export function createIpcBus(options?: IpcBusOptions): ExtendedIpcBus {
         cur.splice(idx, 1);
         totalTransforms -= 1;
         if (channel === "*") {
-          if (!direction || direction === "up") wildcardTrUp -= 1;
-          if (!direction || direction === "down") wildcardTrDown -= 1;
+          if (!direction || direction === "up") {
+            wildcardTrUp -= 1;
+            if (!predicate) wildcardTrUpUnfiltered -= 1;
+          }
+          if (!direction || direction === "down") {
+            wildcardTrDown -= 1;
+            if (!predicate) wildcardTrDownUnfiltered -= 1;
+          }
         }
         if (cur.length === 0) {
           transforms.delete(channel);
@@ -522,6 +617,7 @@ export function createIpcBus(options?: IpcBusOptions): ExtendedIpcBus {
     if (channelSet) {
       for (const rec of channelSet) {
         if (rec.direction && rec.direction !== packet.direction) continue;
+        if (rec.predicate && !rec.predicate(packet.channel, packet.args, 0)) continue;
         if (!out) out = [];
         out.push(rec);
       }
@@ -529,6 +625,7 @@ export function createIpcBus(options?: IpcBusOptions): ExtendedIpcBus {
     if (wildcardSet) {
       for (const rec of wildcardSet) {
         if (rec.direction && rec.direction !== packet.direction) continue;
+        if (rec.predicate && !rec.predicate(packet.channel, packet.args, 0)) continue;
         if (!out) out = [];
         out.push(rec);
       }
@@ -546,6 +643,7 @@ export function createIpcBus(options?: IpcBusOptions): ExtendedIpcBus {
       for (let i = 0; i < channelList.length; i++) {
         const rec = channelList[i]!;
         if (rec.direction && rec.direction !== packet.direction) continue;
+        if (rec.predicate && !rec.predicate(packet.channel, packet.args, 0)) continue;
         if (!out) out = [];
         out.push(rec);
       }
@@ -554,6 +652,7 @@ export function createIpcBus(options?: IpcBusOptions): ExtendedIpcBus {
       for (let i = 0; i < wildcardList.length; i++) {
         const rec = wildcardList[i]!;
         if (rec.direction && rec.direction !== packet.direction) continue;
+        if (rec.predicate && !rec.predicate(packet.channel, packet.args, 0)) continue;
         if (!out) out = [];
         out.push(rec);
       }
@@ -566,7 +665,11 @@ export function createIpcBus(options?: IpcBusOptions): ExtendedIpcBus {
 
   const runSyncSnapshot = (packet: IpcPacket<unknown>): IpcTransformResult<unknown> => {
     const parentCtx = als.getStore();
-    if (!auditPassThrough && !parentCtx && !hasMatchedListeners(packet.channel, packet.direction)) {
+    if (
+      !auditPassThrough &&
+      !parentCtx &&
+      !hasMatchedListenersForArgs(packet.channel, packet.direction, packet.args, 0)
+    ) {
       return { action: "pass" };
     }
     const correlationId = parentCtx?.correlationId ?? nextCorrelationId();
@@ -763,7 +866,11 @@ export function createIpcBus(options?: IpcBusOptions): ExtendedIpcBus {
     packet: IpcPacket<TPayload>,
   ): Promise<IpcTransformResult<TPayload>> => {
     const parentCtx = als.getStore();
-    if (!auditPassThrough && !parentCtx && !hasMatchedListeners(packet.channel, packet.direction)) {
+    if (
+      !auditPassThrough &&
+      !parentCtx &&
+      !hasMatchedListenersForArgs(packet.channel, packet.direction, packet.args, 0)
+    ) {
       return { action: "pass" };
     }
     const correlationId = parentCtx?.correlationId ?? nextCorrelationId();
@@ -944,7 +1051,7 @@ export function createIpcBus(options?: IpcBusOptions): ExtendedIpcBus {
         return;
       }
       const direction = inferIpcDirection(channel, "down");
-      if (!auditPassThrough && !hasMatchedListeners(channel, direction)) {
+      if (!auditPassThrough && !hasMatchedListenersForArgs(channel, direction, args, 0)) {
         originalSend(channel, ...args);
         return;
       }
@@ -977,8 +1084,14 @@ export function createIpcBus(options?: IpcBusOptions): ExtendedIpcBus {
           return originalEmit(event, ...rawArgs);
         }
         const direction = inferIpcDirection(peekedChannel, "up");
-        if (!auditPassThrough && !hasMatchedListeners(peekedChannel, direction)) {
-          return originalEmit(event, ...rawArgs);
+        if (!auditPassThrough) {
+          const isE40 = typeof rawArgs[1] === "boolean";
+          const checkArgs =
+            isE40 && Array.isArray(rawArgs[3]) ? rawArgs[3] : rawArgs;
+          const checkStart = isE40 ? (Array.isArray(rawArgs[3]) ? 0 : 3) : 2;
+          if (!hasMatchedListenersForArgs(peekedChannel, direction, checkArgs, checkStart)) {
+            return originalEmit(event, ...rawArgs);
+          }
         }
         const parsed = parseIpcEmitArgs(rawArgs);
         if (!parsed) {
@@ -1028,8 +1141,14 @@ export function createIpcBus(options?: IpcBusOptions): ExtendedIpcBus {
       }
 
       const direction = inferIpcDirection(peekedChannel, "up");
-      if (!auditPassThrough && !hasMatchedListeners(peekedChannel, direction)) {
-        return originalEmit(event, ...rawArgs);
+      if (!auditPassThrough) {
+        const isE40 = typeof rawArgs[1] === "boolean";
+        const checkArgs =
+          isE40 && Array.isArray(rawArgs[3]) ? rawArgs[3] : rawArgs;
+        const checkStart = isE40 ? (Array.isArray(rawArgs[3]) ? 0 : 3) : 2;
+        if (!hasMatchedListenersForArgs(peekedChannel, direction, checkArgs, checkStart)) {
+          return originalEmit(event, ...rawArgs);
+        }
       }
 
       const parsed = parseIpcEmitArgs(rawArgs);
@@ -1056,13 +1175,16 @@ export function createIpcBus(options?: IpcBusOptions): ExtendedIpcBus {
           : rawArgs;
 
       // Support both single-function and array listeners on `_events['-ipc-message']`
-      // (fixes QwQNT's bug where array listeners were dropped or broken).
-      const listeners = getEmitterListeners(session, event);
-      if (listeners.length > 1) {
-        for (const listener of listeners) {
-          listener(...finalRaw);
+      // without allocating a wrapper array on the common single-function fast path.
+      const rawEntry = session._events?.[event];
+      if (Array.isArray(rawEntry)) {
+        const listeners = getEmitterListeners(session, event);
+        if (listeners.length > 1) {
+          for (let i = 0; i < listeners.length; i++) {
+            listeners[i]!(...finalRaw);
+          }
+          return true;
         }
-        return true;
       }
 
       return originalEmit(event, ...finalRaw);
@@ -1073,7 +1195,7 @@ export function createIpcBus(options?: IpcBusOptions): ExtendedIpcBus {
   };
 
   const getAuditLog = (limit = 100): IpcAuditRecord[] => {
-    if (auditSize === 0 || limit <= 0 || maxAuditEntries <= 0) {
+    if (auditSize === 0 || limit <= 0 || maxAuditEntries <= 0 || auditRing.length === 0) {
       return [];
     }
     const count = Math.min(limit, auditSize);
@@ -1086,7 +1208,9 @@ export function createIpcBus(options?: IpcBusOptions): ExtendedIpcBus {
   };
 
   const clearAuditLog = (): void => {
-    auditRing.fill(undefined);
+    if (auditRing.length > 0) {
+      auditRing.fill(undefined);
+    }
     auditHead = 0;
     auditSize = 0;
   };
@@ -1122,7 +1246,13 @@ export function createIpcBus(options?: IpcBusOptions): ExtendedIpcBus {
       wildcardObsDown = 0;
       wildcardTrUp = 0;
       wildcardTrDown = 0;
-      clearAuditLog();
+      wildcardObsUpUnfiltered = 0;
+      wildcardObsDownUnfiltered = 0;
+      wildcardTrUpUnfiltered = 0;
+      wildcardTrDownUnfiltered = 0;
+      auditRing = [];
+      auditHead = 0;
+      auditSize = 0;
     },
   };
 }

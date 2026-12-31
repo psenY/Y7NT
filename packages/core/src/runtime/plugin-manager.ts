@@ -5,15 +5,14 @@
  * topo order, cascades dependent suspension on disable, and supports hot reload.
  */
 
+import { randomUUID } from "node:crypto";
 import {
   existsSync,
-  mkdirSync,
   readdirSync,
   readFileSync,
-  renameSync,
   rmSync,
-  writeFileSync,
 } from "node:fs";
+import { mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -148,6 +147,28 @@ function createNoopNativeApi(): NativeKernelApi {
   };
 }
 
+async function atomicWriteJsonAsync(
+  dir: string,
+  filePath: string,
+  payload: unknown,
+): Promise<void> {
+  await mkdir(dir, { recursive: true });
+  const tmp = `${filePath}.tmp-${process.pid}-${randomUUID()}`;
+  const content = JSON.stringify(payload, null, 2);
+  try {
+    await writeFile(tmp, content, "utf8");
+    try {
+      await rename(tmp, filePath);
+    } catch {
+      await rm(filePath, { force: true }).catch(() => {});
+      await rename(tmp, filePath);
+    }
+  } catch (err) {
+    await rm(tmp, { force: true }).catch(() => {});
+    throw err;
+  }
+}
+
 function createFileConfigApi(configDir: string, manifest: ManifestVNext): PluginConfigApi {
   const filePath = join(configDir, "config.json");
   const listeners = new Set<(next: Record<string, unknown>, prev: Record<string, unknown>) => void>();
@@ -171,16 +192,8 @@ function createFileConfigApi(configDir: string, manifest: ManifestVNext): Plugin
     }
   }
 
-  const persist = (): void => {
-    mkdirSync(configDir, { recursive: true });
-    const tmp = `${filePath}.tmp-${process.pid}-${Date.now()}`;
-    writeFileSync(tmp, JSON.stringify(data, null, 2), "utf8");
-    try {
-      rmSync(filePath, { force: true });
-    } catch {
-      // Ignore
-    }
-    renameSync(tmp, filePath);
+  const persist = async (): Promise<void> => {
+    await atomicWriteJsonAsync(configDir, filePath, data);
   };
 
   return {
@@ -188,7 +201,7 @@ function createFileConfigApi(configDir: string, manifest: ManifestVNext): Plugin
     async set(next) {
       const prev = data;
       data = { ...next };
-      persist();
+      await persist();
       for (const listener of [...listeners]) {
         listener({ ...data }, { ...prev });
       }
@@ -196,7 +209,7 @@ function createFileConfigApi(configDir: string, manifest: ManifestVNext): Plugin
     async patch(partial) {
       const prev = data;
       data = { ...data, ...partial };
-      persist();
+      await persist();
       for (const listener of [...listeners]) {
         listener({ ...data }, { ...prev });
       }
@@ -255,10 +268,9 @@ function createAccountIsolateStore(
       void scope.dispose();
     },
     async flush() {
-      mkdirSync(dataDir, { recursive: true });
       const obj: Record<string, unknown> = {};
       for (const [k, v] of kv) obj[k] = v;
-      writeFileSync(storeFile, JSON.stringify(obj, null, 2), "utf8");
+      await atomicWriteJsonAsync(dataDir, storeFile, obj);
     },
     effect: (dispose) => scope.effect(dispose),
   };

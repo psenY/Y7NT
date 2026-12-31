@@ -10,6 +10,8 @@ import type {
   MilkyEventType,
   MilkyFriendEntity,
   MilkyGroupEntity,
+  MilkyGroupFileEntity,
+  MilkyGroupFolderEntity,
   MilkyGroupMemberEntity,
   MilkyIncomingMessage,
   MilkyMessageScene,
@@ -139,6 +141,42 @@ function toNumber(value: unknown, fallback = 0): number {
   return fallback;
 }
 
+function toSafePositiveNumber(value: unknown, fallback = 0): number {
+  const n = toNumber(value, fallback);
+  return Number.isFinite(n) && n >= 0 ? n : fallback;
+}
+
+function resolveMessageSeqAndId(raw: { msgSeq?: unknown; msgId?: unknown }): {
+  message_seq: number;
+  message_id?: string;
+} {
+  if (raw.msgSeq !== undefined && raw.msgSeq !== null && String(raw.msgSeq).trim() !== "") {
+    const seqNum = toNumber(raw.msgSeq, 0);
+    const seqStr = String(raw.msgSeq).trim();
+    if (typeof raw.msgId === "string" && raw.msgId.length > 0 && raw.msgId !== seqStr) {
+      return { message_seq: seqNum, message_id: raw.msgId };
+    }
+    return { message_seq: seqNum };
+  }
+  if (raw.msgId !== undefined && raw.msgId !== null && String(raw.msgId).trim() !== "") {
+    const idStr = String(raw.msgId).trim();
+    const num = Number(idStr);
+    // Preserve full string precision when msgId exceeds Number.MAX_SAFE_INTEGER.
+    if (!Number.isSafeInteger(num)) {
+      return { message_seq: 0, message_id: idStr };
+    }
+    return { message_seq: num, message_id: idStr };
+  }
+  return { message_seq: 0 };
+}
+
+export function parseMessageScene(scene: unknown): MilkyMessageScene | undefined {
+  if (scene === "friend" || scene === "group" || scene === "temp") {
+    return scene;
+  }
+  return undefined;
+}
+
 export function chatTypeToMessageScene(chatType: unknown): MilkyMessageScene {
   switch (toNumber(chatType, NTQQ_CHAT_TYPE.FRIEND)) {
     case NTQQ_CHAT_TYPE.GROUP:
@@ -157,7 +195,6 @@ export function messageSceneToChatType(scene: MilkyMessageScene): number {
     case "temp":
       return NTQQ_CHAT_TYPE.TEMP;
     case "friend":
-    default:
       return NTQQ_CHAT_TYPE.FRIEND;
   }
 }
@@ -175,11 +212,14 @@ export function ntqqElementToMilkySegment(
       return { type: "mention_all", data: {} };
     }
     if (atType === 2) {
+      const { atNtUid } = el.textElement;
+      const numericId = toSafePositiveNumber(atUid ?? atTinyId, 0);
       return {
         type: "mention",
         data: {
-          user_id: toNumber(atUid ?? atTinyId, 0),
+          user_id: numericId,
           ...(content ? { name: content.replace(/^@/, "") } : {}),
+          ...(atNtUid ? { at_nt_uid: atNtUid } : {}),
         },
       };
     }
@@ -309,6 +349,7 @@ export function milkySegmentToNtqqElement(
           content: seg.data.name ? `@${seg.data.name}` : `@${seg.data.user_id}`,
           atType: 2,
           atUid: String(seg.data.user_id),
+          ...(seg.data.at_nt_uid ? { atNtUid: seg.data.at_nt_uid } : {}),
         },
       };
 
@@ -421,13 +462,53 @@ export function milkySegmentsToNtqqElements(
 export function ntqqMessageToMilkyMessage(
   raw: NtqqRawMessage,
 ): MilkyIncomingMessage {
+  const { message_seq, message_id } = resolveMessageSeqAndId(raw);
   return {
     message_scene: chatTypeToMessageScene(raw.chatType),
-    peer_id: toNumber(raw.peerUin ?? raw.peerUid, 0),
-    message_seq: toNumber(raw.msgSeq ?? raw.msgId, 0),
-    sender_id: toNumber(raw.senderUin ?? raw.senderUid, 0),
+    peer_id: toSafePositiveNumber(raw.peerUin ?? raw.peerUid, 0),
+    message_seq,
+    ...(message_id ? { message_id } : {}),
+    sender_id: toSafePositiveNumber(raw.senderUin ?? raw.senderUid, 0),
     time: toNumber(raw.msgTime, Math.floor(Date.now() / 1000)),
     segments: ntqqElementsToMilkySegments(raw.elements ?? []),
+  };
+}
+
+export function ntqqGroupFileToMilky(
+  raw: Record<string, unknown>,
+  fallbackGroupId = 0,
+): MilkyGroupFileEntity {
+  return {
+    group_id: toSafePositiveNumber(raw.group_id ?? raw.groupCode, fallbackGroupId),
+    file_id: String(raw.file_id ?? raw.fileId ?? ""),
+    file_name: String(raw.file_name ?? raw.fileName ?? ""),
+    parent_folder_id: String(raw.parent_folder_id ?? raw.parentFolderId ?? "/"),
+    file_size: toSafePositiveNumber(raw.file_size ?? raw.fileSize, 0),
+    uploaded_time: toSafePositiveNumber(raw.uploaded_time ?? raw.uploadTime ?? raw.uploadedTime, 0),
+    expire_time:
+      raw.expire_time !== undefined
+        ? (raw.expire_time === null ? null : toSafePositiveNumber(raw.expire_time, 0))
+        : raw.deadTime !== undefined
+          ? toSafePositiveNumber(raw.deadTime, 0)
+          : null,
+    uploader_id: toSafePositiveNumber(raw.uploader_id ?? raw.uploaderUin ?? raw.uploader, 0),
+    downloaded_times: toSafePositiveNumber(raw.downloaded_times ?? raw.downloadTimes, 0),
+  };
+}
+
+export function ntqqGroupFolderToMilky(
+  raw: Record<string, unknown>,
+  fallbackGroupId = 0,
+): MilkyGroupFolderEntity {
+  return {
+    group_id: toSafePositiveNumber(raw.group_id ?? raw.groupCode, fallbackGroupId),
+    folder_id: String(raw.folder_id ?? raw.folderId ?? ""),
+    parent_folder_id: String(raw.parent_folder_id ?? raw.parentFolderId ?? "/"),
+    folder_name: String(raw.folder_name ?? raw.folderName ?? ""),
+    created_time: toSafePositiveNumber(raw.created_time ?? raw.createTime ?? raw.createdTime, 0),
+    last_modified_time: toSafePositiveNumber(raw.last_modified_time ?? raw.modifyTime ?? raw.lastModifiedTime, 0),
+    creator_id: toSafePositiveNumber(raw.creator_id ?? raw.creatorUin ?? raw.creator, 0),
+    file_count: toSafePositiveNumber(raw.file_count ?? raw.totalFileCount ?? raw.fileCount, 0),
   };
 }
 
@@ -537,19 +618,21 @@ export function ntqqEventToMilkyEvents(
         (e) => e.grayTipElement?.revokeElement,
       )?.grayTipElement?.revokeElement;
       if (revokeEl || (raw.recallTime && toNumber(raw.recallTime) > 0)) {
-        const senderId = toNumber(
+        const senderId = toSafePositiveNumber(
           revokeEl?.origMsgSenderUin ?? raw.senderUin ?? raw.senderUid,
           0,
         );
-        const operatorId = toNumber(
+        const operatorId = toSafePositiveNumber(
           revokeEl?.operatorUin ?? raw.senderUin ?? raw.senderUid,
           senderId,
         );
+        const { message_seq, message_id } = resolveMessageSeqAndId(raw);
         events.push(
           wrapEvent("message_recall", selfId, {
             message_scene: chatTypeToMessageScene(raw.chatType),
-            peer_id: toNumber(raw.peerUin ?? raw.peerUid, 0),
-            message_seq: toNumber(raw.msgSeq ?? raw.msgId, 0),
+            peer_id: toSafePositiveNumber(raw.peerUin ?? raw.peerUid, 0),
+            message_seq,
+            ...(message_id ? { message_id } : {}),
             sender_id: senderId,
             operator_id: operatorId,
             ...(revokeEl?.wording ? { display_suffix: revokeEl.wording } : {}),
@@ -565,9 +648,28 @@ export function ntqqEventToMilkyEvents(
     for (const item of list) {
       if (!item || typeof item !== "object") continue;
       const raw = item as Record<string, unknown>;
+      // Filter MsgService:onRecvSysMsg so unrelated system messages aren't mapped to friend_request.
+      if (key === "MsgService:onRecvSysMsg") {
+        const msgType = String(raw.msgType ?? raw.type ?? "").toLowerCase();
+        const isExplicitNonFriend =
+          msgType !== "" &&
+          msgType !== "friend_request" &&
+          msgType !== "buddy_req" &&
+          msgType !== "1" &&
+          !msgType.includes("friend") &&
+          !msgType.includes("buddy");
+        const hasFriendFields =
+          raw.friendUin !== undefined ||
+          raw.friendUid !== undefined ||
+          raw.initiator_id !== undefined ||
+          raw.initiator_uid !== undefined;
+        if (isExplicitNonFriend || !hasFriendFields) {
+          continue;
+        }
+      }
       events.push(
         wrapEvent("friend_request", selfId, {
-          initiator_id: toNumber(raw.initiator_id ?? raw.friendUin ?? raw.uin, 0),
+          initiator_id: toSafePositiveNumber(raw.initiator_id ?? raw.friendUin ?? raw.uin, 0),
           initiator_uid: String(raw.initiator_uid ?? raw.friendUid ?? raw.uid ?? ""),
           comment: String(raw.comment ?? raw.extWords ?? ""),
           ...(raw.via ? { via: String(raw.via) } : {}),
@@ -582,12 +684,33 @@ export function ntqqEventToMilkyEvents(
     for (const item of list) {
       if (!item || typeof item !== "object") continue;
       const raw = item as Record<string, unknown>;
+      // Filter out non-join notifications and already-processed notices when type/status are present.
+      if (raw.type !== undefined) {
+        const notifyType = raw.type;
+        const typeStr = String(notifyType).toLowerCase();
+        const isJoinLike =
+          notifyType === 1 ||
+          notifyType === 2 ||
+          notifyType === 7 ||
+          typeStr.includes("join") ||
+          typeStr.includes("apply");
+        if (!isJoinLike) {
+          continue;
+        }
+      }
+      if (raw.status !== undefined) {
+        const st = Number(raw.status);
+        // 0 = pending / uninit, 1 = waiting approval in some schemas; skip approved/rejected (>1).
+        if (Number.isFinite(st) && st > 1) {
+          continue;
+        }
+      }
       events.push(
         wrapEvent("group_join_request", selfId, {
-          group_id: toNumber(raw.group_id ?? raw.groupCode, 0),
-          notification_seq: toNumber(raw.notification_seq ?? raw.seq, 0),
+          group_id: toSafePositiveNumber(raw.group_id ?? raw.groupCode, 0),
+          notification_seq: toSafePositiveNumber(raw.notification_seq ?? raw.seq, 0),
           is_filtered: Boolean(raw.is_filtered ?? raw.doubt),
-          initiator_id: toNumber(raw.initiator_id ?? raw.user1Uin ?? raw.uin, 0),
+          initiator_id: toSafePositiveNumber(raw.initiator_id ?? raw.user1Uin ?? raw.uin, 0),
           comment: String(raw.comment ?? raw.postscript ?? ""),
         }),
       );

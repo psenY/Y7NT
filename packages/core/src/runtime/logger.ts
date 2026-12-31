@@ -24,23 +24,28 @@ export interface LogQuery {
 
 export class LogStore {
   public readonly capacity: number;
-  private readonly buffer: LogEntry[] = [];
+  private readonly buffer: Array<LogEntry | undefined>;
+  private head = 0;
+  private count = 0;
   private readonly listeners = new Set<(entry: LogEntry) => void>();
 
   constructor(capacity = 1000) {
     this.capacity = Math.max(1, Math.floor(capacity));
+    this.buffer = new Array<LogEntry | undefined>(this.capacity);
   }
 
   get size(): number {
-    return this.buffer.length;
+    return this.count;
   }
 
   append(entry: LogEntry): void {
-    this.buffer.push(entry);
-    if (this.buffer.length > this.capacity) {
-      this.buffer.splice(0, this.buffer.length - this.capacity);
+    this.buffer[this.head] = entry;
+    this.head = (this.head + 1) % this.capacity;
+    if (this.count < this.capacity) {
+      this.count += 1;
     }
-    for (const listener of [...this.listeners]) {
+    if (this.listeners.size === 0) return;
+    for (const listener of this.listeners) {
       try {
         listener(entry);
       } catch {
@@ -50,24 +55,34 @@ export class LogStore {
   }
 
   recent(limit = 50): LogEntry[] {
-    if (limit <= 0) return [];
-    return this.buffer.slice(-limit);
+    if (limit <= 0 || this.count === 0) return [];
+    const n = Math.min(limit, this.count);
+    const out: LogEntry[] = new Array<LogEntry>(n);
+    const start = (this.head - n + this.capacity) % this.capacity;
+    for (let i = 0; i < n; i++) {
+      out[i] = this.buffer[(start + i) % this.capacity]!;
+    }
+    return out;
   }
 
   query(filter: LogQuery = {}): LogEntry[] {
+    if (this.count === 0) return [];
     const minRank = filter.minLevel ? LEVEL_RANK[filter.minLevel] : undefined;
     const searchLower = filter.search?.toLowerCase();
+    const start = (this.head - this.count + this.capacity) % this.capacity;
+    let result: LogEntry[] = [];
 
-    let result = this.buffer.filter((entry) => {
-      if (filter.scope && entry.scope !== filter.scope) return false;
-      if (filter.scopePrefix && !entry.scope.startsWith(filter.scopePrefix)) return false;
-      if (filter.level && entry.level !== filter.level) return false;
-      if (minRank !== undefined && LEVEL_RANK[entry.level] < minRank) return false;
-      if (filter.since !== undefined && entry.timestamp < filter.since) return false;
-      if (filter.until !== undefined && entry.timestamp > filter.until) return false;
-      if (searchLower && !entry.message.toLowerCase().includes(searchLower)) return false;
-      return true;
-    });
+    for (let i = 0; i < this.count; i++) {
+      const entry = this.buffer[(start + i) % this.capacity]!;
+      if (filter.scope && entry.scope !== filter.scope) continue;
+      if (filter.scopePrefix && !entry.scope.startsWith(filter.scopePrefix)) continue;
+      if (filter.level && entry.level !== filter.level) continue;
+      if (minRank !== undefined && LEVEL_RANK[entry.level] < minRank) continue;
+      if (filter.since !== undefined && entry.timestamp < filter.since) continue;
+      if (filter.until !== undefined && entry.timestamp > filter.until) continue;
+      if (searchLower && !entry.message.toLowerCase().includes(searchLower)) continue;
+      result.push(entry);
+    }
 
     if (filter.limit !== undefined && filter.limit >= 0) {
       result = result.slice(-filter.limit);
@@ -76,7 +91,9 @@ export class LogStore {
   }
 
   clear(): void {
-    this.buffer.length = 0;
+    this.buffer.fill(undefined);
+    this.head = 0;
+    this.count = 0;
   }
 
   onEntry(listener: (entry: LogEntry) => void): EffectDisposer {

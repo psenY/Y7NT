@@ -215,4 +215,171 @@ describe("core/bridge", () => {
       rmSync(profile, { recursive: true, force: true });
     }
   });
+
+  it("handles trailing ping after handshake_ack, awaits updateIdentity rpc_response, deduplicates concurrent connect(), and fails soft on oversized/unencodable frames", async () => {
+    const profile = mkdtempSync(join(tmpdir(), "y7nt-bridge-hard-"));
+    const configsDir = join(profile, "configs");
+    mkdirSync(configsDir, { recursive: true });
+    const pipePath = makePipePath("hard");
+    const token = randomBytes(16).toString("base64url");
+    writeFileSync(
+      join(configsDir, DAEMON_STATE_FILENAME),
+      JSON.stringify({
+        version: "0.5.0",
+        protocolVersion: 1,
+        pid: process.pid,
+        startedAt: new Date().toISOString(),
+        pipePath,
+        transport: process.platform === "win32" ? "pipe" : "unix",
+        token,
+        standalone: true,
+      }),
+      "utf8",
+    );
+
+    let connectionCount = 0;
+    let sawPong = false;
+    const srv = net.createServer((sock) => {
+      connectionCount++;
+      let acc = Buffer.alloc(0);
+      let authed = false;
+      sock.on("data", (chunk) => {
+        acc = Buffer.concat([acc, chunk]);
+        const decoded = decodeFramesFromBuffer(acc);
+        acc = decoded.rest;
+        for (const frame of decoded.frames) {
+          if (!authed && frame.meta.kind === "handshake") {
+            authed = true;
+            // Send handshake_ack AND trailing ping coalesced in a single write
+            sock.write(
+              Buffer.concat([
+                encodeFrame(FRAME_JSON, { kind: "handshake_ack", ok: true }),
+                encodeFrame(FRAME_JSON, { kind: "ping", timestamp: Date.now() }),
+              ]),
+            );
+            continue;
+          }
+          if (frame.meta.kind === "pong") {
+            sawPong = true;
+          } else if (frame.meta.kind === "rpc_request" && frame.meta.request.method === "bridge.updateIdentity") {
+            sock.write(
+              encodeFrame(FRAME_JSON, {
+                kind: "rpc_response",
+                response: { id: frame.meta.request.id, ok: true, result: { updated: true } },
+              }),
+            );
+          }
+        }
+      });
+    });
+
+    await new Promise((r) => srv.listen(pipePath, r));
+
+    const bridge = createDaemonBridge({
+      profileRoot: profile,
+      instanceId: "qq-hard-1",
+      maxFrameBytes: 4096,
+      autoReconnect: false,
+      connectTimeoutMs: 500,
+    });
+
+    try {
+      // Concurrent connect() calls share a single socket handshake
+      const [c1, c2] = await Promise.all([bridge.connect(), bridge.connect()]);
+      assert.equal(c1.connected, true);
+      assert.equal(c2.connected, true);
+      assert.equal(connectionCount, 1);
+
+      await new Promise((r) => setTimeout(r, 60));
+      assert.equal(sawPong, true, "trailing ping after handshake_ack must be answered with pong");
+
+      // updateIdentity awaits rpc_response
+      const ok = await bridge.updateIdentity({ uin: "998877", uid: "u_998877" });
+      assert.equal(ok, true);
+
+      // Fail-soft on oversized frame and circular payload
+      const circular = {};
+      circular.self = circular;
+      assert.equal(bridge.emitEvent("huge", { data: "x".repeat(8192) }), false);
+      assert.equal(bridge.emitEvent("circ", circular), false);
+      assert.equal(bridge.connected, true);
+    } finally {
+      bridge.dispose();
+      await new Promise((r) => srv.close(() => r()));
+      rmSync(profile, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps retrying reconnect after initial failed retry until daemon returns", async () => {
+    const profile = mkdtempSync(join(tmpdir(), "y7nt-bridge-retry-"));
+    const configsDir = join(profile, "configs");
+    mkdirSync(configsDir, { recursive: true });
+    const pipePath = makePipePath("retry");
+    const token = randomBytes(16).toString("base64url");
+    writeFileSync(
+      join(configsDir, DAEMON_STATE_FILENAME),
+      JSON.stringify({
+        version: "0.5.0",
+        protocolVersion: 1,
+        pid: process.pid,
+        startedAt: new Date().toISOString(),
+        pipePath,
+        transport: process.platform === "win32" ? "pipe" : "unix",
+        token,
+        standalone: true,
+      }),
+      "utf8",
+    );
+
+    let srv;
+    let firstSock;
+    const startServer = () =>
+      new Promise((resolveStart) => {
+        srv = net.createServer((sock) => {
+          firstSock = sock;
+          sock.on("data", () => {
+            sock.write(encodeFrame(FRAME_JSON, { kind: "handshake_ack", ok: true }));
+          });
+        });
+        srv.listen(pipePath, resolveStart);
+      });
+
+    const bridge = createDaemonBridge({
+      profileRoot: profile,
+      instanceId: "qq-retry-1",
+      autoReconnect: true,
+      reconnectBaseMs: 30,
+      reconnectMaxMs: 60,
+      connectTimeoutMs: 120,
+    });
+
+    try {
+      await startServer();
+      const first = await bridge.connect();
+      assert.equal(first.connected, true);
+
+      // Tear down server for ~180ms so multiple reconnect attempts fail
+      firstSock?.destroy();
+      await new Promise((r) => srv.close(() => r()));
+      await new Promise((r) => setTimeout(r, 180));
+      assert.equal(bridge.connected, false);
+
+      // Bring daemon back — bridge MUST eventually reconnect on its own
+      await startServer();
+      let reconnected = false;
+      for (let i = 0; i < 20; i++) {
+        await new Promise((r) => setTimeout(r, 40));
+        if (bridge.connected) {
+          reconnected = true;
+          break;
+        }
+      }
+      assert.equal(reconnected, true, "bridge must keep retrying reconnect until daemon returns");
+    } finally {
+      bridge.dispose();
+      firstSock?.destroy();
+      if (srv?.listening) await new Promise((r) => srv.close(() => r()));
+      rmSync(profile, { recursive: true, force: true });
+    }
+  });
 });

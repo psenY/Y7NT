@@ -55,6 +55,7 @@ export interface PreloadBundleResult {
   sha256: string;
   entryCount: number;
   metadata: PreloadBundleMetadata;
+  skippedWrite?: boolean;
 }
 
 export interface PreloadSourceAuditFinding {
@@ -236,21 +237,36 @@ export function writePreloadBundle(
   const buf = Buffer.from(code, "utf8");
   const sha256 = createHash("sha256").update(buf).digest("hex");
 
-  const tmpPath = join(
-    options.cacheDir,
-    `.${fileName}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`,
-  );
-
+  let skippedWrite = false;
   try {
-    writeFileSync(tmpPath, buf);
-    renameSync(tmpPath, bundlePath);
-  } catch (err) {
-    try {
-      unlinkSync(tmpPath);
-    } catch {
-      // Ignore cleanup failures after write/rename error.
+    const existing = readFileSync(bundlePath);
+    if (existing.length === buf.length) {
+      const existingHash = createHash("sha256").update(existing).digest("hex");
+      if (existingHash === sha256) {
+        skippedWrite = true;
+      }
     }
-    throw err;
+  } catch {
+    // Missing or unreadable file: write fresh bundle below.
+  }
+
+  if (!skippedWrite) {
+    const tmpPath = join(
+      options.cacheDir,
+      `.${fileName}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`,
+    );
+
+    try {
+      writeFileSync(tmpPath, buf);
+      renameSync(tmpPath, bundlePath);
+    } catch (err) {
+      try {
+        unlinkSync(tmpPath);
+      } catch {
+        // Ignore cleanup failures after write/rename error.
+      }
+      throw err;
+    }
   }
 
   return {
@@ -260,5 +276,6 @@ export function writePreloadBundle(
     sha256,
     entryCount,
     metadata,
+    skippedWrite,
   };
 }
