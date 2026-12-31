@@ -402,6 +402,64 @@ function atomicWriteFile(filePath: string, content: string): void {
   }
 }
 
+function formatErrorDetail(err: unknown): string {
+  if (err instanceof Error) {
+    return err.stack ? err.stack : `${err.name}: ${err.message}`;
+  }
+  return String(err);
+}
+
+function createSafeObjectProxy<T extends object>(
+  rawTarget: T,
+  overrides: Readonly<Record<PropertyKey, unknown>>,
+  options?: { bindMethods?: boolean },
+): T {
+  const bindMethods = options?.bindMethods === true;
+  const boundCache = new Map<PropertyKey, unknown>();
+  return new Proxy(Object.create(null) as T, {
+    get(_t, prop) {
+      if (Object.prototype.hasOwnProperty.call(overrides, prop)) {
+        return overrides[prop];
+      }
+      if (bindMethods && boundCache.has(prop)) {
+        return boundCache.get(prop);
+      }
+      const value = Reflect.get(rawTarget, prop, rawTarget);
+      if (bindMethods && typeof value === "function") {
+        const bound = value.bind(rawTarget);
+        boundCache.set(prop, bound);
+        return bound;
+      }
+      return value;
+    },
+    set(_t, prop, value) {
+      return Reflect.set(rawTarget, prop, value, rawTarget);
+    },
+    has(_t, prop) {
+      return Object.prototype.hasOwnProperty.call(overrides, prop) || prop in rawTarget;
+    },
+    ownKeys() {
+      return Reflect.ownKeys(rawTarget);
+    },
+    getOwnPropertyDescriptor(_t, prop) {
+      const desc = Object.getOwnPropertyDescriptor(rawTarget, prop);
+      if (Object.prototype.hasOwnProperty.call(overrides, prop)) {
+        return {
+          configurable: true,
+          enumerable: desc ? desc.enumerable : true,
+          writable: true,
+          value: overrides[prop],
+        };
+      }
+      if (!desc) return undefined;
+      return desc.configurable ? desc : { ...desc, configurable: true };
+    },
+    getPrototypeOf() {
+      return Object.getPrototypeOf(rawTarget);
+    },
+  });
+}
+
 function redactSecrets(text: string, secret?: string): string {
   if (!secret || secret.length === 0) return text;
   return text.split(secret).join("[REDACTED]");
@@ -1344,12 +1402,40 @@ export function startLiveLauncher(
   );
 
   let wrapperHooked = false;
+  let lastRuntimeSnapshot: RuntimeMetadataSnapshot | undefined;
   const loadedCompatPlugins: string[] = [];
   const skippedPlugins: string[] = [];
   const compatHooks = new Map<string, CompatPluginHooks>();
   const loginEmittedUids = new Set<string>();
   const cleanupCallbacks: Array<() => void> = [];
 
+  // Observe uncaught exceptions without altering Node/Electron's default crash behavior.
+  const onUncaughtExceptionMonitor = (err: Error, origin: string) => {
+    logBoot(
+      "ERROR",
+      `Uncaught exception monitor (${origin}): ${formatErrorDetail(err)}`,
+    );
+  };
+  if (typeof process.on === "function") {
+    try {
+      process.on("uncaughtExceptionMonitor", onUncaughtExceptionMonitor);
+      cleanupCallbacks.push(() => {
+        process.removeListener?.(
+          "uncaughtExceptionMonitor",
+          onUncaughtExceptionMonitor,
+        );
+      });
+    } catch {
+      // Ignore if host process disallows monitor listeners.
+    }
+  }
+
+  let bundlePath: string | undefined;
+  let ipcInterceptor: LiveIpcInterceptor | undefined;
+  let liteLoaderGlobal: Record<string, unknown> | undefined;
+  let emitLogin: (uid: string) => Promise<void> = async () => {};
+
+  try {
   // Layer 1: install `process.dlopen` hook BEFORE chaining to `application.asar`
   // so `major.node`'s `process.dlopen("..\\wrapper.node")` is captured transparently.
   const dlopenDisposer = host.native!.installDlopenHook({
@@ -1357,11 +1443,22 @@ export function startLiveLauncher(
     onWrapperLoaded: (event) => {
       wrapperHooked = true;
       logBoot("INFO", `Layer 1 captured wrapper.node via dlopen (${event.filename})`);
+      if (lastRuntimeSnapshot) {
+        lastRuntimeSnapshot = { ...lastRuntimeSnapshot, wrapperHooked: true };
+        try {
+          atomicWriteFile(runtimePath, JSON.stringify(lastRuntimeSnapshot, null, 2));
+        } catch (err) {
+          logBoot(
+            "WARN",
+            `Failed to refresh runtime snapshot after wrapper hook: ${formatErrorDetail(err)}`,
+          );
+        }
+      }
     },
     onError: (err, file) => {
       logBoot(
         "ERROR",
-        `Layer 1 dlopen listener error (${file}): ${err instanceof Error ? err.message : String(err)}`,
+        `Layer 1 dlopen listener error (${file}): ${formatErrorDetail(err)}`,
       );
     },
   });
@@ -1542,7 +1639,7 @@ export function startLiveLauncher(
   };
 
   // Emit `onLogin(uid)` once per unique uid across Layer 1 & compat hooks.
-  const emitLogin = async (uid: string): Promise<void> => {
+  emitLogin = async (uid: string): Promise<void> => {
     if (!uid || loginEmittedUids.has(uid)) return;
     loginEmittedUids.add(uid);
     logBoot("INFO", `Detected login session for uid=${uid}`);
@@ -1577,14 +1674,12 @@ export function startLiveLauncher(
   // Layer 2: Electron hooks, scheme merge, 0-sync-XHR preload bundle.
   let rawElectron: LauncherElectronModuleLike | undefined = options.electronModule;
   let electronCacheKey: string | undefined;
-  let originalElectronExports: unknown;
 
   if (!rawElectron && reqFn) {
     try {
       electronCacheKey = reqFn.resolve("electron");
       const cached = reqFn.cache?.[electronCacheKey];
       if (cached) {
-        originalElectronExports = cached.exports;
         rawElectron = cached.exports as LauncherElectronModuleLike;
       } else {
         rawElectron = reqFn("electron") as LauncherElectronModuleLike;
@@ -1592,13 +1687,12 @@ export function startLiveLauncher(
     } catch (err) {
       logBoot(
         "WARN",
-        `Electron module not available in this process: ${err instanceof Error ? err.message : String(err)}`,
+        `Electron module not available in this process: ${formatErrorDetail(err)}`,
       );
     }
   }
 
   // Expose clean-room MIT `globalThis.IpcInterceptor` wired synchronously to `electron.ipc`.
-  let ipcInterceptor: LiveIpcInterceptor | undefined;
   if (host.electron) {
     ipcInterceptor = createLiveIpcInterceptor(host.electron.ipc, (err, ctx) => {
       logBoot(
@@ -1640,7 +1734,7 @@ export function startLiveLauncher(
   }
 
   // Expose `globalThis.LiteLoader` for main-process v4 plugins.
-  const liteLoaderGlobal: Record<string, unknown> = {
+  liteLoaderGlobal = {
     ...liteLoaderData,
     api: {
       config: {
@@ -1713,7 +1807,6 @@ export function startLiveLauncher(
   });
 
   // Build & atomically write `<profile>/.cache/y7nt-preload-bundle.js`.
-  let bundlePath: string | undefined;
   const bundlePluginEntries: BundlePluginEntry[] = [];
   let installVueHelper = false;
 
@@ -1794,23 +1887,42 @@ export function startLiveLauncher(
     const settingsNotifiedWindows = new WeakSet<object>();
     const hookedWindows = new WeakSet<object>();
 
-    const origRegisterSchemes = rawElectron.protocol?.registerSchemesAsPrivileged;
-    const origWhenReady = rawElectron.app?.whenReady;
-
+    // Never mutate Electron 40's potentially frozen/getter-only `protocol` or `app` objects directly.
+    let proxiedProtocol: LauncherProtocolHandleLike | undefined;
     if (rawElectron.protocol) {
       electronHost.schemes.registerScheme(LOCAL_SCHEME_PRIVILEGES);
       electronHost.schemes.registerScheme(Y7NT_SCHEME_PRIVILEGES);
-      electronHost.schemes.attachProtocol(rawElectron.protocol, rawElectron.app);
+      electronHost.schemes.attachProtocol(
+        rawElectron.protocol,
+        rawElectron.app,
+        { mutate: false },
+      );
+      proxiedProtocol = createSafeObjectProxy(
+        rawElectron.protocol,
+        {
+          registerSchemesAsPrivileged: (schemes: SchemeDefinition[]) => {
+            electronHost.schemes.recordSchemes(schemes);
+          },
+        },
+        { bindMethods: true },
+      );
     }
 
+    let proxiedApp: LauncherAppLike | undefined;
     if (rawElectron.app && typeof rawElectron.app.whenReady === "function") {
       const boundWhenReady = rawElectron.app.whenReady.bind(rawElectron.app);
-      rawElectron.app.whenReady = () => {
-        if (!electronHost.schemes.isFlushed() && !rawElectron?.app?.isReady?.()) {
-          electronHost.schemes.flush();
-        }
-        return boundWhenReady();
-      };
+      proxiedApp = createSafeObjectProxy(
+        rawElectron.app,
+        {
+          whenReady: () => {
+            if (!electronHost.schemes.isFlushed() && !rawElectron?.app?.isReady?.()) {
+              electronHost.schemes.flush();
+            }
+            return boundWhenReady();
+          },
+        },
+        { bindMethods: true },
+      );
     }
 
     const hookBrowserWindowInstance = (win: LauncherBrowserWindowLike): void => {
@@ -1915,13 +2027,20 @@ export function startLiveLauncher(
     };
 
     if (rawElectron.app && typeof rawElectron.app.on === "function") {
-      rawElectron.app.on("browser-window-created", onAppBrowserWindowCreated);
-      cleanupCallbacks.push(() => {
-        rawElectron?.app?.removeListener?.(
-          "browser-window-created",
-          onAppBrowserWindowCreated,
+      try {
+        rawElectron.app.on("browser-window-created", onAppBrowserWindowCreated);
+        cleanupCallbacks.push(() => {
+          rawElectron?.app?.removeListener?.(
+            "browser-window-created",
+            onAppBrowserWindowCreated,
+          );
+        });
+      } catch (err) {
+        logBoot(
+          "WARN",
+          `Failed to attach app browser-window-created listener: ${formatErrorDetail(err)}`,
         );
-      });
+      }
     }
 
     const proxiedBrowserWindow = rawElectron.BrowserWindow
@@ -1937,7 +2056,7 @@ export function startLiveLauncher(
             } catch (err) {
               logBoot(
                 "ERROR",
-                `Error wiring BrowserWindow instance: ${err instanceof Error ? err.message : String(err)}`,
+                `Error wiring BrowserWindow instance: ${formatErrorDetail(err)}`,
               );
             }
             return win;
@@ -1948,14 +2067,22 @@ export function startLiveLauncher(
         })
       : undefined;
 
-    const cachedElectronProxy = getCachedElectronProxy(rawElectron, {
-      get(target, prop) {
-        if (prop === "BrowserWindow" && proxiedBrowserWindow) {
-          return proxiedBrowserWindow;
-        }
-        return Reflect.get(target, prop, target);
-      },
-    });
+    const electronOverrides: Record<PropertyKey, unknown> = {};
+    if (proxiedBrowserWindow) {
+      electronOverrides.BrowserWindow = proxiedBrowserWindow;
+    }
+    if (proxiedProtocol) {
+      electronOverrides.protocol = proxiedProtocol;
+    }
+    if (proxiedApp) {
+      electronOverrides.app = proxiedApp;
+    }
+    const cachedElectronProxy = createSafeObjectProxy(
+      rawElectron,
+      electronOverrides,
+      { bindMethods: false },
+    );
+    void getCachedElectronProxy;
 
     // Patch `Module._load` so Electron's built-in module loader (which may bypass
     // `require.cache`) always returns `cachedElectronProxy` for `require("electron")`.
@@ -1974,34 +2101,48 @@ export function startLiveLauncher(
       }
       return originalModuleLoad.call(this, request, parent, isMain);
     };
-    moduleInternal._load = patchedModuleLoad;
-    cleanupCallbacks.push(() => {
-      if (moduleInternal._load === patchedModuleLoad) {
-        moduleInternal._load = originalModuleLoad;
-      }
-    });
-
-    if (electronCacheKey && reqFn?.cache?.[electronCacheKey]) {
-      reqFn.cache[electronCacheKey]!.exports = cachedElectronProxy;
+    try {
+      moduleInternal._load = patchedModuleLoad;
       cleanupCallbacks.push(() => {
-        if (
-          electronCacheKey &&
-          reqFn?.cache?.[electronCacheKey] &&
-          originalElectronExports !== undefined
-        ) {
-          reqFn.cache[electronCacheKey]!.exports = originalElectronExports;
+        if (moduleInternal._load === patchedModuleLoad) {
+          moduleInternal._load = originalModuleLoad;
         }
       });
+    } catch (err) {
+      logBoot(
+        "WARN",
+        `Failed to patch Module._load: ${formatErrorDetail(err)}`,
+      );
     }
 
-    cleanupCallbacks.push(() => {
-      if (rawElectron?.protocol && origRegisterSchemes) {
-        rawElectron.protocol.registerSchemesAsPrivileged = origRegisterSchemes;
+    // Never assign `cacheEntry.exports = ...` directly (Electron 40 may define
+    // getter-only/non-writable `exports`). Replace the cache entry with a safe Proxy.
+    if (electronCacheKey && reqFn?.cache?.[electronCacheKey]) {
+      try {
+        const origModuleEntry = reqFn.cache[electronCacheKey]!;
+        const proxiedModuleEntry = createSafeObjectProxy(
+          origModuleEntry,
+          { exports: cachedElectronProxy },
+          { bindMethods: false },
+        );
+        reqFn.cache[electronCacheKey] = proxiedModuleEntry;
+        cleanupCallbacks.push(() => {
+          if (
+            electronCacheKey &&
+            reqFn?.cache?.[electronCacheKey] === proxiedModuleEntry
+          ) {
+            reqFn.cache[electronCacheKey] = origModuleEntry;
+          }
+        });
+      } catch (err) {
+        logBoot(
+          "WARN",
+          `Failed to proxy require.cache["${electronCacheKey}"]: ${formatErrorDetail(err)}`,
+        );
       }
-      if (rawElectron?.app && origWhenReady) {
-        rawElectron.app.whenReady = origWhenReady;
-      }
-    });
+    }
+
+    logBoot("INFO", "Installed Layer 2 Electron 40 proxies (BrowserWindow, protocol, app, Module._load)");
   }
 
   // Load enabled LLQQNT v4 plugin main modules (each wrapped in try/catch).
@@ -2032,81 +2173,102 @@ export function startLiveLauncher(
       } catch (err) {
         logBoot(
           "ERROR",
-          `Failed to load compat plugin "${rec.manifest.slug}" (${mainEntry}): ${err instanceof Error ? err.message : String(err)}`,
+          `Failed to load compat plugin "${rec.manifest.slug}" (${mainEntry}): ${formatErrorDetail(err)}`,
         );
       }
     }
+  }
+  } catch (err) {
+    logBoot(
+      "ERROR",
+      `Non-fatal Y7NT setup failure (continuing to chainToQQApp): ${formatErrorDetail(err)}`,
+    );
   }
 
   // Chain synchronously to QQNT's `application.asar/app_launcher/index.js` + restore `main`.
   chainToQQApp(qqAppEntryPath, reqFn, shouldChain, logBoot);
 
+  let disposed = false;
+
   // Start Layer 3 `HostRouter`, mount `@y7nt/bot-milky`, and persist `y7nt-runtime.json`.
-  const ready: Promise<LiveLauncherReadyState> = (async () => {
-    const startResult = await host.start();
-    currentRouterToken = startResult.router?.token;
-
-    let milkyLoaded = false;
-    if (options.enableMilky !== false && host.runtime) {
-      try {
-        const milkyMod = loadSiblingWorkspaceModule<
-          { default?: PluginLifecycleHooks } & PluginLifecycleHooks
-        >("@y7nt/bot-milky", "../../bot-milky/dist/index.cjs", reqFn);
-        const milkyHooks: PluginLifecycleHooks = milkyMod.default ?? milkyMod;
-        host.runtime.plugins.registerPlugin(
-          {
-            manifestVersion: 2,
-            id: "bot-milky",
-            name: "Bot Milky",
-            version: "0.1.0",
-            engines: { y7nt: ">=0.1.0" },
-            mode: ["gui", "headless"],
-            platforms: ["win32", "linux", "darwin"],
-            entry: { main: "./index.cjs" },
-          },
-          milkyHooks,
-        );
-        const loadRes = await host.runtime.plugins.loadAll();
-        milkyLoaded = loadRes.loaded.includes("bot-milky");
-        logBoot("INFO", `Mounted @y7nt/bot-milky (loaded=${milkyLoaded})`);
-      } catch (err) {
-        logBoot(
-          "ERROR",
-          `Failed to mount @y7nt/bot-milky: ${err instanceof Error ? err.message : String(err)}`,
-        );
+  const ready: Promise<LiveLauncherReadyState | undefined> = (async () => {
+    try {
+      if (disposed) return undefined;
+      const startResult = await host.start();
+      if (disposed) {
+        await host.dispose();
+        return undefined;
       }
+      currentRouterToken = startResult.router?.token;
+
+      let milkyLoaded = false;
+      if (options.enableMilky !== false && host.runtime) {
+        try {
+          const milkyMod = loadSiblingWorkspaceModule<
+            { default?: PluginLifecycleHooks } & PluginLifecycleHooks
+          >("@y7nt/bot-milky", "../../bot-milky/dist/index.cjs", reqFn);
+          const milkyHooks: PluginLifecycleHooks = milkyMod.default ?? milkyMod;
+          host.runtime.plugins.registerPlugin(
+            {
+              manifestVersion: 2,
+              id: "bot-milky",
+              name: "Bot Milky",
+              version: "0.1.0",
+              engines: { y7nt: ">=0.1.0" },
+              mode: ["gui", "headless"],
+              platforms: ["win32", "linux", "darwin"],
+              entry: { main: "./index.cjs" },
+            },
+            milkyHooks,
+          );
+          const loadRes = await host.runtime.plugins.loadAll();
+          milkyLoaded = loadRes.loaded.includes("bot-milky");
+          logBoot("INFO", `Mounted @y7nt/bot-milky (loaded=${milkyLoaded})`);
+        } catch (err) {
+          logBoot(
+            "ERROR",
+            `Failed to mount @y7nt/bot-milky: ${formatErrorDetail(err)}`,
+          );
+        }
+      }
+
+      const runtimeSnapshot: RuntimeMetadataSnapshot = {
+        pid: process.pid,
+        startedAt,
+        mode: host.mode,
+        profile: host.profile.root,
+        router: {
+          url: startResult.router?.url ?? "",
+          port: startResult.router?.port ?? 0,
+          token: startResult.router?.token ?? "",
+        },
+        loadedCompatPlugins: [...loadedCompatPlugins],
+        skippedPlugins: [...skippedPlugins],
+        wrapperHooked,
+      };
+
+      lastRuntimeSnapshot = runtimeSnapshot;
+      atomicWriteFile(runtimePath, JSON.stringify(runtimeSnapshot, null, 2));
+      logBoot(
+        "INFO",
+        `Y7NT router ready at ${runtimeSnapshot.router.url} (port=${runtimeSnapshot.router.port}, compat=${loadedCompatPlugins.length}, skipped=${skippedPlugins.length}, wrapperHooked=${wrapperHooked})`,
+      );
+
+      return {
+        router: startResult.router,
+        milkyLoaded,
+        runtimePath,
+        runtime: runtimeSnapshot,
+      };
+    } catch (err) {
+      logBoot(
+        "ERROR",
+        `Y7NT async startup failed: ${formatErrorDetail(err)}`,
+      );
+      return undefined;
     }
-
-    const runtimeSnapshot: RuntimeMetadataSnapshot = {
-      pid: process.pid,
-      startedAt,
-      mode: host.mode,
-      profile: host.profile.root,
-      router: {
-        url: startResult.router?.url ?? "",
-        port: startResult.router?.port ?? 0,
-        token: startResult.router?.token ?? "",
-      },
-      loadedCompatPlugins: [...loadedCompatPlugins],
-      skippedPlugins: [...skippedPlugins],
-      wrapperHooked,
-    };
-
-    atomicWriteFile(runtimePath, JSON.stringify(runtimeSnapshot, null, 2));
-    logBoot(
-      "INFO",
-      `Y7NT router ready at ${runtimeSnapshot.router.url} (port=${runtimeSnapshot.router.port}, compat=${loadedCompatPlugins.length}, skipped=${skippedPlugins.length}, wrapperHooked=${wrapperHooked})`,
-    );
-
-    return {
-      router: startResult.router,
-      milkyLoaded,
-      runtimePath,
-      runtime: runtimeSnapshot,
-    };
   })();
 
-  let disposed = false;
   return {
     activated: true,
     guard: host.guard,
@@ -2125,6 +2287,7 @@ export function startLiveLauncher(
     async dispose() {
       if (disposed) return;
       disposed = true;
+      await ready.catch(() => undefined);
       compatHooks.clear();
       while (cleanupCallbacks.length > 0) {
         const fn = cleanupCallbacks.pop();
@@ -2152,7 +2315,23 @@ if (
   !_global[AUTO_BOOT_SYMBOL]
 ) {
   _global[AUTO_BOOT_SYMBOL] = true;
-  startLiveLauncher();
+  try {
+    startLiveLauncher();
+  } catch (err) {
+    try {
+      const profileRoot = process.env.Y7NT_PROFILE || join(process.cwd(), ".y7nt");
+      const emergencyLog = join(profileRoot, "logs", "y7nt-boot.log");
+      mkdirSync(dirname(emergencyLog), { recursive: true });
+      appendFileSync(
+        emergencyLog,
+        `${new Date().toISOString()} [ERROR] Fatal auto-boot failure: ${formatErrorDetail(err)}\n`,
+        "utf8",
+      );
+    } catch {
+      // Ignore emergency log failure
+    }
+    throw err;
+  }
 }
 
 void deepFreeze;

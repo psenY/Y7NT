@@ -71,12 +71,15 @@ function mergePrivileges(
 export interface SchemeRegistry {
   /** Registers or merges a scheme definition (pre-ready only; warns post-ready). */
   registerScheme(definition: SchemeDefinition): EffectDisposer;
+  /** Records and merges a batch of schemes (used by proxied `protocol.registerSchemesAsPrivileged`). */
+  recordSchemes(schemes: readonly SchemeDefinition[]): void;
   /** Lists all merged scheme definitions sorted alphabetically by scheme. */
   listSchemes(): SchemeDefinition[];
   /** Intercepts `protocol.registerSchemesAsPrivileged` so multiple calls merge into one flush. */
   attachProtocol(
     protocol: ElectronProtocolLike,
     app?: ElectronAppReadyLike,
+    options?: { mutate?: boolean },
   ): boolean;
   /** Marks app as ready so subsequent registrations warn without throwing. */
   markReady(): void;
@@ -84,6 +87,34 @@ export interface SchemeRegistry {
   isFlushed(): boolean;
   /** Flushes all merged schemes to the attached protocol exactly once before ready. */
   flush(): boolean;
+}
+
+function findPropertyDescriptor(
+  obj: object | null,
+  prop: PropertyKey,
+): PropertyDescriptor | undefined {
+  let cur: object | null = obj;
+  while (cur) {
+    const desc = Object.getOwnPropertyDescriptor(cur, prop);
+    if (desc) return desc;
+    cur = Object.getPrototypeOf(cur);
+  }
+  return undefined;
+}
+
+function canAssignProperty(obj: object, prop: PropertyKey): boolean {
+  const ownDesc = Object.getOwnPropertyDescriptor(obj, prop);
+  if (ownDesc) {
+    return Boolean(ownDesc.writable || typeof ownDesc.set === "function");
+  }
+  if (!Object.isExtensible(obj)) {
+    return false;
+  }
+  const protoDesc = findPropertyDescriptor(Object.getPrototypeOf(obj), prop);
+  if (protoDesc) {
+    return Boolean(protoDesc.writable || typeof protoDesc.set === "function");
+  }
+  return true;
 }
 
 export function createSchemeRegistry(
@@ -191,9 +222,24 @@ export function createSchemeRegistry(
     return true;
   };
 
+  const recordSchemes = (schemes: readonly SchemeDefinition[]): void => {
+    if (!Array.isArray(schemes)) {
+      return;
+    }
+    for (const spec of schemes) {
+      if (!spec || typeof spec.scheme !== "string") continue;
+      registerScheme({
+        scheme: spec.scheme,
+        privileges: spec.privileges ?? {},
+        ownerId: spec.ownerId ?? "qq",
+      });
+    }
+  };
+
   const attachProtocol = (
     protocol: ElectronProtocolLike,
     app?: ElectronAppReadyLike,
+    attachOptions?: { mutate?: boolean },
   ): boolean => {
     if (hookedProtocols.has(protocol)) {
       if (app) {
@@ -209,31 +255,39 @@ export function createSchemeRegistry(
       attachedApp = app;
     }
 
-    protocol.registerSchemesAsPrivileged = (schemes: SchemeDefinition[]) => {
-      if (!Array.isArray(schemes)) {
-        return;
+    const shouldMutate = attachOptions?.mutate !== false;
+    if (shouldMutate && canAssignProperty(protocol, "registerSchemesAsPrivileged")) {
+      try {
+        protocol.registerSchemesAsPrivileged = (schemes: SchemeDefinition[]) => {
+          recordSchemes(schemes);
+        };
+      } catch (err) {
+        logger?.debug?.(
+          "Could not override protocol.registerSchemesAsPrivileged directly; use a Proxy instead",
+          err,
+        );
       }
-      for (const spec of schemes) {
-        if (!spec || typeof spec.scheme !== "string") continue;
-        registerScheme({
-          scheme: spec.scheme,
-          privileges: spec.privileges ?? {},
-          ownerId: spec.ownerId ?? "qq",
-        });
-      }
-    };
+    } else if (shouldMutate) {
+      logger?.debug?.(
+        "protocol.registerSchemesAsPrivileged is non-writable/frozen; skipping direct mutation",
+      );
+    }
 
     hookedProtocols.add(protocol);
 
     if (app && typeof app.once === "function") {
-      app.once("will-finish-launching", () => {
-        if (!flushed && !isAppReady()) {
-          flush();
-        }
-      });
-      app.once("ready", () => {
-        ready = true;
-      });
+      try {
+        app.once("will-finish-launching", () => {
+          if (!flushed && !isAppReady()) {
+            flush();
+          }
+        });
+        app.once("ready", () => {
+          ready = true;
+        });
+      } catch (err) {
+        logger?.debug?.("Failed to attach app scheme flush listeners", err);
+      }
     }
 
     void attachedProtocol;
@@ -242,6 +296,7 @@ export function createSchemeRegistry(
 
   return {
     registerScheme,
+    recordSchemes,
     listSchemes,
     attachProtocol,
     markReady: () => {

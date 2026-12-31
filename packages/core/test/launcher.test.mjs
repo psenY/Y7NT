@@ -429,6 +429,7 @@ describe("launcher/full-live-boot", () => {
     });
 
     try {
+      await handle.ready;
       assert.equal(handle.activated, true);
       assert.equal(chainedEntry, "MOCK_QQ_ENTRY");
       assert.equal(handle.wrapperHooked(), true, "wrapper.node dlopen must be intercepted");
@@ -641,6 +642,168 @@ describe("launcher/full-live-boot", () => {
       delete globalThis.__y7ntTestEvents;
       delete globalThis.__y7ntTestOffSend;
       globalThis.launcher = origLauncher;
+      rmSync(profileDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("launcher/electron40-frozen-properties", () => {
+  it("handles getter-only cacheEntry.exports and frozen electron/protocol/app without throwing", async () => {
+    const profileDir = makeTempDir("y7nt-frozen-");
+    const mock = createMockElectron();
+    Object.freeze(mock.electronModule.protocol);
+    Object.freeze(mock.electronModule.app);
+    Object.freeze(mock.electronModule);
+
+    const origEntry = { id: "electron", loaded: true };
+    Object.defineProperty(origEntry, "exports", {
+      get: () => mock.electronModule,
+      enumerable: true,
+      configurable: false,
+    });
+    const fakeCache = { electron: origEntry };
+
+    let chained = false;
+    const fakeRequire = (id) => {
+      if (id === "electron") return fakeCache.electron.exports;
+      if (id === "MOCK_QQ_ENTRY") {
+        chained = true;
+        fakeCache.electron.exports.protocol.registerSchemesAsPrivileged([
+          { scheme: "app", privileges: { standard: true, secure: true } },
+        ]);
+        return {};
+      }
+      return require(id);
+    };
+    fakeRequire.resolve = (id) => (id === "electron" ? "electron" : require.resolve(id));
+    fakeRequire.cache = fakeCache;
+
+    const handle = startLiveLauncher({
+      process: {
+        execPath: "C:\\Program Files\\Tencent\\QQNT\\QQ.exe",
+        argv: ["QQ.exe"],
+        processType: "browser",
+      },
+      profileOverride: profileDir,
+      resourcesPath: profileDir,
+      qqAppEntryPath: "MOCK_QQ_ENTRY",
+      enableMilky: false,
+      requireFn: fakeRequire,
+      dlopenTarget: { dlopen() {} },
+    });
+
+    try {
+      await handle.ready;
+      assert.equal(handle.activated, true);
+      assert.equal(chained, true, "must chain to QQ entry even when Electron objects are frozen");
+      const el = fakeRequire("electron");
+      assert.notEqual(el, mock.electronModule);
+      assert.equal(Module._load("electron", null, false), el);
+
+      // Must not throw and must merge + flush app, local, y7nt exactly once
+      await el.app.whenReady();
+      assert.equal(mock.schemeFlushCalls.length, 1);
+      const schemes = new Set(mock.schemeFlushCalls[0].map((s) => s.scheme));
+      assert.ok(schemes.has("app"));
+      assert.ok(schemes.has("local"));
+      assert.ok(schemes.has("y7nt"));
+
+      // Must still hook BrowserWindow instances through frozen electron
+      const win = new el.BrowserWindow({ url: "app://./renderer/index.html#/main" });
+      assert.ok(mock.sharedSession.protocol.registeredSchemes.has("local"));
+      assert.ok(mock.sharedSession.protocol.registeredSchemes.has("y7nt"));
+      win.close();
+
+      await handle.dispose();
+      assert.equal(fakeCache.electron, origEntry, "original cache entry restored on dispose");
+      assert.equal(fakeCache.electron.exports, mock.electronModule);
+    } finally {
+      await handle.dispose();
+      rmSync(profileDir, { recursive: true, force: true });
+    }
+  });
+
+  it("handles non-writable non-configurable cacheEntry.exports and schemeRegistry.attachProtocol(Object.freeze(protocol))", async () => {
+    const profileDir = makeTempDir("y7nt-nonwritable-");
+    const mock = createMockElectron();
+    Object.freeze(mock.electronModule.protocol);
+    Object.freeze(mock.electronModule);
+
+    // Freeze public Electron app methods while keeping Node EventEmitter's internal counters writable
+    for (const key of ["isReady", "whenReady"]) {
+      const desc = Object.getOwnPropertyDescriptor(mock.electronModule.app, key);
+      if (desc) {
+        Object.defineProperty(mock.electronModule.app, key, {
+          ...desc,
+          writable: false,
+          configurable: false,
+        });
+      }
+    }
+
+    const { createSchemeRegistry } = require("../dist/electron/index.cjs");
+    const reg = createSchemeRegistry();
+    const standaloneProtocol = Object.freeze({
+      registerSchemesAsPrivileged() {},
+    });
+    assert.equal(
+      reg.attachProtocol(standaloneProtocol),
+      true,
+      "attachProtocol must not throw on frozen protocol",
+    );
+
+    const origEntry = { id: "electron", loaded: true };
+    Object.defineProperty(origEntry, "exports", {
+      value: mock.electronModule,
+      writable: false,
+      enumerable: true,
+      configurable: false,
+    });
+    const fakeCache = { electron: origEntry };
+
+    let chained = false;
+    const fakeRequire = (id) => {
+      if (id === "electron") return fakeCache.electron.exports;
+      if (id === "MOCK_QQ_ENTRY") {
+        chained = true;
+        fakeCache.electron.exports.protocol.registerSchemesAsPrivileged([
+          { scheme: "app", privileges: { standard: true, secure: true } },
+        ]);
+        return {};
+      }
+      return require(id);
+    };
+    fakeRequire.resolve = (id) => (id === "electron" ? "electron" : require.resolve(id));
+    fakeRequire.cache = fakeCache;
+
+    const handle = startLiveLauncher({
+      process: {
+        execPath: "C:\\Program Files\\Tencent\\QQNT\\QQ.exe",
+        argv: ["QQ.exe"],
+        processType: "browser",
+      },
+      profileOverride: profileDir,
+      resourcesPath: profileDir,
+      qqAppEntryPath: "MOCK_QQ_ENTRY",
+      enableMilky: false,
+      requireFn: fakeRequire,
+      dlopenTarget: { dlopen() {} },
+    });
+
+    try {
+      await handle.ready;
+      assert.equal(chained, true);
+      const el = fakeRequire("electron");
+      await el.app.whenReady();
+      assert.equal(mock.schemeFlushCalls.length, 1);
+      const schemes = new Set(mock.schemeFlushCalls[0].map((s) => s.scheme));
+      assert.ok(schemes.has("app"));
+      assert.ok(schemes.has("local"));
+      assert.ok(schemes.has("y7nt"));
+      await handle.dispose();
+      assert.equal(fakeCache.electron, origEntry);
+    } finally {
+      await handle.dispose();
       rmSync(profileDir, { recursive: true, force: true });
     }
   });
