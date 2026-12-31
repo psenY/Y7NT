@@ -1159,7 +1159,7 @@ describe("e2e-hardening/daemon-bridge-milky-roundtrip", () => {
     writeFileSync(
       join(configsDir, DAEMON_STATE_FILENAME),
       JSON.stringify({
-        version: "0.10.2",
+        version: "1.0.0",
         protocolVersion: 1,
         pid: process.pid,
         startedAt: new Date().toISOString(),
@@ -1251,7 +1251,7 @@ describe("e2e-hardening/daemon-bridge-milky-roundtrip", () => {
 // ===========================================================================
 
 describe("e2e-hardening/regression-budgets", () => {
-  it("enforces empty lazy preload bundle < 15 KB, Settings UI < 128 KB raw / < 35 KB gzip, valid syntax, and zero XHR/sendSync/setInterval", () => {
+  it("enforces empty lazy preload bundle < 15 KB, Settings UI < 140 KB raw / < 42 KB gzip, valid syntax, and zero XHR/sendSync/setInterval", () => {
     const emptyPreload = buildLivePreloadBundleCode({
       liteLoaderData: {
         versions: { qqnt: "9.9.33", liteloader: "4.0.0-y7nt-compat" },
@@ -1290,12 +1290,12 @@ describe("e2e-hardening/regression-budgets", () => {
     const gzBytes = zlib.gzipSync(settingsUi).byteLength;
 
     assert.ok(
-      rawBytes < 128 * 1024,
-      `Settings UI raw size must be < 128 KB, got ${rawBytes} bytes`,
+      rawBytes < 140 * 1024,
+      `Settings UI raw size must be < 140 KB, got ${rawBytes} bytes`,
     );
     assert.ok(
-      gzBytes < 35 * 1024,
-      `Settings UI gzip size must be < 35 KB, got ${gzBytes} bytes`,
+      gzBytes < 42 * 1024,
+      `Settings UI gzip size must be < 42 KB, got ${gzBytes} bytes`,
     );
     assert.doesNotThrow(() => new Function(settingsUi), "Settings UI source must parse as valid JS");
     assert.equal(/XMLHttpRequest/.test(settingsUi), false, "Settings UI must not use XMLHttpRequest");

@@ -350,6 +350,23 @@ export class PluginManager {
     return this.permissionManager;
   }
 
+  /**
+   * Registers a host-owned shared service accessible to plugins via `ctx.services.get(serviceId)`.
+   * Host services persist across individual plugin unloads until the returned disposer runs.
+   */
+  registerHostService<T>(serviceId: string, impl: T): EffectDisposer {
+    this.sharedServices.set(serviceId, { owner: "y7nt-host", impl });
+    let disposed = false;
+    return () => {
+      if (disposed) return;
+      disposed = true;
+      const cur = this.sharedServices.get(serviceId);
+      if (cur && cur.owner === "y7nt-host" && cur.impl === impl) {
+        this.sharedServices.delete(serviceId);
+      }
+    };
+  }
+
   queryLogs(filter?: LogQuery) {
     return this.logs.query(filter);
   }

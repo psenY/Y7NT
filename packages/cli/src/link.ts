@@ -11,11 +11,13 @@ import {
   copyFileSync,
   existsSync,
   mkdirSync,
+  readFileSync,
   renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
 import { basename, dirname, extname, join, resolve } from "node:path";
+import { readVersionsConfig } from "@y7nt/core/boot";
 
 export const BACKUP_SUFFIX = ".bak-y7nt";
 export const LAUNCHER_MARKER = "// y7nt-managed-launcher";
@@ -29,6 +31,16 @@ const FORBIDDEN_BINARY_EXTS = new Set([
   ".sys",
   ".asar",
 ]);
+
+export interface LinkOptions {
+  /** Allow linking even when `entryPath` does not yet exist on disk. */
+  allowMissingEntry?: boolean;
+}
+
+export interface UnlinkOptions {
+  /** Force restoring `.bak-y7nt` even if `app_launcher/index.js` lacks `LAUNCHER_MARKER`. */
+  force?: boolean;
+}
 
 export interface LinkResult {
   action: "linked" | "updated";
@@ -60,6 +72,22 @@ function resolveLauncherPath(appDir: string): string {
   assertNotBinaryPath(resolved, "appDir");
   if (basename(resolved).toLowerCase() === "app_launcher") {
     return join(resolved, "index.js");
+  }
+  const versionsConfigPath = join(resolved, "versions", "config.json");
+  if (existsSync(versionsConfigPath)) {
+    let curVersion: string | undefined;
+    try {
+      curVersion = readVersionsConfig(versionsConfigPath)?.curVersion;
+    } catch (err) {
+      throw new Error(
+        `无法读取 QQNT 版本配置 "${versionsConfigPath}"：${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    if (!curVersion || curVersion.includes("..") || curVersion.includes("/") || curVersion.includes("\\")) {
+      throw new Error(`versions/config.json 中的 curVersion 无效："${String(curVersion)}"`);
+    }
+    const versionAppDir = join(resolved, "versions", curVersion, "resources", "app");
+    return join(versionAppDir, "app_launcher", "index.js");
   }
   return join(resolved, "app_launcher", "index.js");
 }
@@ -111,6 +139,7 @@ export function linkLauncher(
   appDir: string,
   entryPath: string,
   profilePath?: string,
+  options: LinkOptions = {},
 ): LinkResult {
   const launcherPath = resolveLauncherPath(appDir);
   const resolvedEntry = resolve(entryPath);
@@ -119,6 +148,11 @@ export function linkLauncher(
   assertNotBinaryPath(resolvedEntry, "entryPath");
   if (resolvedProfile) {
     assertNotBinaryPath(resolvedProfile, "profilePath");
+  }
+  if (!options.allowMissingEntry && !existsSync(resolvedEntry)) {
+    throw new Error(
+      `入口文件不存在："${resolvedEntry}"。请先构建 Y7NT 或指定有效的 --entry 路径。`,
+    );
   }
 
   const backupPath = `${launcherPath}${BACKUP_SUFFIX}`;
@@ -146,8 +180,15 @@ export function linkLauncher(
 /**
  * Restores `app_launcher/index.js` cleanly from its `.bak-y7nt` backup and
  * removes the backup file.
+ *
+ * Refuses to overwrite `app_launcher/index.js` if it currently lacks
+ * `LAUNCHER_MARKER` (unless `options.force` is true) so newer QQNT-updated
+ * launcher files are never clobbered.
  */
-export function unlinkLauncher(appDir: string): UnlinkResult {
+export function unlinkLauncher(
+  appDir: string,
+  options: UnlinkOptions = {},
+): UnlinkResult {
   const launcherPath = resolveLauncherPath(appDir);
   const backupPath = `${launcherPath}${BACKUP_SUFFIX}`;
 
@@ -156,8 +197,17 @@ export function unlinkLauncher(appDir: string): UnlinkResult {
       action: "noop",
       launcherPath,
       backupPath,
-      message: `No backup found at ${backupPath}; nothing restored.`,
+      message: `未找到备份文件 ${backupPath}，无需恢复。`,
     };
+  }
+
+  if (existsSync(launcherPath) && !options.force) {
+    const currentContent = readFileSync(launcherPath, "utf8");
+    if (!currentContent.includes(LAUNCHER_MARKER)) {
+      throw new Error(
+        `拒绝覆盖 "${launcherPath}"：当前文件不包含 "${LAUNCHER_MARKER}"，可能已被 QQNT 更新覆盖。如确认要从备份恢复，请添加 --force。`,
+      );
+    }
   }
 
   atomicCopyFile(backupPath, launcherPath);
@@ -167,6 +217,6 @@ export function unlinkLauncher(appDir: string): UnlinkResult {
     action: "restored",
     launcherPath,
     backupPath,
-    message: `Restored ${launcherPath} from ${backupPath}.`,
+    message: `已从 ${backupPath} 恢复 ${launcherPath}。`,
   };
 }

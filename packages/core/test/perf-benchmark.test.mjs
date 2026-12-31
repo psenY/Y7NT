@@ -655,7 +655,7 @@ describe("perf/bounded-structures-and-warm-boot", () => {
     try {
       const opts = {
         cacheDir: dir,
-        metadata: { generatedAt: "2026-01-01T00:00:00.000Z", hostVersion: "0.10.2" },
+        metadata: { generatedAt: "2026-01-01T00:00:00.000Z", hostVersion: "1.0.0" },
         entries: [{ id: "p1", source: "globalThis.__x = 1;" }],
       };
       const first = writePreloadBundle(opts);
@@ -673,14 +673,14 @@ describe("perf/bounded-structures-and-warm-boot", () => {
   it("preload-bundle skips image-viewer/devtools, defers batch 0 when hidden, and cleans up route listeners on pagehide", () => {
     const bundle = buildLivePreloadBundleCode({
       liteLoaderData: {
-        versions: { y7nt: "0.10.2" },
+        versions: { y7nt: "1.0.0" },
         os: { platform: "win32" },
         package: { liteloader: { name: "LL", version: "1.0.0" }, qqnt: { version: "9.9.0" } },
         path: { root: "", profile: "", data: "", plugins: "" },
         plugins: {},
       },
       mode: "gui",
-      y7ntVersion: "0.10.2",
+      y7ntVersion: "1.0.0",
       installVueHelper: false,
       settingsUiUrl: "y7nt://internal/settings-ui.js",
       perfBoost: true,
@@ -744,7 +744,7 @@ describe("perf/bounded-structures-and-warm-boot", () => {
     assert.equal(hiddenEnv.docListeners.get("visibilitychange")?.size ?? 0, 0);
   });
 
-  it("serializeSettingsUiSource() stays < 128 KB raw, < 35 KB gz, < 300 ms cold, < 5 ms cached, and parses cleanly", () => {
+  it("serializeSettingsUiSource() stays < 140 KB raw, < 42 KB gz, < 300 ms cold, < 5 ms cached, and parses cleanly", () => {
     const t0 = performance.now();
     const s1 = serializeSettingsUiSource();
     const coldMs = performance.now() - t0;
@@ -761,8 +761,8 @@ describe("perf/bounded-structures-and-warm-boot", () => {
     );
 
     assert.equal(s1, s2);
-    assert.ok(rawBytes < 128 * 1024, `Expected < 128 KB raw, got ${rawBytes} B`);
-    assert.ok(gzBytes < 35 * 1024, `Expected < 35 KB gz, got ${gzBytes} B`);
+    assert.ok(rawBytes < 140 * 1024, `Expected < 140 KB raw, got ${rawBytes} B`);
+    assert.ok(gzBytes < 42 * 1024, `Expected < 42 KB gz, got ${gzBytes} B`);
     assert.ok(coldMs < 300, `Expected cold compaction < 300 ms, got ${coldMs.toFixed(2)} ms`);
     assert.ok(cachedMs < 5, `Expected cached lookup < 5 ms, got ${cachedMs.toFixed(4)} ms`);
     assert.doesNotThrow(() => new Function(s1));

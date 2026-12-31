@@ -335,6 +335,18 @@ export class PermissionManager {
     return cloneGrantRecord(record);
   }
 
+  /**
+   * Completely removes a plugin's stored permission grant record and persists atomically.
+   * Returns true if a grant entry existed and was removed.
+   */
+  deleteGrant(pluginId: string): boolean {
+    assertSafePluginId(pluginId);
+    if (!this.grants.has(pluginId)) return false;
+    this.grants.delete(pluginId);
+    this.persist();
+    return true;
+  }
+
   getGrant(pluginId: string): PermissionGrantRecord | undefined {
     assertSafePluginId(pluginId);
     const record = this.grants.get(pluginId);

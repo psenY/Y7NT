@@ -1113,7 +1113,7 @@ test("Milky WS transport hardening: optional ping/pong keepalive, pong timeout, 
 test("Milky v1.3.0 wave-4 actions: all 42 actions, -501/-400/-503 guards, happy paths, and nickname fallback", async () => {
   const wrapperNode = new MockWrapperNode();
   const bundle = createMockPluginContext({
-    manifest: { id: "bot-milky", version: "0.10.2", engines: { y7nt: ">=0.10.0", qqnt: "9.9.33" } },
+    manifest: { id: "bot-milky", version: "1.0.0", engines: { y7nt: ">=0.10.0", qqnt: "9.9.33" } },
     wrapperNode,
     account: { uin: "10001", uid: "u_10001" }, // nick intentionally omitted
   });

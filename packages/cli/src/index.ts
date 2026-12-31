@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * `@y7nt/cli` dispatcher (`y7nt init|doctor|status|config|logs|plugin|market|link|unlink|migrate|launch|daemon|help`).
+ * `@y7nt/cli` dispatcher (`y7nt setup|init|doctor|status|config|logs|plugin|market|link|unlink|migrate|launch|daemon|help`).
  */
 
 import { Y7NT_VERSION } from "@y7nt/core";
@@ -22,6 +22,7 @@ import { formatDoctorReport, runDoctor } from "./doctor";
 import { scaffoldPlugin, type PluginTemplate } from "./init";
 import { formatLaunchPlan, runZeroDiskLaunch, type LaunchMode } from "./launch";
 import { linkLauncher, unlinkLauncher } from "./link";
+import { ensureProfileDirs, formatSetupReport, resolveDefaultLauncherEntry, runSetup } from "./setup";
 import { formatLogsReport, readBootLogs } from "./logs";
 import { formatMigrateResult, migrateProfile } from "./migrate";
 import {
@@ -59,7 +60,7 @@ import {
   readRuntimeSnapshot,
 } from "./status";
 
-import { realpathSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { resolve } from "node:path";
 
 export {
@@ -153,18 +154,33 @@ export {
 } from "./init";
 
 export {
+  detectQqInstall,
+  getDefaultQqCandidates,
   runDoctor,
   formatDoctorReport,
+  type DetectedQqInstall,
   type DoctorOptions,
   type DoctorReport,
+  type WindowsRegistryReader,
 } from "./doctor";
+
+export {
+  ensureProfileDirs,
+  formatSetupReport,
+  resolveDefaultLauncherEntry,
+  runSetup,
+  type SetupOptions,
+  type SetupResult,
+} from "./setup";
 
 export {
   linkLauncher,
   unlinkLauncher,
   BACKUP_SUFFIX,
   LAUNCHER_MARKER,
+  type LinkOptions,
   type LinkResult,
+  type UnlinkOptions,
   type UnlinkResult,
 } from "./link";
 
@@ -263,11 +279,13 @@ const DEFAULT_IO: CliIO = {
 const GLOBAL_BOOLEAN_FLAGS = new Set(["help", "version"]);
 
 const COMMAND_BOOLEAN_FLAGS: Readonly<Record<string, ReadonlySet<string>>> = {
+  setup: new Set(["dry-run", "json"]),
   init: new Set(["bot", "ui", "force"]),
-  doctor: new Set(["json"]),
+  doctor: new Set(["json", "fix", "strict"]),
   status: new Set(["json"]),
   config: new Set(["json"]),
   logs: new Set(["json"]),
+  unlink: new Set(["force"]),
   migrate: new Set(["skip-redirect-pic", "dry-run"]),
   launch: new Set(["zero-disk", "dry-run"]),
   daemon: new Set(["standalone", "foreground", "hmr", "json"]),
@@ -354,12 +372,13 @@ function parseFlags(
 
 function getHelpText(): string {
   return [
-    `Y7NT CLI v${Y7NT_VERSION} — safe plugin tooling for Electron 40+ hosts`,
+    `Y7NT CLI v${Y7NT_VERSION} — 面向 Electron 40+ / QQNT 宿主的安全插件与 Bot 工具链`,
     "",
-    "Usage:",
+    "用法：",
     "  y7nt --version | -v",
+    "  y7nt setup [--qq-dir <dir>] [--profile <dir>] [--entry <path>] [--dry-run] [--json]",
     "  y7nt init [dir] [--bot | --ui] [--id <id>] [--name <name>] [--force]",
-    "  y7nt doctor [--qq-dir <dir>] [--profile <dir>] [--json]",
+    "  y7nt doctor [--qq-dir <dir>] [--profile <dir>] [--fix] [--strict] [--json]",
     "  y7nt status [--qq-dir <dir>] [--profile <dir>] [--json]",
     "  y7nt config list [--profile <dir>] [--json]",
     "  y7nt config get <key> [--profile <dir>] [--json]",
@@ -377,21 +396,21 @@ function getHelpText(): string {
     "  y7nt plugin update [<id>|--all] [--mirror direct|gh-proxy|ghfast|ghproxy-net|<url>] [--no-auto-fallback-mirror] [--registry <url>] [--profile <dir>] [--json]",
     "  y7nt plugin remove <slug> [--profile <dir>] [--delete-data] [--immediate] [--json]",
     "  y7nt market list [--source official|community] [--mirror direct|gh-proxy|ghfast|ghproxy-net|<url>] [--no-auto-fallback-mirror] [--registry <url>] [--category <cat>] [--json]",
-    "  y7nt link --app-dir <resources/app> --entry <entry.js> [--profile <dir>]",
-    "  y7nt unlink --app-dir <resources/app>",
+    "  y7nt link --app-dir <QQNT根目录或resources/app> --entry <entry.js> [--profile <dir>]",
+    "  y7nt unlink --app-dir <QQNT根目录或resources/app> [--force]",
     "  y7nt migrate --from <dir> [--to <dir>] [--skip-redirect-pic] [--dry-run]",
-    "  y7nt launch --zero-disk --qq <QQ.exe> [--profile <dir>] [--mode gui|headless] [--dry-run]  (EXPERIMENTAL)",
+    "  y7nt launch --zero-disk --qq <QQ.exe> [--profile <dir>] [--mode gui|headless] [--dry-run]  (实验性)",
     "  y7nt daemon start|status|stop [--profile <dir>] [--standalone[=false]] [--port <port>] [--foreground] [--json]",
     "  y7nt help",
     "",
-    "Notes:",
-    "  - `doctor`, `status`, `logs`, and `plugin audit` are strictly read-only and never print tokens.",
-    "  - `config` manages configs/y7nt-config.json (reads data/ fallback, writes atomically to configs/).",
-    "  - `logs` reads logs/y7nt-boot.log (data/ fallback) and redacts Bearer/token/authorization secrets.",
-    "  - `migrate` never modifies or deletes `--from` (skips .cache/, logs/, ll-perf-probe/perf.log*).",
-    "  - `launch --zero-disk` is EXPERIMENTAL: sets child-scoped NODE_OPTIONS only (never modifies global env or app_launcher/index.js).",
-    "  - `link`/`unlink` only manage app_launcher/index.js with atomic .bak-y7nt backup.",
-    "  - Zero binary patching (QQNT.dll / WINMM.dll are never modified).",
+    "说明：",
+    "  - `setup` 一键检测 QQNT、初始化配置目录并链接 app_launcher/index.js（可加 --dry-run 预览）。",
+    "  - `doctor` 默认严格只读，不输出明文 Token；`--fix` 自动补齐目录并在 QQNT 更新后重连启动器；`--strict` 在检测异常时返回退出码 1。",
+    "  - `status`、`logs`、`plugin audit` 均为只读诊断，`logs` 自动脱敏 Bearer/token/authorization 凭据。",
+    "  - `plugin install official/<id>` 从官方插件仓库拉取并强制校验 SHA-256（校验失败绝不回退安装）。",
+    "  - `link`/`unlink` 仅管理纯 JS 的 app_launcher/index.js 并保留 .bak-y7nt 备份，拒绝覆盖已被 QQNT 更新覆盖的文件（除非加 --force）。",
+    "  - `launch --zero-disk` 为实验性模式：仅设置子进程作用域 NODE_OPTIONS，不改全局环境与磁盘。",
+    "  - 零二进制补丁（永不修改 QQNT.dll / WINMM.dll 等任何二进制文件）。",
   ].join("\n");
 }
 
@@ -428,6 +447,33 @@ export async function runCli(
 
   try {
     switch (command) {
+      case "setup": {
+        const qqDir =
+          typeof flags.get("qq-dir") === "string"
+            ? (flags.get("qq-dir") as string)
+            : positionals[0];
+        const profileDir =
+          typeof flags.get("profile") === "string"
+            ? (flags.get("profile") as string)
+            : undefined;
+        const entry =
+          typeof flags.get("entry") === "string"
+            ? (flags.get("entry") as string)
+            : undefined;
+        const res = runSetup({
+          qqDir,
+          profile: profileDir,
+          entry,
+          dryRun: Boolean(flags.get("dry-run")),
+        });
+        if (flags.get("json")) {
+          io.stdout(JSON.stringify(res, null, 2));
+        } else {
+          io.stdout(formatSetupReport(res));
+        }
+        return res.ok ? 0 : 1;
+      }
+
       case "init": {
         const template: PluginTemplate = flags.get("ui") ? "ui" : "bot";
         const dir = positionals[0] ?? (typeof flags.get("dir") === "string" ? (flags.get("dir") as string) : ".");
@@ -460,7 +506,33 @@ export async function runCli(
           typeof flags.get("profile") === "string"
             ? (flags.get("profile") as string)
             : undefined;
-        const report = runDoctor({ qqDir, profile: profileDir });
+        const fixMode = Boolean(flags.get("fix"));
+        const strictMode = Boolean(flags.get("strict"));
+        let report = runDoctor({ qqDir, profile: profileDir });
+        const fixedActions: string[] = [];
+
+        if (fixMode) {
+          const { createdDirs } = ensureProfileDirs(report.profile, false);
+          for (const dir of createdDirs) {
+            fixedActions.push(`已创建配置子目录：${dir}`);
+          }
+          if (report.versionAppDir && report.launcherStatus.state !== "active") {
+            const entryPath =
+              typeof flags.get("entry") === "string"
+                ? resolve(flags.get("entry") as string)
+                : resolveDefaultLauncherEntry();
+            if (entryPath && existsSync(entryPath)) {
+              const linkRes = linkLauncher(report.versionAppDir, entryPath, report.profile.root);
+              fixedActions.push(
+                `已重新链接启动器：${linkRes.launcherPath} -> ${linkRes.entryPath}` +
+                  (linkRes.createdBackup && linkRes.backupPath ? `（已备份: ${linkRes.backupPath}）` : ""),
+              );
+              report = runDoctor({ qqDir: qqDir ?? report.qqInstallDir, profile: report.profile.root });
+            } else {
+              fixedActions.push("未找到有效的 launcher.cjs，跳过自动重连（可通过 --entry 指定）。");
+            }
+          }
+        }
 
         // Read-only enrichment: runtime snapshot, daemon status, plugin health, router loopback check.
         const runtime = readRuntimeSnapshot(report);
@@ -519,6 +591,7 @@ export async function runCli(
 
         const enriched = {
           ...report,
+          ...(fixMode ? { readOnly: false, fixedActions } : {}),
           securityProfile,
           preloadBundleBytes,
           settingsUiLazy,
@@ -541,6 +614,14 @@ export async function runCli(
           warnings: extraWarnings,
         };
 
+        const strictFailed =
+          strictMode &&
+          (!report.ok ||
+            !report.qqInstallDir ||
+            report.launcherStatus.state !== "active" ||
+            Boolean(runtime.stale) ||
+            invalidPlugins.length > 0);
+
         if (flags.get("json")) {
           io.stdout(JSON.stringify(enriched, null, 2));
         } else {
@@ -559,6 +640,17 @@ export async function runCli(
                 : ""),
             `Router Probe : ${routerProbe.configured ? `${routerProbe.url} (${routerProbe.reachable ? `HTTP ${routerProbe.statusCode} in ${routerProbe.latencyMs}ms` : `unreachable: ${routerProbe.error ?? "error"}`}, token: ${routerProbe.hasToken ? "redacted" : "none"})` : "disabled"}`,
           ];
+          if (fixMode) {
+            lines.push("");
+            lines.push("修复操作 (--fix):");
+            if (fixedActions.length === 0) {
+              lines.push("  - 无需修复（目录与启动器状态正常）");
+            } else {
+              for (const action of fixedActions) {
+                lines.push(`  - ${action}`);
+              }
+            }
+          }
           if (extraWarnings.length > 0) {
             lines.push("");
             lines.push("Warnings:");
@@ -568,7 +660,7 @@ export async function runCli(
           }
           io.stdout(lines.join("\n"));
         }
-        return report.ok ? 0 : 1;
+        return report.ok && !strictFailed ? 0 : 1;
       }
 
       case "status": {
@@ -835,6 +927,9 @@ export async function runCli(
           if (res.permissionReminder) {
             io.stderr(res.permissionReminder);
           }
+          if (res.replacesHint) {
+            io.stderr(res.replacesHint);
+          }
           if (flags.get("json")) {
             io.stdout(JSON.stringify(res, null, 2));
           } else {
@@ -970,10 +1065,10 @@ export async function runCli(
             ? (flags.get("app-dir") as string)
             : positionals[0];
         if (!appDir) {
-          io.stderr("Usage: y7nt unlink --app-dir <resources/app>");
+          io.stderr("Usage: y7nt unlink --app-dir <QQNT根目录或resources/app> [--force]");
           return 1;
         }
-        const res = unlinkLauncher(appDir);
+        const res = unlinkLauncher(appDir, { force: Boolean(flags.get("force")) });
         io.stdout(`[${res.action}] ${res.message}`);
         return 0;
       }

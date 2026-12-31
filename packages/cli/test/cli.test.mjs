@@ -70,11 +70,11 @@ describe("cli/init", () => {
       const uiManifest = JSON.parse(readFileSync(join(uiDir, "manifest.json"), "utf8"));
       assert.deepEqual(uiManifest.mode, ["gui"]);
 
-      // Version templates must track current 0.10.2 / TypeScript ^7.1.2 (not stale 0.1.0 / ^5.7.0)
-      assert.equal(botManifest.engines.y7nt, ">=0.10.2");
-      assert.equal(uiManifest.engines.y7nt, ">=0.10.2");
+      // Version templates must track current 1.0.0 / TypeScript ^7.1.2 (not stale 0.1.0 / ^5.7.0)
+      assert.equal(botManifest.engines.y7nt, ">=1.0.0");
+      assert.equal(uiManifest.engines.y7nt, ">=1.0.0");
       const botPkg = JSON.parse(readFileSync(join(botDir, "package.json"), "utf8"));
-      assert.equal(botPkg.devDependencies["@y7nt/sdk"], "^0.10.2");
+      assert.equal(botPkg.devDependencies["@y7nt/sdk"], "^1.0.0");
       assert.equal(botPkg.devDependencies.typescript, "^7.1.2");
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
@@ -94,6 +94,9 @@ describe("cli/link & unlink", () => {
       writeFileSync(launcherPath, originalContent, "utf8");
 
       const entryPath = join(tempDir, "y7nt-entry.js");
+      const entryPath2 = join(tempDir, "y7nt-entry-2.js");
+      writeFileSync(entryPath, "// dummy entry\n", "utf8");
+      writeFileSync(entryPath2, "// dummy entry 2\n", "utf8");
       const profilePath = join(tempDir, "profile");
 
       // Link
@@ -108,7 +111,7 @@ describe("cli/link & unlink", () => {
       assert.ok(newContent.includes("Y7NT_PROFILE"));
 
       // Re-link preserves original backup
-      linkLauncher(appDir, join(tempDir, "y7nt-entry-2.js"));
+      linkLauncher(appDir, entryPath2);
       assert.equal(readFileSync(`${launcherPath}${BACKUP_SUFFIX}`, "utf8"), originalContent);
 
       // Unlink restores original and removes backup
@@ -190,9 +193,11 @@ describe("cli/dispatcher", () => {
       const appDir = join(tempDir, "app");
       mkdirSync(join(appDir, "app_launcher"), { recursive: true });
       writeFileSync(join(appDir, "app_launcher", "index.js"), "module.exports = {};\n", "utf8");
+      const entryFile = join(tempDir, "entry.js");
+      writeFileSync(entryFile, "// dummy entry\n", "utf8");
 
       assert.equal(
-        await runCli(["link", "--app-dir", appDir, "--entry", join(tempDir, "entry.js")], io),
+        await runCli(["link", "--app-dir", appDir, "--entry", entryFile], io),
         0,
       );
       assert.equal(await runCli(["doctor", "--qq-dir", appDir], io), 0);
@@ -380,10 +385,10 @@ describe("cli/version-and-flags", () => {
     const io = { stdout: (l) => out.push(l), stderr: (l) => err.push(l) };
 
     assert.equal(await runCli(["--version"], io), 0);
-    assert.equal(out[0], "0.10.2");
+    assert.equal(out[0], "1.0.0");
     out.length = 0;
     assert.equal(await runCli(["-v"], io), 0);
-    assert.equal(out[0], "0.10.2");
+    assert.equal(out[0], "1.0.0");
 
     // Invalid boolean literal on a boolean flag returns exit 1 with clear error
     err.length = 0;
@@ -474,7 +479,7 @@ describe("cli/doctor-live-and-status", () => {
       const statusRaw = out.join("\n");
       assert.equal(statusRaw.includes(secretToken), false, "status JSON must NEVER leak routerToken");
       const statusJson = JSON.parse(statusRaw);
-      assert.equal(statusJson.y7ntVersion, "0.10.2");
+      assert.equal(statusJson.y7ntVersion, "1.0.0");
       assert.equal(statusJson.securityProfile, "bot");
       assert.equal(statusJson.plugins.total, 2);
       assert.equal(statusJson.router.reachable, true);

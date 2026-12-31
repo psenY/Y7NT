@@ -1,0 +1,532 @@
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import zlib from "node:zlib";
+import vm from "node:vm";
+import { createRequire } from "node:module";
+
+const require = createRequire(import.meta.url);
+const { serializeSettingsUiSource } = require("../dist/electron/index.cjs");
+
+function createDom({ hash = "#/setting", pathname = "/setting/settings/common" } = {}) {
+  const registry = new Map();
+  const observers = [];
+  const docListeners = new Map();
+  const calls = [];
+  const clipboard = [];
+  const openExternal = [];
+
+  class MockClassList {
+    constructor(el) { this._el = el; this._s = new Set(); }
+    _from(v) { this._s = new Set(String(v || "").split(/\s+/).filter(Boolean)); }
+    _to() { this._el._attrs.set("class", [...this._s].join(" ")); }
+    add(...ns) { for (const n of ns) if (n) this._s.add(n); this._to(); }
+    remove(...ns) { for (const n of ns) this._s.delete(n); this._to(); }
+    toggle(n, f) { const x = f === undefined ? !this._s.has(n) : Boolean(f); x ? this._s.add(n) : this._s.delete(n); this._to(); return x; }
+    contains(n) { return this._s.has(n); }
+  }
+
+  class MockTarget {
+    constructor() { this._l = new Map(); }
+    addEventListener(t, fn) { if (!this._l.has(t)) this._l.set(t, []); this._l.get(t).push(fn); }
+    removeEventListener(t, fn) { const a = this._l.get(t); if (a) this._l.set(t, a.filter((f) => f !== fn)); }
+    dispatchEvent(ev = {}) {
+      if (!ev.target) ev.target = this;
+      ev.currentTarget = this;
+      if (!ev.preventDefault) ev.preventDefault = () => {};
+      if (!ev.stopPropagation) ev.stopPropagation = () => {};
+      for (const fn of [...(this._l.get(ev.type) || [])]) fn.call(this, ev);
+      if (ev.bubbles && this.parentElement) this.parentElement.dispatchEvent(ev);
+      return true;
+    }
+    click() { this.dispatchEvent({ type: "click", bubbles: true, target: this }); }
+    focus() { document.activeElement = this; }
+  }
+
+  function matchSel(el, sel) {
+    if (!el || el.nodeType !== 1) return false;
+    const parts = sel.trim().split(/\s+/);
+    if (parts.length > 1) {
+      if (!matchSel(el, parts[parts.length - 1])) return false;
+      const rest = parts.slice(0, -1).join(" ");
+      let p = el.parentElement;
+      while (p) { if (matchSel(p, rest)) return true; p = p.parentElement; }
+      return false;
+    }
+    let s = parts[0];
+    const notM = s.indexOf(":not(");
+    if (notM >= 0 && s.endsWith(")")) {
+      if (matchSel(el, s.slice(notM + 5, -1))) return false;
+      s = s.slice(0, notM);
+    }
+    const attrs = [];
+    s = s.replace(/\[([^\]=]+)(?:="([^"]*)")?\]/g, (_, k, v) => { attrs.push([k, v]); return ""; });
+    const classes = [];
+    s = s.replace(/\.([a-zA-Z0-9_-]+)/g, (_, c) => { classes.push(c); return ""; });
+    const idM = s.match(/#([a-zA-Z0-9_-]+)/);
+    s = s.replace(/#[a-zA-Z0-9_-]+/g, "");
+    const tag = s.trim();
+    if (tag && el.tagName.toLowerCase() !== tag.toLowerCase()) return false;
+    if (idM && el.id !== idM[1]) return false;
+    for (const c of classes) if (!el.classList.contains(c)) return false;
+    for (const [k, v] of attrs) {
+      if (!el.hasAttribute(k)) return false;
+      if (v !== undefined && el.getAttribute(k) !== v) return false;
+    }
+    return true;
+  }
+
+  class MockEl extends MockTarget {
+    constructor(tag = "div") {
+      super();
+      this.nodeType = 1;
+      this.tagName = tag.toUpperCase();
+      this._attrs = new Map();
+      this.classList = new MockClassList(this);
+      this.children = [];
+      this.childNodes = [];
+      this.parentElement = null;
+      this.parentNode = null;
+      this.style = { setProperty() {}, getPropertyValue() { return ""; } };
+      this.shadowRoot = null;
+      this._tc = "";
+      this._ih = "";
+      this.isConnected = true;
+      this.value = "";
+      this.checked = false;
+      this.disabled = false;
+    }
+    get id() { return this.getAttribute("id") || ""; }
+    set id(v) { this.setAttribute("id", v); }
+    get className() { return this.getAttribute("class") || ""; }
+    set className(v) { this.setAttribute("class", v); this.classList._from(v); }
+    get textContent() {
+      return this.childNodes.length === 0 ? this._tc : this._tc + this.childNodes.map((c) => c.textContent || "").join("");
+    }
+    set textContent(v) { this._tc = v == null ? "" : String(v); this.children = []; this.childNodes = []; }
+    get innerHTML() { return this._ih; }
+    set innerHTML(v) {
+      this._ih = String(v || "");
+      this.children = [];
+      this.childNodes = [];
+      const re = /<(h1|h2|input|ul|div|button|span|slot|setting-item|svg)([^>]*)>/gi;
+      let m;
+      while ((m = re.exec(this._ih)) !== null) {
+        const ch = createEl(m[1]);
+        const cm = (m[2] || "").match(/class="([^"]+)"/);
+        if (cm) ch.className = cm[1];
+        this.appendChild(ch);
+      }
+    }
+    attachShadow() {
+      if (!this.shadowRoot) { this.shadowRoot = new MockEl("#shadow-root"); this.shadowRoot.adoptedStyleSheets = []; }
+      return this.shadowRoot;
+    }
+    setAttribute(k, v) {
+      const p = this._attrs.get(k);
+      this._attrs.set(k, String(v));
+      if (k === "class") this.classList._from(v);
+      if (this.attributeChangedCallback && p !== String(v)) this.attributeChangedCallback(k, p, String(v));
+    }
+    getAttribute(k) { return this._attrs.has(k) ? this._attrs.get(k) : null; }
+    hasAttribute(k) { return this._attrs.has(k); }
+    removeAttribute(k) {
+      const p = this._attrs.get(k);
+      this._attrs.delete(k);
+      if (k === "class") this.classList._from("");
+      if (this.attributeChangedCallback && p !== undefined) this.attributeChangedCallback(k, p, null);
+    }
+    toggleAttribute(k, f) { const n = f === undefined ? !this.hasAttribute(k) : Boolean(f); n ? this.setAttribute(k, "") : this.removeAttribute(k); return n; }
+    appendChild(c) { if (!c) return c; c.parentElement = this; c.parentNode = this; this.children.push(c); this.childNodes.push(c); if (c.connectedCallback) c.connectedCallback(); return c; }
+    remove() {
+      if (this.parentElement) {
+        this.parentElement.children = this.parentElement.children.filter((x) => x !== this);
+        this.parentElement.childNodes = this.parentElement.childNodes.filter((x) => x !== this);
+      }
+      if (this.disconnectedCallback) this.disconnectedCallback();
+    }
+    closest(s) { let c = this; while (c) { if (matchSel(c, s)) return c; c = c.parentElement; } return null; }
+    querySelector(s) { return this.querySelectorAll(s)[0] || null; }
+    querySelectorAll(s) {
+      const out = [];
+      const walk = (n) => {
+        for (const ch of n.children) {
+          for (const part of s.split(",")) if (matchSel(ch, part)) { out.push(ch); break; }
+          walk(ch);
+        }
+      };
+      walk(this);
+      return out;
+    }
+    cloneNode(deep) {
+      const cp = createEl(this.tagName.toLowerCase());
+      for (const [k, v] of this._attrs) cp.setAttribute(k, v);
+      cp._tc = this._tc;
+      if (deep) for (const ch of this.children) cp.appendChild(ch.cloneNode(true));
+      return cp;
+    }
+  }
+
+  function createEl(tag) {
+    const C = registry.get(tag.toLowerCase());
+    if (C) { const i = new C(); i.tagName = tag.toUpperCase(); return i; }
+    return new MockEl(tag);
+  }
+
+  class MockObs {
+    constructor(cb) { this.cb = cb; this.active = false; this.disconnected = false; observers.push(this); }
+    observe(t) { this.target = t; this.active = true; this.disconnected = false; }
+    disconnect() { this.active = false; this.disconnected = true; }
+    trigger() { if (this.active) this.cb([], this); }
+  }
+
+  const head = createEl("head");
+  const body = createEl("body");
+  const docEl = createEl("html");
+  docEl.appendChild(head);
+  docEl.appendChild(body);
+  const document = {
+    readyState: "complete",
+    documentElement: docEl,
+    head,
+    body,
+    activeElement: null,
+    createElement: createEl,
+    getElementById: (id) => docEl.querySelector(`#${id}`),
+    querySelector: (s) => docEl.querySelector(s),
+    querySelectorAll: (s) => docEl.querySelectorAll(s),
+    addEventListener: (t, fn) => { if (!docListeners.has(t)) docListeners.set(t, []); docListeners.get(t).push(fn); },
+    removeEventListener: (t, fn) => { const a = docListeners.get(t); if (a) docListeners.set(t, a.filter((f) => f !== fn)); },
+    dispatchKey: (ev) => { for (const fn of [...(docListeners.get("keydown") || [])]) fn(ev); },
+  };
+
+  let statePayload = {};
+  let marketHandler = async () => ({ ok: true, entries: [] });
+  let updatesPayload = { ok: true, updates: [] };
+  let marketSettings = { autoCheckUpdates: true, mirrorPreset: "direct", mirrorPrefix: "", autoFallbackMirror: true };
+
+  const sandbox = {
+    console, Symbol, Object, Array, Set, Map, Promise, Error, JSON, URL, Reflect, Proxy, Date, RegExp, Number, Math, String, Boolean, parseInt,
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    HTMLElement: MockEl,
+    CustomEvent: class { constructor(t, init = {}) { this.type = t; this.detail = init.detail; } },
+    MutationObserver: MockObs,
+    CSSStyleSheet: class { replaceSync(t) { this.cssText = t; } },
+    customElements: { define: (k, c) => registry.set(k, c), get: (k) => registry.get(k) },
+    location: { hash, pathname },
+    navigator: { clipboard: { writeText: async (t) => { clipboard.push(t); } } },
+    document,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    LiteLoader: { api: { openExternal: (u) => openExternal.push(u) } },
+    y7nt: {
+      invoke: async (ch, ...args) => {
+        calls.push({ ch, args });
+        if (ch === "y7nt:settings:setPluginConfig") return { ok: true };
+        if (ch === "y7nt:settings:disableConflicts") return { ok: true, disabled: ["old-plugin"], requiresRestart: true };
+        if (ch === "y7nt:market:list" || ch === "y7nt:market:refresh") return marketHandler(ch, args);
+        if (ch === "y7nt:market:getSettings") return { ok: true, settings: marketSettings };
+        if (ch === "y7nt:market:setSettings") { marketSettings = { ...marketSettings, ...(args[0] || {}) }; return { ok: true, settings: marketSettings }; }
+        if (ch === "y7nt:market:checkUpdates") return updatesPayload;
+        if (ch === "y7nt:market:install") return { ok: true, id: args[0], version: "0.2.0" };
+        return { ok: true };
+      },
+      settings: {
+        getState: async () => statePayload,
+        deletePlugin: async (slug, opts) => { calls.push({ ch: "deletePlugin", args: [slug, opts] }); return { ok: true }; },
+        togglePlugin: async (slug, en) => { calls.push({ ch: "togglePlugin", args: [slug, en] }); return { ok: true }; },
+        updateConfig: async () => ({ ok: true }),
+      },
+    },
+  };
+  sandbox.globalThis = sandbox;
+  sandbox.window = sandbox;
+
+  const mountDom = () => {
+    const tab = createEl("div"); tab.classList.add("setting-tab");
+    const nav = createEl("div"); nav.classList.add("nav-bar");
+    const item = createEl("div"); item.classList.add("nav-item");
+    item.appendChild(createEl("div")).className = "q-icon";
+    item.appendChild(createEl("div")).className = "name";
+    nav.appendChild(item); tab.appendChild(nav);
+    const main = createEl("div"); main.classList.add("setting-main");
+    main.appendChild(createEl("div")).className = "setting-title";
+    const content = createEl("div"); content.classList.add("setting-main__content");
+    content.appendChild(createEl("div")).className = "q-scroll-view";
+    main.appendChild(content);
+    body.appendChild(tab); body.appendChild(main);
+  };
+
+  return {
+    sandbox, document, observers, calls, clipboard, openExternal, mountDom,
+    setState: (s) => { statePayload = s; },
+    setMarketHandler: (fn) => { marketHandler = fn; },
+    setUpdates: (u) => { updatesPayload = u; },
+    getMarketSettings: () => marketSettings,
+    run: () => vm.runInNewContext(serializeSettingsUiSource(), sandbox),
+    flush: async () => { for (let i = 0; i < 6; i++) await new Promise((r) => setImmediate(r)); },
+  };
+}
+
+describe("w3-ui/security-copy-and-budget", () => {
+  it("reports exact bytes, parses as valid ES2020, and avoids forbidden APIs and Y7NT 官方", () => {
+    const src = serializeSettingsUiSource();
+    const raw = Buffer.byteLength(src, "utf8");
+    const gz = zlib.gzipSync(Buffer.from(src, "utf8")).length;
+    console.log(`[w3-ui] settings-ui size: ${raw} B raw (${(raw / 1024).toFixed(2)} KB) / ${gz} B gz (${(gz / 1024).toFixed(2)} KB)`);
+    assert.ok(raw < 140 * 1024, `Expected < 140 KB raw, got ${raw} B`);
+    assert.ok(gz < 42 * 1024, `Expected < 42 KB gz, got ${gz} B`);
+    assert.doesNotThrow(() => new Function(src));
+    assert.equal(/XMLHttpRequest/i.test(src), false);
+    assert.equal(/\.sendSync\s*\(/.test(src), false);
+    assert.equal(/\bsetInterval\s*\(/.test(src), false);
+    assert.equal(src.includes("Y7NT 官方"), false);
+    assert.equal(src.includes("Y7NT官方"), false);
+    assert.equal(src.includes("官方仓库插件"), true);
+    assert.equal(src.includes("同时清理插件数据与已授权权限"), true);
+    // Opaque select option & var(--dg) error color
+    assert.match(src, /\.y7nt-cfg-select option\{background:var\(--t-bg,#fff\)/);
+    assert.match(src, /\.y7nt-cfg-err\{color:var\(--dg\)/);
+  });
+});
+
+describe("w3-ui/features-and-a11y", () => {
+  it("renders vNext settingsPages safely, delete checkbox, pendingRestart, replaces/conflicts chips, and guarded batch disable", async () => {
+    const env = createDom();
+    env.setState({
+      y7ntVersion: "1.0.0",
+      mode: "gui",
+      securityProfile: "safe",
+      versions: { electron: "40.0.0", chrome: "132.0.0", node: "22.0.0" },
+      permissions: {
+        kernelGrantsActive: false,
+        grants: [
+          { id: "p-elev", name: "Elev", tier: "elevated", version: "1.0.0", granted: ["network:external"] },
+          { id: "p-kern", name: "Kern", tier: "kernel", version: "1.0.0", granted: ["native:read"] },
+        ],
+      },
+      conflicts: [{ vnextId: "vnext-a", vnextName: "VNext A", replacesSlug: "old-plugin", replacesName: "Old Plugin" }],
+      settingsPages: [
+        {
+          id: "ext-page",
+          pluginId: "vnext-a",
+          title: "扩展页面",
+          order: 1,
+          icon: "<script>alert(1)</script>",
+          pageUrl: "https://example.com/docs",
+          fields: [
+            { key: "token", label: "令牌", type: "string", minLength: 3, maxLength: 6, pattern: "^[a-z]+$", secret: true },
+          ],
+        },
+      ],
+      plugins: [
+        {
+          slug: "vnext-a",
+          name: "VNext A",
+          version: "1.0.0",
+          pluginFormat: "vnext",
+          permissionTier: "safe",
+          permissionStatus: "approved",
+          pendingRestart: true,
+          replaces: ["old-plugin"],
+          conflicts: ["old-plugin"],
+          configValues: { token: "abc" },
+        },
+        {
+          slug: "old-plugin",
+          name: "Old Plugin",
+          version: "0.1.0",
+          pluginFormat: "v4",
+          pendingDelete: false,
+        },
+      ],
+    });
+    env.mountDom();
+    env.run();
+    await env.flush();
+
+    // Y7NT info summaries & quick jump buttons
+    env.document.querySelector('[data-slug="y7nt"]').click();
+    await env.flush();
+    const infoText = env.document.querySelector(".y7nt_config_view").textContent;
+    assert.ok(infoText.includes("Tier 1 扩展 1 · Tier 2 内核 1"));
+    assert.ok(infoText.includes("1 个（VNext A）"));
+
+    // Navigate to 插件管理
+    env.document.querySelector('[data-slug="y7nt-plugins"]').click();
+    await env.flush();
+    const pv = env.document.querySelector(".y7nt_plugins_view");
+    assert.ok(pv.textContent.includes("待重启 1"));
+    assert.ok(pv.textContent.includes("替代: old-plugin"));
+    assert.ok(pv.textContent.includes("冲突: old-plugin"));
+
+    // Clickable 待重启 chip filters
+    const pendingChip = pv.querySelector(".y7nt-stat-btn");
+    pendingChip.click();
+    assert.equal(pv.querySelectorAll(".y7nt-plugin-card").length, 1);
+    pendingChip.click();
+    assert.equal(pv.querySelectorAll(".y7nt-plugin-card").length, 2);
+
+    // Double-click guarded 一键停用旧插件
+    const conflictBtn = pv.querySelector('[data-banner="conflicts"] button');
+    conflictBtn.click();
+    conflictBtn.click();
+    await env.flush();
+    const dcCalls = env.calls.filter((c) => c.ch === "y7nt:settings:disableConflicts");
+    assert.equal(dcCalls.length, 1);
+
+    // vNext settingsPages renders safely without raw HTML icon injection + validates minLength/pattern + secret toggle
+    const pageCard = pv.querySelector('[data-settings-page="ext-page"]');
+    assert.ok(pageCard);
+    assert.equal(pageCard.innerHTML.includes("<script>"), false);
+    pageCard.querySelector(".y7nt-page-head").click();
+    const openPageCard = pv.querySelector('[data-settings-page="ext-page"]');
+    const cfgInp = openPageCard.querySelector('input[data-cfg-key="token"]');
+    assert.ok(cfgInp);
+    assert.equal(cfgInp.getAttribute("aria-label"), "令牌");
+    cfgInp.value = "12";
+    cfgInp.dispatchEvent({ type: "change", target: cfgInp });
+    assert.equal(env.calls.some((c) => c.ch === "y7nt:settings:setPluginConfig"), false);
+    cfgInp.value = "abcd";
+    cfgInp.dispatchEvent({ type: "change", target: cfgInp });
+    await env.flush();
+    assert.equal(env.calls.some((c) => c.ch === "y7nt:settings:setPluginConfig" && c.args[2] === "abcd"), true);
+    const eyeBtn = [...openPageCard.querySelectorAll(".y7nt-cfg-secret button")][0];
+    assert.ok(eyeBtn);
+    eyeBtn.click();
+    assert.equal(cfgInp.type, "text");
+
+    // Delete modal uses accessible checkbox and passes { deleteData, revokePermissions }
+    const card = pv.querySelector('.y7nt-plugin-card[data-slug="vnext-a"]');
+    const delBtn = [...card.querySelectorAll("button")].find((b) => b.textContent.includes("删除"));
+    delBtn.click();
+    const delModal = pv.querySelector("setting-modal");
+    const cb = delModal.querySelector('input[type="checkbox"]');
+    assert.ok(cb);
+    cb.checked = true;
+    cb.dispatchEvent({ type: "change", target: cb });
+    const confirmDel = [...delModal.querySelectorAll("button")].find((b) => b.textContent.includes("确认删除"));
+    confirmDel.click();
+    await env.flush();
+    const delCall = env.calls.find((c) => c.ch === "deletePlugin");
+    assert.deepEqual(JSON.parse(JSON.stringify(delCall.args)), ["vnext-a", { deleteData: true, revokePermissions: true }]);
+
+    // Diagnostics export includes pluginFormat, permissionTier, pendingRestart
+    env.document.querySelector('[data-slug="y7nt"]').click();
+    const diagBtn = [...env.document.querySelectorAll(".y7nt_config_view button")].find((b) => b.textContent.includes("复制诊断信息"));
+    diagBtn.click();
+    await env.flush();
+    const diag = JSON.parse(env.clipboard[0]);
+    assert.equal(diag.plugins[0].pluginFormat, "vnext");
+    assert.equal(diag.plugins[0].permissionTier, "safe");
+    assert.equal(typeof diag.plugins[0].pendingRestart, "boolean");
+
+    // SettingSwitch a11y + keyboard toggle
+    const sw = env.document.querySelector("setting-switch");
+    assert.equal(sw.getAttribute("role"), "switch");
+    assert.equal(sw.getAttribute("tabindex"), "0");
+    const before = sw.getAttribute("aria-checked");
+    sw.dispatchEvent({ type: "keydown", key: " " });
+    assert.notEqual(sw.getAttribute("aria-checked"), before);
+
+    // Permission modal MutationObserver disconnects on teardown
+    const permModal = env.document.querySelector('setting-modal[data-modal="permissions"]');
+    assert.ok(permModal._y7ntCloseObs);
+    permModal.remove();
+    assert.equal(permModal._y7ntCloseObs, null);
+  });
+
+  it("handles store offline recovery, detail modal, batch update, community-v4 warning, search clear, and pendingDelete state", async () => {
+    const env = createDom();
+    let failMode = false;
+    const entries = [
+      { id: "off-a", name: "Official A", version: "0.2.0", source: "official", description: "Desc A", license: "MIT", repo: "org/off-a", sha256: "abc123", replaces: ["legacy-a"], permissions: ["fs:plugin-data"] },
+      { id: "del-p", name: "Deleted P", version: "1.0.0", source: "official" },
+      { id: "comm-b", name: "Community B", version: "1.0.0", source: "community-v4", archived: true, description: "Comm" },
+    ];
+    env.setState({
+      y7ntVersion: "1.0.0",
+      mode: "gui",
+      securityProfile: "safe",
+      versions: { electron: "40", chrome: "132", node: "22" },
+      plugins: [{ slug: "del-p", name: "Deleted P", version: "1.0.0", pendingDelete: true, pendingRestart: true }],
+    });
+    env.setMarketHandler(async () => {
+      if (failMode) return { ok: false, error: "network-timeout" };
+      return { ok: true, entries, offlineFallback: true, checkedAt: 1735646400000, usedMirror: "direct" };
+    });
+    env.setUpdates({ ok: true, updates: [{ id: "off-a", name: "Official A", latestVersion: "0.2.0" }] });
+    env.mountDom();
+    env.run();
+    await env.flush();
+
+    // Click 插件商店 tab
+    env.document.querySelector('[data-slug="y7nt-market"]').click();
+    await env.flush();
+    const mv = env.document.querySelector(".y7nt_market_view");
+    assert.ok(mv, "market view must mount on click");
+
+    // a11y attributes on market controls
+    assert.equal(mv.querySelector('[data-market-preset="1"]').getAttribute("aria-label"), "GitHub 访问方式");
+    assert.equal(mv.querySelector('[data-market-mirror="1"]').getAttribute("aria-label"), "自定义镜像前缀");
+    assert.equal(mv.querySelector('[data-source="official"]').getAttribute("aria-pressed"), "true");
+    assert.equal(mv.querySelector('[data-category="all"]').getAttribute("aria-pressed"), "true");
+
+    // pendingDelete checked before pendingRestart -> disabled 待删除
+    const delBtn = mv.querySelector('[data-market-id="del-p"] button');
+    assert.equal(delBtn.getAttribute("data-market-state"), "pending-delete");
+    assert.equal(delBtn.disabled, true);
+    assert.equal(delBtn.textContent, "待删除");
+
+    // Offline warning banner + switch mirror & retry preserves entries on failure
+    assert.equal(mv.querySelector('[data-banner="market-offline"]').classList.contains("is-visible"), true);
+    failMode = true;
+    const refreshBtn = [...mv.querySelectorAll("button")].find((b) => b.textContent.includes("刷新列表"));
+    refreshBtn.click();
+    await env.flush();
+    assert.ok(mv.querySelectorAll(".y7nt-plugin-card").length > 0, "entries must be preserved on refresh failure");
+    failMode = false;
+    mv.querySelector('[data-banner="market-offline"] button').click();
+    await env.flush();
+    assert.equal(env.getMarketSettings().mirrorPreset, "gh-proxy");
+
+    // Batch update button copy & execution
+    const updBanner = mv.querySelector('[data-banner="market-updates"]');
+    assert.ok(updBanner.textContent.includes("官方仓库插件"));
+    assert.ok(updBanner.textContent.includes("全部更新 (1)"));
+    updBanner.querySelector("button").click();
+    await env.flush();
+    assert.equal(env.calls.some((c) => c.ch === "y7nt:market:install" && c.args[0] === "off-a"), true);
+
+    // Search clear button
+    const sInp = mv.querySelector('input[type="search"]');
+    const sClr = mv.querySelector(".y7nt-search-clear");
+    sInp.value = "off-a";
+    sInp.dispatchEvent({ type: "input", target: sInp });
+    assert.equal(sClr.classList.contains("is-visible"), true);
+    sClr.click();
+    assert.equal(sInp.value, "");
+    assert.equal(sClr.classList.contains("is-visible"), false);
+
+    // Detail modal
+    mv.querySelector('[data-market-detail="off-a"]').click();
+    const dModal = mv.querySelector('setting-modal[data-modal="market-detail"]');
+    assert.equal(dModal.getActive(), true);
+    assert.ok(dModal.textContent.includes("MIT"));
+    assert.ok(dModal.textContent.includes("abc123"));
+    assert.ok(dModal.textContent.includes("legacy-a"));
+    dModal.setActive(false);
+
+    // Community-v4 / archived confirm modal (zero green 安全 badge)
+    mv.querySelector('[data-source="community-v4"]').click();
+    assert.equal(mv.querySelectorAll(".y7nt-badge-ok").length, 0);
+    mv.querySelector('[data-market-id="comm-b"] button').click();
+    const wModal = mv.querySelector('setting-modal[data-modal="market-confirm"]');
+    assert.equal(wModal.getActive(), true);
+    assert.ok(wModal.textContent.includes("LLQQNT"));
+    assert.ok(wModal.textContent.includes("归档"));
+    // Cancel does not install
+    [...wModal.querySelectorAll("button")].find((b) => b.textContent.includes("取消")).click();
+    assert.equal(env.calls.some((c) => c.ch === "y7nt:market:install" && c.args[0] === "comm-b"), false);
+  });
+});

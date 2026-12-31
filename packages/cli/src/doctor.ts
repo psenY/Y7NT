@@ -9,8 +9,10 @@
  * - `QQEX.exe` process isolation policy note
  */
 
+import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { homedir } from "node:os";
+import { dirname, join, posix, resolve, win32 } from "node:path";
 import {
   AppLauncherBootstrapAdapter,
   readVersionsConfig,
@@ -21,6 +23,8 @@ import {
 } from "@y7nt/core/boot";
 import { BACKUP_SUFFIX } from "./link";
 import { resolveProfileConfigFile, resolveProfileLogFile } from "./paths";
+
+export type WindowsRegistryReader = (key: string) => string[];
 
 export interface DoctorOptions {
   /** Optional explicit QQNT install root or `versions/<ver>/resources/app` dir. */
@@ -33,6 +37,15 @@ export interface DoctorOptions {
   nodeVersion?: string;
   /** Optional platform override (for testing). */
   platform?: NodeJS.Platform;
+  /** Optional read-only Windows registry reader override (for testing). */
+  registryReader?: WindowsRegistryReader;
+}
+
+export interface DetectedQqInstall {
+  qqInstallDir?: string;
+  versionsConfigPath?: string;
+  versionsConfig?: VersionsConfigSnapshot;
+  versionAppDir?: string;
 }
 
 export interface DoctorReport {
@@ -60,31 +73,144 @@ export interface DoctorReport {
   warnings: string[];
 }
 
-function getDefaultQqCandidates(platform: NodeJS.Platform): string[] {
-  if (platform === "win32") {
-    return [
-      "C:\\Program Files\\Tencent\\QQNT",
-      "C:\\Program Files (x86)\\Tencent\\QQNT",
-    ];
+const WINDOWS_QQ_REGISTRY_KEYS = [
+  "HKLM\\SOFTWARE\\Tencent\\QQNT",
+  "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\QQ",
+  "HKLM\\SOFTWARE\\WOW6432Node\\Tencent\\QQNT",
+  "HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\QQ",
+];
+
+function stripQuotes(value: string): string {
+  const trimmed = value.trim();
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'"))
+  ) {
+    return trimmed.slice(1, -1).trim();
   }
-  if (platform === "darwin") {
-    return ["/Applications/QQ.app/Contents/Resources/app"];
-  }
-  return ["/opt/QQ", "/opt/QQ/resources/app"];
+  return trimmed;
 }
 
-function detectQqInstall(
+function parseWindowsRegistryPaths(output: string): string[] {
+  const results: string[] = [];
+  for (const rawLine of output.split(/\r?\n/)) {
+    const match = /^\s*(InstallPath|InstallLocation|DisplayIcon)\s+REG_(?:EXPAND_)?SZ\s+(.+)$/i.exec(
+      rawLine,
+    );
+    if (!match) continue;
+    const valueName = (match[1] ?? "").toLowerCase();
+    let candidate = stripQuotes(match[2] ?? "");
+    if (!candidate) continue;
+    if (valueName === "displayicon") {
+      // DisplayIcon often has ",0" suffix pointing at QQ.exe
+      candidate = candidate.replace(/,-?\d+$/, "").trim();
+      candidate = stripQuotes(candidate);
+      if (/\.exe$/i.test(candidate)) {
+        candidate = dirname(candidate);
+      }
+    }
+    if (candidate) {
+      results.push(candidate);
+    }
+  }
+  return results;
+}
+
+function defaultWindowsRegistryReader(key: string): string[] {
+  try {
+    const res = spawnSync("reg", ["query", key], {
+      encoding: "utf8",
+      windowsHide: true,
+      timeout: 3_000,
+    });
+    if (res.status !== 0 || !res.stdout) return [];
+    return parseWindowsRegistryPaths(res.stdout);
+  } catch {
+    return [];
+  }
+}
+
+function dedupePaths(paths: readonly string[], platform: NodeJS.Platform): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of paths) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const key = platform === "win32" ? trimmed.toLowerCase() : trimmed;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+export function getDefaultQqCandidates(
+  platform: NodeJS.Platform,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+  registryReader?: WindowsRegistryReader,
+): string[] {
+  if (platform === "win32") {
+    const candidates: string[] = [];
+    const reader =
+      registryReader ?? (process.platform === "win32" ? defaultWindowsRegistryReader : undefined);
+    if (reader) {
+      for (const key of WINDOWS_QQ_REGISTRY_KEYS) {
+        try {
+          candidates.push(...reader(key));
+        } catch {
+          // Read-only lookup: ignore inaccessible keys
+        }
+      }
+    }
+    const localAppData = env.LOCALAPPDATA?.trim();
+    if (localAppData) {
+      candidates.push(win32.join(localAppData, "Tencent", "QQNT"));
+      candidates.push(win32.join(localAppData, "Programs", "QQNT"));
+    }
+    const programFiles = env.ProgramFiles?.trim();
+    if (programFiles) {
+      candidates.push(win32.join(programFiles, "Tencent", "QQNT"));
+    }
+    const programFilesX86 = env["ProgramFiles(x86)"]?.trim();
+    if (programFilesX86) {
+      candidates.push(win32.join(programFilesX86, "Tencent", "QQNT"));
+    }
+    candidates.push("C:\\Program Files\\Tencent\\QQNT");
+    candidates.push("C:\\Program Files (x86)\\Tencent\\QQNT");
+    return dedupePaths(candidates, platform);
+  }
+  const home = (env.HOME?.trim() || homedir()).replace(/\\/g, "/");
+  if (platform === "darwin") {
+    return dedupePaths(
+      [
+        "/Applications/QQ.app/Contents/Resources/app",
+        posix.join(home, "Applications", "QQ.app", "Contents", "Resources", "app"),
+      ],
+      platform,
+    );
+  }
+  return dedupePaths(
+    [
+      "/opt/QQ",
+      "/opt/QQ/resources/app",
+      "/usr/share/qq",
+      "/usr/share/qq/resources/app",
+      "/var/lib/flatpak/app/com.qq.QQ/current/active/files/extra/QQ",
+      posix.join(home, ".local", "share", "flatpak", "app", "com.qq.QQ", "current", "active", "files", "extra", "QQ"),
+    ],
+    platform,
+  );
+}
+
+export function detectQqInstall(
   explicitDir: string | undefined,
   platform: NodeJS.Platform,
-): {
-  qqInstallDir?: string;
-  versionsConfigPath?: string;
-  versionsConfig?: VersionsConfigSnapshot;
-  versionAppDir?: string;
-} {
+  env: Readonly<Record<string, string | undefined>> = process.env,
+  registryReader?: WindowsRegistryReader,
+): DetectedQqInstall {
   const candidates = explicitDir
     ? [resolve(explicitDir)]
-    : getDefaultQqCandidates(platform);
+    : getDefaultQqCandidates(platform, env, registryReader);
 
   for (const dir of candidates) {
     if (!existsSync(dir)) continue;
@@ -156,7 +282,12 @@ export function runDoctor(options: DoctorOptions = {}): DoctorReport {
     );
   }
 
-  const detected = detectQqInstall(options.qqDir, platform);
+  const detected = detectQqInstall(
+    options.qqDir,
+    platform,
+    env,
+    options.registryReader,
+  );
   if (!detected.qqInstallDir) {
     warnings.push("QQNT installation directory not found; pass --qq-dir <path> to inspect.");
   }

@@ -6,6 +6,7 @@
  * and safe pure-Node ZIP installer.
  */
 
+import { resolve } from "node:path";
 import type { ManifestVNext, PluginContext } from "@y7nt/sdk";
 import {
   DEFAULT_DOWNLOAD_TIMEOUT_MS,
@@ -21,6 +22,7 @@ import {
   extractZipSafely,
   installPluginPackage,
   isValidPluginId,
+  validateStagedManifest,
   verifySha256,
   type DownloadZipOptions,
   type ExtractZipOptions,
@@ -33,6 +35,7 @@ import {
   DEFAULT_FETCH_TIMEOUT_MS,
   DEFAULT_OFFICIAL_REGISTRY_URL,
   HttpStatusError,
+  MarketError,
   MARKET_CACHE_FILENAME,
   MAX_REGISTRY_JSON_BYTES,
   MAX_REGISTRY_REDIRECTS,
@@ -42,6 +45,7 @@ import {
   atomicWriteJson,
   buildMirrorCandidates,
   checkReplacesConflicts,
+  classifyMarketErrorCode,
   detectMirrorPreset,
   fetchDualRegistry,
   fetchRegistrySource,
@@ -99,7 +103,9 @@ export {
   MARKET_CACHE_FILENAME,
   MIRROR_PRESETS,
   MIRROR_PRESET_ORDER,
+  MarketError,
   HttpStatusError,
+  classifyMarketErrorCode,
   resolveMirrorPrefix,
   detectMirrorPreset,
   buildMirrorCandidates,
@@ -140,6 +146,7 @@ export {
   verifySha256,
   downloadZipBuffer,
   extractZipSafely,
+  validateStagedManifest,
   installPluginPackage,
 };
 
@@ -195,6 +202,7 @@ export interface MarketService {
   ): Promise<MarketInstallResult>;
   checkUpdates(options?: CheckUpdatesOptions): Promise<MarketCheckUpdatesResult>;
   scheduleDailyCheck(options?: ScheduleDailyCheckOptions): () => void;
+  dispose(): void;
   getSettings(): MarketSettings;
   setSettings(patch: Partial<MarketSettings>): MarketSettings;
   getCachedUpdates(): MarketUpdateInfo[];
@@ -217,6 +225,30 @@ export function createMarketService(options: MarketServiceOptions): MarketServic
     now: options.now,
     fetchImpl: options.fetchImpl,
   });
+
+  const activeDailyCheckDisposers = new Set<() => void>();
+  let disposed = false;
+
+  function scheduleDailyCheck(opts?: ScheduleDailyCheckOptions): () => void {
+    if (disposed) {
+      return () => {};
+    }
+    const stop = updater.scheduleDailyCheck(opts);
+    const wrapped = (): void => {
+      activeDailyCheckDisposers.delete(wrapped);
+      stop();
+    };
+    activeDailyCheckDisposers.add(wrapped);
+    return wrapped;
+  }
+
+  function dispose(): void {
+    disposed = true;
+    for (const stop of [...activeDailyCheckDisposers]) {
+      stop();
+    }
+    activeDailyCheckDisposers.clear();
+  }
 
   async function list(filter?: MarketListFilter): Promise<DualRegistryResult> {
     const settings = updater.getSettings();
@@ -417,7 +449,8 @@ export function createMarketService(options: MarketServiceOptions): MarketServic
     install,
     installById,
     checkUpdates: (opts) => updater.checkUpdates(opts),
-    scheduleDailyCheck: (opts) => updater.scheduleDailyCheck(opts),
+    scheduleDailyCheck,
+    dispose,
     getSettings: () => updater.getSettings(),
     setSettings: (patch) => updater.setSettings(patch),
     getCachedUpdates: () => updater.getCachedUpdates(),
@@ -429,7 +462,7 @@ export const manifest: ManifestVNext = {
   manifestVersion: 2,
   id: "y7nt.plugin-market",
   name: "Y7NT Plugin Market",
-  version: "0.10.2",
+  version: "1.0.0",
   description:
     "Dual-source plugin market with ETag caching, mirror proxy support, daily official update checks, and safe ZIP installation.",
   license: "MIT",
@@ -473,8 +506,16 @@ export const manifest: ManifestVNext = {
   },
 };
 
-export function activate(ctx: PluginContext<Partial<MarketSettings>>): void {
-  const profileDir = ctx.paths.dataDir;
+export interface ActivateOptions {
+  profileDir?: string;
+}
+
+export function activate(
+  ctx: PluginContext<Partial<MarketSettings>>,
+  options?: ActivateOptions,
+): void {
+  const profileDir =
+    options?.profileDir ?? resolve(ctx.paths.pluginDir, "..", "..");
   const service = createMarketService({ profileDir });
 
   const cfg = ctx.config.get();
@@ -506,6 +547,7 @@ export function activate(ctx: PluginContext<Partial<MarketSettings>>): void {
 
   ctx.effect(() => {
     stopDailyCheck();
+    service.dispose();
     offConfigChange();
     unregisterService();
   });

@@ -968,7 +968,7 @@ describe("launcher/settings-ipc-and-bundle", () => {
       const state = await getState({});
       const stateJson = JSON.stringify(state);
       assert.equal(stateJson.includes(readyState.router.token), false, "getState must NEVER leak raw Bearer token");
-      assert.equal(state.y7ntVersion, "0.10.2");
+      assert.equal(state.y7ntVersion, "1.0.0");
       assert.equal(state.wrapperLoaded, false);
       assert.equal(state.engineAttached, false);
       assert.equal(state.sessionAttached, false);
@@ -1132,7 +1132,7 @@ describe("launcher/v02-truthful-flags-and-vue-gating", () => {
       const bundleCode = readFileSync(handle.bundlePath, "utf8");
       assert.ok(bundleCode.includes("__y7ntBootMeta"));
       assert.ok(bundleCode.includes('"installVueHelper":false'));
-      assert.ok(bundleCode.includes('"version":"0.10.2"'));
+      assert.ok(bundleCode.includes('"version":"1.0.0"'));
       assert.equal(bundleCode.includes("__y7ntVueMountRegistry"), false);
       assert.equal(bundleCode.includes("y7nt.vue.hook.installed"), false, "vueHookSource must be omitted when installVueHelper is false");
       const bundleWithoutVueBytes = Buffer.byteLength(bundleCode, "utf8");
@@ -1465,7 +1465,7 @@ describe("launcher/v06-safe-mode-and-perf", () => {
       // y7nt:settings:getState includes securityProfile, config, perf, and zero raw token
       const getState = mock.ipcHandlers.get("y7nt:settings:getState");
       const state = await getState({});
-      assert.equal(state.y7ntVersion, "0.10.2");
+      assert.equal(state.y7ntVersion, "1.0.0");
       assert.equal(state.securityProfile, "safe");
       assert.equal(state.hasRouterToken, false);
       assert.deepEqual(state.config, {
@@ -1565,7 +1565,7 @@ describe("launcher/v06-safe-mode-and-perf", () => {
 describe("launcher/preload-slimming", () => {
   it("slims 0-plugin and 7-plugin preload bundles with lossless hydration and $-prefix round-tripping", () => {
     const baseData = {
-      versions: { qqnt: "9.9.33-51728", liteloader: "4.0.0-y7nt-compat", y7nt: "0.10.2" },
+      versions: { qqnt: "9.9.33-51728", liteloader: "4.0.0-y7nt-compat", y7nt: "1.0.0" },
       os: { platform: "win32" },
       package: {
         liteloader: { name: "LiteLoaderQQNT", version: "4.0.0-y7nt-compat" },

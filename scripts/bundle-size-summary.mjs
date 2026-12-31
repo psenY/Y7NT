@@ -46,6 +46,7 @@ const distTargets = [
   "packages/cli/dist/index.cjs",
   "packages/daemon/dist/index.mjs",
   "packages/bot-milky/dist/index.mjs",
+  "packages/plugin-market/dist/index.mjs",
   "packages/compat-liteloader-v4/dist/index.mjs",
 ];
 

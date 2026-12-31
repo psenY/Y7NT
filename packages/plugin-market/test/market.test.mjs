@@ -20,6 +20,7 @@ import {
   DEFAULT_CACHE_TTL_MS,
   MAX_REDIRECTS,
   MIRROR_PRESETS,
+  MarketError,
   activate,
   applyMirrorPrefix,
   checkReplacesConflicts,
@@ -27,12 +28,16 @@ import {
   createMarketService,
   downloadZipBuffer,
   extractZipSafely,
+  fetchDualRegistry,
   fetchRegistrySource,
   installPluginPackage,
+  isValidPluginId,
   manifest,
+  normalizeRegistryEntry,
   parseRegistryPayload,
   resolveMirrorPrefix,
   validateHttpUrl,
+  validateStagedManifest,
 } from "../dist/index.mjs";
 
 const CRC32_TABLE = (() => {
@@ -154,7 +159,7 @@ describe("@y7nt/plugin-market", () => {
     goodZip = buildZip([
       {
         name: "pkg-v1/plugin/manifest.json",
-        data: JSON.stringify({ id: "sample.alpha", version: "1.0.0" }),
+        data: JSON.stringify({ manifestVersion: 2, id: "sample.alpha", version: "1.0.0" }),
         method: 8,
       },
       {
@@ -173,7 +178,7 @@ describe("@y7nt/plugin-market", () => {
     upgradedZip = buildZip([
       {
         name: "sample.alpha/manifest.json",
-        data: JSON.stringify({ id: "sample.alpha", version: "1.1.0" }),
+        data: JSON.stringify({ manifestVersion: 2, id: "sample.alpha", version: "1.1.0" }),
         method: 8,
       },
       {
@@ -1231,14 +1236,17 @@ describe("@y7nt/plugin-market", () => {
     }
   });
 
-  it("exports valid Manifest vNext and activates cleanly without forbidden APIs", () => {
+  it("exports valid Manifest vNext and activates cleanly using profile root without forbidden APIs", () => {
     assert.equal(manifest.manifestVersion, 2);
     assert.equal(manifest.id, "y7nt.plugin-market");
-    assert.equal(manifest.version, "0.10.2");
+    assert.equal(manifest.version, "1.0.0");
     assert.ok(manifest.services?.provides?.includes("y7nt.market"));
 
     const profileDir = makeTempProfile();
-    mkdirSync(profileDir, { recursive: true });
+    const pluginDir = join(profileDir, "plugins", manifest.id);
+    const dataDir = join(profileDir, "data", manifest.id);
+    mkdirSync(pluginDir, { recursive: true });
+    mkdirSync(dataDir, { recursive: true });
     const services = new Map();
     const effects = [];
 
@@ -1247,12 +1255,12 @@ describe("@y7nt/plugin-market", () => {
         manifest,
         mode: "headless",
         paths: {
-          pluginDir: profileDir,
-          dataDir: profileDir,
-          configDir: profileDir,
-          cacheDir: profileDir,
-          logsDir: profileDir,
-          accountsDir: profileDir,
+          pluginDir,
+          dataDir,
+          configDir: join(profileDir, "configs", manifest.id),
+          cacheDir: join(profileDir, "cache"),
+          logsDir: join(profileDir, "logs"),
+          accountsDir: join(profileDir, "accounts"),
         },
         logger: {
           debug() {},
@@ -1299,6 +1307,24 @@ describe("@y7nt/plugin-market", () => {
       });
 
       assert.equal(services.has("y7nt.market"), true);
+      const marketSvc = services.get("y7nt.market");
+      assert.equal(typeof marketSvc.dispose, "function");
+
+      // Settings must land at <profile>/configs/y7nt-market.json, NOT <profile>/data/y7nt.plugin-market/configs/
+      marketSvc.setSettings({ mirrorPreset: "ghfast" });
+      assert.equal(existsSync(join(profileDir, "configs", "y7nt-market.json")), true);
+      assert.equal(existsSync(join(dataDir, "configs", "y7nt-market.json")), false);
+
+      // dispose() is idempotent and cancels active daily check timers
+      marketSvc.setSettings({ autoCheckUpdates: true });
+      const stopExtra = marketSvc.scheduleDailyCheck({ initialDelayMs: 60_000 });
+      marketSvc.dispose();
+      marketSvc.dispose();
+      stopExtra();
+      // Subsequent schedules after dispose are no-ops
+      const stopAfterDispose = marketSvc.scheduleDailyCheck({ initialDelayMs: 0 });
+      stopAfterDispose();
+
       for (const fn of effects.reverse()) fn();
       assert.equal(services.has("y7nt.market"), false);
 
@@ -1317,6 +1343,369 @@ describe("@y7nt/plugin-market", () => {
         assert.equal(/@ts-ignore/.test(text), false, `${file} must not use @ts-ignore`);
         assert.equal(/(?::\s*any\b|\bas\s+any\b|<any>)/.test(text), false, `${file} must not use any`);
       }
+    } finally {
+      rmSync(profileDir, { recursive: true, force: true });
+    }
+  });
+
+  it("validates staged manifest.json before atomic swap and leaves existing plugin intact on ERR_INVALID_MANIFEST", async () => {
+    const profileDir = makeTempProfile();
+    try {
+      // Seed valid v1.0.0 plugin
+      const r1 = await installPluginPackage({
+        profileDir,
+        entry: {
+          source: "official",
+          id: "sample.alpha",
+          name: "Sample Alpha",
+          version: "1.0.0",
+          zipUrl: `${baseUrl}/zips/sample-alpha-1.0.0.zip`,
+          sha256: goodZipSha,
+        },
+      });
+      assert.equal(r1.ok, true);
+      assert.equal(r1.rolledBack, false);
+
+      const badCases = [
+        {
+          label: "missing manifest.json",
+          zip: buildZip([{ name: "index.js", data: "export default {};" }]),
+        },
+        {
+          label: "invalid JSON",
+          zip: buildZip([{ name: "manifest.json", data: "{not-json" }]),
+        },
+        {
+          label: "array JSON",
+          zip: buildZip([{ name: "manifest.json", data: "[]" }]),
+        },
+        {
+          label: "wrong manifestVersion",
+          zip: buildZip([{ name: "manifest.json", data: JSON.stringify({ manifestVersion: 1, id: "sample.alpha" }) }]),
+        },
+        {
+          label: "mismatched vNext id",
+          zip: buildZip([{ name: "manifest.json", data: JSON.stringify({ manifestVersion: 2, id: "other.plugin" }) }]),
+        },
+        {
+          label: "mismatched v4 slug",
+          zip: buildZip([{ name: "manifest.json", data: JSON.stringify({ manifest_version: 4, slug: "other-slug" }) }]),
+        },
+      ];
+
+      for (const bad of badCases) {
+        const sha = sha256Hex(bad.zip);
+        let caught;
+        try {
+          await installPluginPackage({
+            profileDir,
+            entry: {
+              source: "official",
+              id: "sample.alpha",
+              name: "Sample Alpha",
+              version: "2.0.0",
+              zipUrl: "https://github.com/psenY/Y7NT-Plugins/releases/download/v2/bad.zip",
+              sha256: sha,
+            },
+            fetchImpl: async () => new Response(bad.zip, { status: 200 }),
+          });
+        } catch (err) {
+          caught = err;
+        }
+        assert.ok(caught, `expected failure for ${bad.label}`);
+        assert.equal(caught.code, "ERR_INVALID_MANIFEST", `expected ERR_INVALID_MANIFEST for ${bad.label}`);
+        assert.ok(
+          readFileSync(join(r1.installDir, "index.js"), "utf8").includes("1.0.0"),
+          `existing plugin must stay untouched for ${bad.label}`,
+        );
+        assert.deepEqual(readdirSync(join(profileDir, "plugins")), ["sample.alpha"]);
+      }
+
+      // Case-insensitive vNext id match succeeds
+      const mixedCaseZip = buildZip([
+        {
+          name: "manifest.json",
+          data: JSON.stringify({ manifestVersion: 2, id: "Sample.Alpha", version: "1.2.0" }),
+        },
+        { name: "index.js", data: "export const v = '1.2.0';\n" },
+      ]);
+      const r2 = await installPluginPackage({
+        profileDir,
+        entry: {
+          source: "official",
+          id: "sample.alpha",
+          name: "Sample Alpha",
+          version: "1.2.0",
+          zipUrl: "https://github.com/psenY/Y7NT-Plugins/releases/download/v1.2/ok.zip",
+          sha256: sha256Hex(mixedCaseZip),
+        },
+        fetchImpl: async () => new Response(mixedCaseZip, { status: 200 }),
+      });
+      assert.equal(r2.ok, true);
+      assert.ok(readFileSync(join(r2.installDir, "index.js"), "utf8").includes("1.2.0"));
+
+      // onAfterSwap failure sets rolledBack: true and restores previous version
+      let swapErr;
+      try {
+        await installPluginPackage({
+          profileDir,
+          entry: {
+            source: "official",
+            id: "sample.alpha",
+            name: "Sample Alpha",
+            version: "1.1.0",
+            zipUrl: `${baseUrl}/zips/sample-alpha-1.1.0.zip`,
+            sha256: upgradedZipSha,
+          },
+          onAfterSwap: () => {
+            throw new Error("post-swap check failed");
+          },
+        });
+      } catch (err) {
+        swapErr = err;
+      }
+      assert.ok(swapErr);
+      assert.equal(swapErr.rolledBack, true);
+      assert.ok(readFileSync(join(r2.installDir, "index.js"), "utf8").includes("1.2.0"));
+
+      // Valid LLQQNT v4 manifest matching repo slug when source === "community-v4"
+      const v4Dir = join(profileDir, "v4-stage");
+      mkdirSync(v4Dir, { recursive: true });
+      writeFileSync(
+        join(v4Dir, "manifest.json"),
+        JSON.stringify({ manifest_version: 4, slug: "Cool-Plugin", name: "Cool" }),
+        "utf8",
+      );
+      assert.doesNotThrow(() =>
+        validateStagedManifest(v4Dir, {
+          source: "community-v4",
+          id: "someorg-cool-plugin",
+          name: "Cool Plugin",
+          version: "1.0.0",
+          repo: "SomeOrg/Cool-Plugin",
+        }),
+      );
+    } finally {
+      rmSync(profileDir, { recursive: true, force: true });
+    }
+  });
+
+  it("supports community-v4 main -> master 404 fallback without weakening SHA-256 fail-closed", async () => {
+    // No branch/zipUrl -> attaches master fallbackZipUrls
+    const implicitBranch = normalizeRegistryEntry(
+      { repo: "SomeOrg/LegacyRepo", name: "Legacy" },
+      "community-v4",
+    );
+    assert.ok(implicitBranch);
+    assert.equal(
+      implicitBranch.zipUrl,
+      "https://github.com/SomeOrg/LegacyRepo/archive/refs/heads/main.zip",
+    );
+    assert.deepEqual(implicitBranch.fallbackZipUrls, [
+      "https://github.com/SomeOrg/LegacyRepo/archive/refs/heads/master.zip",
+    ]);
+
+    // Explicit branch -> NO fallbackZipUrls
+    const explicitBranch = normalizeRegistryEntry(
+      { repo: "SomeOrg/CustomBranch", branch: "dev", name: "Custom" },
+      "community-v4",
+    );
+    assert.ok(explicitBranch);
+    assert.equal(explicitBranch.fallbackZipUrls, undefined);
+
+    // Explicit zipUrl -> NO fallbackZipUrls
+    const explicitZip = normalizeRegistryEntry(
+      {
+        repo: "SomeOrg/CustomZip",
+        zipUrl: "https://github.com/SomeOrg/CustomZip/releases/download/v1/pkg.zip",
+      },
+      "community-v4",
+    );
+    assert.ok(explicitZip);
+    assert.equal(explicitZip.fallbackZipUrls, undefined);
+
+    const profileDir = makeTempProfile();
+    try {
+      const masterZip = buildZip([
+        {
+          name: "LegacyRepo-master/manifest.json",
+          data: JSON.stringify({ manifest_version: 4, slug: "LegacyRepo", name: "Legacy" }),
+        },
+        { name: "LegacyRepo-master/main.js", data: "console.log('ok');\n" },
+      ]);
+
+      const requestedUrls = [];
+      const installed = await installPluginPackage({
+        profileDir,
+        entry: implicitBranch,
+        autoFallbackMirror: false,
+        fetchImpl: async (url) => {
+          requestedUrls.push(String(url));
+          if (String(url).endsWith("/main.zip")) {
+            return new Response("not found", { status: 404 });
+          }
+          if (String(url).endsWith("/master.zip")) {
+            return new Response(masterZip, { status: 200 });
+          }
+          return new Response("unexpected", { status: 500 });
+        },
+      });
+      assert.equal(installed.ok, true);
+      assert.deepEqual(requestedUrls, [
+        "https://github.com/SomeOrg/LegacyRepo/archive/refs/heads/main.zip",
+        "https://github.com/SomeOrg/LegacyRepo/archive/refs/heads/master.zip",
+      ]);
+      assert.ok(installed.attempts?.some((a) => a.status === 404 && a.errorCode === "ERR_HTTP_404"));
+
+      // SHA-256 mismatch on primary URL must NEVER fall back to master.zip
+      const shaUrls = [];
+      let shaErr;
+      try {
+        await installPluginPackage({
+          profileDir,
+          entry: {
+            ...implicitBranch,
+            id: "sha-fail-v4",
+            sha256: "a".repeat(64),
+          },
+          autoFallbackMirror: false,
+          fetchImpl: async (url) => {
+            shaUrls.push(String(url));
+            return new Response(masterZip, { status: 200 });
+          },
+        });
+      } catch (err) {
+        shaErr = err;
+      }
+      assert.ok(shaErr instanceof MarketError);
+      assert.equal(shaErr.code, "ERR_SHA256_MISMATCH");
+      assert.equal(shaUrls.length, 1);
+    } finally {
+      rmSync(profileDir, { recursive: true, force: true });
+    }
+  });
+
+  it("retries next mirror when proxy returns HTTP 200 HTML instead of ZIP magic bytes", async () => {
+    const profileDir = makeTempProfile();
+    try {
+      const seen = [];
+      const res = await installPluginPackage({
+        profileDir,
+        entry: {
+          source: "official",
+          id: "sample.alpha",
+          name: "Sample Alpha",
+          version: "1.0.0",
+          zipUrl: "https://github.com/psenY/Y7NT-Plugins/releases/download/v1/alpha.zip",
+          sha256: goodZipSha,
+        },
+        mirrorPrefix: "direct",
+        autoFallbackMirror: true,
+        fetchImpl: async (url) => {
+          seen.push(String(url));
+          if (String(url).startsWith("https://github.com/")) {
+            return new Response("<html><body>502 Proxy Error</body></html>", {
+              status: 200,
+              headers: { "Content-Type": "text/html" },
+            });
+          }
+          if (String(url).startsWith("https://gh-proxy.com/")) {
+            return new Response(goodZip, {
+              status: 200,
+              headers: { "Content-Type": "application/zip" },
+            });
+          }
+          return new Response("unexpected", { status: 500 });
+        },
+      });
+      assert.equal(res.ok, true);
+      assert.equal(res.usedMirror, "gh-proxy");
+      assert.equal(seen.length, 2);
+      assert.ok(res.attempts?.length >= 1);
+      assert.equal(res.attempts[0].status, 200);
+      assert.equal(res.attempts[0].errorCode, "ERR_NOT_ZIP");
+      assert.equal(typeof res.attempts[0].durationMs, "number");
+
+      // All mirrors returning HTML fails with ERR_NOT_ZIP
+      let allHtmlErr;
+      try {
+        await downloadZipBuffer("https://github.com/psenY/Y7NT-Plugins/releases/download/v1/alpha.zip", {
+          mirrorPrefix: "direct",
+          autoFallbackMirror: true,
+          fetchImpl: async () => new Response("<html>captive portal</html>", { status: 200 }),
+        });
+      } catch (err) {
+        allHtmlErr = err;
+      }
+      assert.ok(allHtmlErr instanceof MarketError);
+      assert.equal(allHtmlErr.code, "ERR_NOT_ZIP");
+      assert.equal(allHtmlErr.attempts?.length, 4);
+    } finally {
+      rmSync(profileDir, { recursive: true, force: true });
+    }
+  });
+
+  it("allows safe mixed-case plugin IDs while rejecting traversal and reserved names", () => {
+    assert.equal(isValidPluginId("My-V4-Plugin.1"), true);
+    assert.equal(isValidPluginId("sample.alpha"), true);
+    assert.equal(isValidPluginId("../escape"), false);
+    assert.equal(isValidPluginId("a/b"), false);
+    assert.equal(isValidPluginId("a\\b"), false);
+    assert.equal(isValidPluginId("bad\0id"), false);
+    assert.equal(isValidPluginId("__proto__"), false);
+    assert.equal(isValidPluginId("constructor"), false);
+    assert.equal(isValidPluginId("Constructor"), false);
+    assert.equal(isValidPluginId("prototype"), false);
+  });
+
+  it("populates structured errorCode/attempts and fixes fetchDualRegistry usedMirror when official fails", async () => {
+    const profileDir = makeTempProfile();
+    try {
+      const dual = await fetchDualRegistry({
+        profileDir,
+        settings: {
+          autoCheckUpdates: true,
+          mirrorPrefix: "direct",
+          autoFallbackMirror: true,
+          officialRegistryUrl: "https://raw.githubusercontent.com/psenY/Y7NT-Plugins/main/missing.json",
+          communityRegistryUrl: "https://raw.githubusercontent.com/LiteLoaderQQNT/LiteLoaderQQNT-Plugin-List/v4/plugins.json",
+        },
+        fetchImpl: async (url) => {
+          const s = String(url);
+          if (s.includes("Y7NT-Plugins")) {
+            return new Response("not found", { status: 404 });
+          }
+          if (s.startsWith("https://raw.githubusercontent.com/")) {
+            throw new TypeError("network reset");
+          }
+          if (s.startsWith("https://gh-proxy.com/")) {
+            return new Response("bad gateway", { status: 502 });
+          }
+          if (s.startsWith("https://ghfast.top/")) {
+            return new Response(
+              JSON.stringify([{ repo: "Org/Demo", name: "Demo" }]),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            );
+          }
+          return new Response("unexpected", { status: 500 });
+        },
+      });
+
+      assert.equal(dual.official.errorCode, "ERR_HTTP_404");
+      assert.equal(dual.official.attempts?.length, 1);
+      assert.equal(dual.official.attempts[0].status, 404);
+      assert.equal(dual.official.attempts[0].mirror, "direct");
+      assert.equal(typeof dual.official.attempts[0].durationMs, "number");
+
+      assert.equal(dual.community.errorCode, undefined);
+      assert.equal(dual.community.usedMirror, "ghfast");
+      assert.equal(dual.community.attempts?.length, 2);
+      assert.equal(dual.community.attempts[0].errorCode, "ERR_NETWORK");
+      assert.equal(dual.community.attempts[1].status, 502);
+
+      // Top-level usedMirror reflects the actual successful mirror (community's "ghfast"), NOT failed official's "direct"
+      assert.equal(dual.usedMirror, "ghfast");
+      assert.equal(dual.fallbackUsed, true);
     } finally {
       rmSync(profileDir, { recursive: true, force: true });
     }

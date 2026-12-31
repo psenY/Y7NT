@@ -8,6 +8,7 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
+  readFileSync,
   renameSync,
   rmSync,
   writeFileSync,
@@ -16,15 +17,23 @@ import { dirname, join, resolve, sep } from "node:path";
 import { inflateRawSync } from "node:zlib";
 import {
   HttpStatusError,
+  MarketError,
   applyMirrorPrefix,
   buildMirrorCandidates,
+  classifyMarketErrorCode,
   isFallbackEligibleError,
   isLoopbackHostname,
   validateHttpUrl,
 } from "./registry";
-import type { MarketInstallResult, MarketRegistryEntry } from "./types";
+import type {
+  MarketErrorCode,
+  MarketFetchAttempt,
+  MarketInstallResult,
+  MarketRegistryEntry,
+} from "./types";
 
-export const PLUGIN_ID_RE = /^[a-z0-9][a-z0-9._-]{0,127}$/;
+export const PLUGIN_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
+const UNSAFE_PLUGIN_IDS = new Set<string>(["__proto__", "constructor", "prototype"]);
 export const MAX_ZIP_BYTES = 64 * 1024 * 1024;
 export const MAX_ZIP_ENTRIES = 5000;
 export const MAX_UNCOMPRESSED_BYTES = 256 * 1024 * 1024;
@@ -67,12 +76,15 @@ function computeCrc32(buf: Buffer): number {
 }
 
 export function isValidPluginId(id: string): boolean {
-  return PLUGIN_ID_RE.test(id);
+  if (!PLUGIN_ID_RE.test(id)) return false;
+  if (UNSAFE_PLUGIN_IDS.has(id.toLowerCase())) return false;
+  return true;
 }
 
 export function assertValidPluginId(id: string): void {
   if (!isValidPluginId(id)) {
-    throw new Error(
+    throw new MarketError(
+      "ERR_INVALID_PLUGIN_ID",
       `Invalid plugin id "${id}" (must match ${PLUGIN_ID_RE.source}).`,
     );
   }
@@ -92,21 +104,56 @@ export function verifySha256(
 
   if (!trimmed) {
     if (requireHash) {
-      throw new Error("Missing required SHA-256 checksum for official plugin package.");
+      throw new MarketError(
+        "ERR_SHA256_MISSING",
+        "Missing required SHA-256 checksum for official plugin package.",
+      );
     }
     return actual;
   }
 
   if (!SHA256_HEX_RE.test(trimmed)) {
-    throw new Error(`Invalid SHA-256 checksum format: "${expectedSha256}".`);
+    throw new MarketError(
+      "ERR_SHA256_MISSING",
+      `Invalid SHA-256 checksum format: "${expectedSha256}".`,
+    );
   }
 
   const actualBuf = Buffer.from(actual, "hex");
   const expectedBuf = Buffer.from(trimmed, "hex");
   if (actualBuf.length !== expectedBuf.length || !timingSafeEqual(actualBuf, expectedBuf)) {
-    throw new Error(`SHA-256 mismatch: expected ${trimmed}, got ${actual}.`);
+    throw new MarketError(
+      "ERR_SHA256_MISMATCH",
+      `SHA-256 mismatch: expected ${trimmed}, got ${actual}.`,
+    );
   }
   return actual;
+}
+
+function hasZipMagicBytes(buffer: Buffer): boolean {
+  if (buffer.length < 4) return false;
+  return (
+    buffer[0] === 0x50 &&
+    buffer[1] === 0x4b &&
+    ((buffer[2] === 0x03 && buffer[3] === 0x04) ||
+      (buffer[2] === 0x05 && buffer[3] === 0x06) ||
+      (buffer[2] === 0x07 && buffer[3] === 0x08))
+  );
+}
+
+function attachAttempts(
+  err: unknown,
+  attempts: MarketFetchAttempt[],
+  fallbackCode?: MarketErrorCode,
+): MarketError {
+  if (err instanceof MarketError) {
+    err.attempts = attempts;
+    return err;
+  }
+  const message = err instanceof Error ? err.message : String(err);
+  return new MarketError(fallbackCode ?? classifyMarketErrorCode(err), message, {
+    attempts,
+  });
 }
 
 function isRedirectStatus(status: number): boolean {
@@ -161,7 +208,7 @@ async function downloadZipOnce(
     allowInsecureHttp: boolean;
     fetchImpl: typeof fetch;
   },
-): Promise<Buffer> {
+): Promise<{ buffer: Buffer; status: number }> {
   const rewritten = applyMirrorPrefix(rawUrl, mirrorPrefix);
   let currentUrl = validateHttpUrl(rewritten, options.allowInsecureHttp).toString();
   let redirects = 0;
@@ -214,7 +261,7 @@ async function downloadZipOnce(
           `Archive exceeds maximum allowed size (${ab.byteLength} > ${options.maxBytes} bytes).`,
         );
       }
-      return Buffer.from(ab);
+      return { buffer: Buffer.from(ab), status: res.status };
     }
 
     const reader = res.body.getReader();
@@ -238,14 +285,14 @@ async function downloadZipOnce(
       reader.releaseLock();
     }
 
-    return Buffer.concat(chunks, total);
+    return { buffer: Buffer.concat(chunks, total), status: res.status };
   }
 }
 
 async function downloadZipWithFallback(
   rawUrl: string,
   options?: DownloadZipOptions,
-): Promise<{ buffer: Buffer; usedMirror: string }> {
+): Promise<{ buffer: Buffer; usedMirror: string; attempts: MarketFetchAttempt[] }> {
   const maxBytes = options?.maxBytes ?? MAX_ZIP_BYTES;
   const maxRedirects = options?.maxRedirects ?? MAX_REDIRECTS;
   const timeoutMs = options?.timeoutMs ?? DEFAULT_DOWNLOAD_TIMEOUT_MS;
@@ -265,25 +312,60 @@ async function downloadZipWithFallback(
       ? [primary]
       : candidates;
 
+  const attempts: MarketFetchAttempt[] = [];
   let lastErr: unknown;
   for (const candidate of effectiveCandidates) {
+    const attemptUrl = applyMirrorPrefix(rawUrl, candidate.prefix);
+    const startMs = Date.now();
     try {
-      const buffer = await downloadZipOnce(rawUrl, candidate.prefix, {
+      const { buffer, status } = await downloadZipOnce(rawUrl, candidate.prefix, {
         maxBytes,
         maxRedirects,
         timeoutMs,
         allowInsecureHttp,
         fetchImpl,
       });
-      return { buffer, usedMirror: candidate.label };
+      if (!hasZipMagicBytes(buffer)) {
+        const notZipErr = new MarketError(
+          "ERR_NOT_ZIP",
+          `Downloaded payload from ${attemptUrl} is not a valid ZIP archive (missing PK magic bytes).`,
+          { status },
+        );
+        attempts.push({
+          mirror: candidate.label,
+          url: attemptUrl,
+          status,
+          error: notZipErr.message,
+          errorCode: notZipErr.code,
+          durationMs: Math.max(0, Date.now() - startMs),
+        });
+        lastErr = notZipErr;
+        continue;
+      }
+      return { buffer, usedMirror: candidate.label, attempts };
     } catch (err) {
+      const durationMs = Math.max(0, Date.now() - startMs);
+      const status = err instanceof HttpStatusError ? err.status : undefined;
+      const errorCode = classifyMarketErrorCode(err);
+      const errorMsg = err instanceof Error ? err.message : String(err);
+      attempts.push({
+        mirror: candidate.label,
+        url: attemptUrl,
+        ...(status !== undefined ? { status } : {}),
+        error: errorMsg,
+        errorCode,
+        durationMs,
+      });
       lastErr = err;
       if (!isFallbackEligibleError(err)) {
-        throw err;
+        throw attachAttempts(err, attempts, errorCode);
       }
     }
   }
-  throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
+  throw attachAttempts(
+    lastErr instanceof Error ? lastErr : new Error(String(lastErr)),
+    attempts,
+  );
 }
 
 /**
@@ -624,10 +706,122 @@ export interface InstallPluginPackageOptions {
   onAfterSwap?: (installDir: string, entry: MarketRegistryEntry) => void | Promise<void>;
 }
 
+function normalizeCommunitySlug(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/^[^a-z0-9]+/, "")
+    .replace(/-+/g, "-");
+}
+
+function getAllowedV4Slugs(entry: MarketRegistryEntry): Set<string> {
+  const allowed = new Set<string>([entry.id.trim().toLowerCase()]);
+  if (entry.source === "community-v4" && entry.repo) {
+    const repo = entry.repo.trim();
+    const repoName = repo.includes("/") ? (repo.split("/").pop() ?? "").trim() : repo;
+    if (repoName) {
+      allowed.add(repoName.toLowerCase());
+      allowed.add(normalizeCommunitySlug(repoName));
+    }
+    allowed.add(normalizeCommunitySlug(repo));
+  }
+  return allowed;
+}
+
+/**
+ * Validates `manifest.json` inside a staged plugin directory before atomic swap.
+ * Accepts valid Y7NT vNext (`manifestVersion === 2`) or LiteLoaderQQNT v4
+ * (`manifest_version === 4`) manifests whose `id` / `slug` matches `entry`.
+ */
+export function validateStagedManifest(
+  stagingDir: string,
+  entry: MarketRegistryEntry,
+): void {
+  const manifestPath = join(stagingDir, "manifest.json");
+  if (!existsSync(manifestPath)) {
+    throw new MarketError(
+      "ERR_INVALID_MANIFEST",
+      `Plugin package "${entry.id}" is missing manifest.json at archive root.`,
+    );
+  }
+
+  let rawText: string;
+  try {
+    rawText = readFileSync(manifestPath, "utf8");
+  } catch (err) {
+    throw new MarketError(
+      "ERR_INVALID_MANIFEST",
+      `Failed to read manifest.json for "${entry.id}": ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch (err) {
+    throw new MarketError(
+      "ERR_INVALID_MANIFEST",
+      `Invalid JSON in manifest.json for "${entry.id}": ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new MarketError(
+      "ERR_INVALID_MANIFEST",
+      `Invalid manifest.json for "${entry.id}": expected a JSON object.`,
+    );
+  }
+
+  const obj = parsed as Record<string, unknown>;
+  const expectedId = entry.id.trim().toLowerCase();
+
+  if (obj.manifestVersion === 2) {
+    const manifestId = typeof obj.id === "string" ? obj.id.trim() : "";
+    if (!manifestId) {
+      throw new MarketError(
+        "ERR_INVALID_MANIFEST",
+        `Invalid vNext manifest.json for "${entry.id}": missing non-empty "id".`,
+      );
+    }
+    if (manifestId.toLowerCase() !== expectedId) {
+      throw new MarketError(
+        "ERR_INVALID_MANIFEST",
+        `Manifest id mismatch for "${entry.id}": found "${manifestId}".`,
+      );
+    }
+    return;
+  }
+
+  if (obj.manifest_version === 4) {
+    const slug = typeof obj.slug === "string" ? obj.slug.trim() : "";
+    if (!slug) {
+      throw new MarketError(
+        "ERR_INVALID_MANIFEST",
+        `Invalid v4 manifest.json for "${entry.id}": missing non-empty "slug".`,
+      );
+    }
+    const allowed = getAllowedV4Slugs(entry);
+    if (!allowed.has(slug.toLowerCase())) {
+      throw new MarketError(
+        "ERR_INVALID_MANIFEST",
+        `Manifest slug mismatch for "${entry.id}": found "${slug}".`,
+      );
+    }
+    return;
+  }
+
+  throw new MarketError(
+    "ERR_INVALID_MANIFEST",
+    `Unsupported or missing manifest version for "${entry.id}" (expected manifestVersion: 2 or manifest_version: 4).`,
+  );
+}
+
 /**
  * Downloads, verifies SHA-256 (fail-closed for official plugins, never falls
- * back to another mirror on checksum mismatch), safely extracts, and atomically
- * swaps a plugin package into `<profileDir>/plugins/<id>`.
+ * back to another mirror or URL on checksum mismatch), safely extracts,
+ * validates manifest.json, and atomically swaps a plugin package into
+ * `<profileDir>/plugins/<id>`.
  */
 export async function installPluginPackage(
   options: InstallPluginPackageOptions,
@@ -636,29 +830,82 @@ export async function installPluginPackage(
   assertValidPluginId(entry.id);
 
   if (!entry.zipUrl) {
-    throw new Error(`Plugin "${entry.id}" has no downloadable zipUrl.`);
+    throw new MarketError(
+      "ERR_INVALID_URL",
+      `Plugin "${entry.id}" has no downloadable zipUrl.`,
+    );
   }
 
   const requireSha256 = entry.source === "official";
   if (requireSha256 && (!entry.sha256 || !SHA256_HEX_RE.test(entry.sha256.trim().toLowerCase()))) {
-    throw new Error(
+    throw new MarketError(
+      "ERR_SHA256_MISSING",
       `Refusing to install official plugin "${entry.id}" without a valid SHA-256 checksum.`,
     );
   }
 
-  const { buffer: zipBuffer, usedMirror } = await downloadZipWithFallback(entry.zipUrl, {
-    mirrorPrefix: options.mirrorPrefix,
-    autoFallbackMirror: options.autoFallbackMirror,
-    fallbackMirrors: options.fallbackMirrors,
-    maxBytes: options.maxZipBytes,
-    maxRedirects: options.maxRedirects,
-    timeoutMs: options.timeoutMs,
-    allowInsecureHttp: options.allowInsecureHttp,
-    fetchImpl: options.fetchImpl,
-  });
+  const zipUrls: string[] = [entry.zipUrl];
+  if (entry.fallbackZipUrls && entry.fallbackZipUrls.length > 0) {
+    for (const alt of entry.fallbackZipUrls) {
+      const trimmed = alt.trim();
+      if (trimmed && !zipUrls.includes(trimmed)) {
+        zipUrls.push(trimmed);
+      }
+    }
+  }
 
-  // Strict SHA-256 check happens OUTSIDE mirror fallback: fail closed immediately.
-  const sha256 = verifySha256(zipBuffer, entry.sha256, requireSha256);
+  const allAttempts: MarketFetchAttempt[] = [];
+  let zipBuffer: Buffer | undefined;
+  let usedMirror = "";
+  let lastDownloadErr: unknown;
+
+  for (let i = 0; i < zipUrls.length; i++) {
+    const candidateUrl = zipUrls[i];
+    if (!candidateUrl) continue;
+    try {
+      const res = await downloadZipWithFallback(candidateUrl, {
+        mirrorPrefix: options.mirrorPrefix,
+        autoFallbackMirror: options.autoFallbackMirror,
+        fallbackMirrors: options.fallbackMirrors,
+        maxBytes: options.maxZipBytes,
+        maxRedirects: options.maxRedirects,
+        timeoutMs: options.timeoutMs,
+        allowInsecureHttp: options.allowInsecureHttp,
+        fetchImpl: options.fetchImpl,
+      });
+      allAttempts.push(...res.attempts);
+      zipBuffer = res.buffer;
+      usedMirror = res.usedMirror;
+      break;
+    } catch (err) {
+      lastDownloadErr = err;
+      if (err instanceof MarketError && err.attempts) {
+        allAttempts.push(...err.attempts);
+      }
+      const is404 =
+        (err instanceof HttpStatusError && err.status === 404) ||
+        (err instanceof MarketError && err.code === "ERR_HTTP_404");
+      if (is404 && i < zipUrls.length - 1) {
+        continue;
+      }
+      throw attachAttempts(err, allAttempts);
+    }
+  }
+
+  if (!zipBuffer) {
+    throw attachAttempts(
+      lastDownloadErr ?? new Error(`Failed to download plugin "${entry.id}".`),
+      allAttempts,
+    );
+  }
+
+  // Strict SHA-256 check happens OUTSIDE mirror & URL fallback: fail closed immediately.
+  let sha256: string;
+  try {
+    sha256 = verifySha256(zipBuffer, entry.sha256, requireSha256);
+  } catch (err) {
+    throw attachAttempts(err, allAttempts);
+  }
 
   const pluginsDir = resolve(options.profileDir, "plugins");
   mkdirSync(pluginsDir, { recursive: true });
@@ -666,7 +913,10 @@ export async function installPluginPackage(
   const targetDir = resolve(pluginsDir, entry.id);
   const pluginsPrefix = pluginsDir.endsWith(sep) ? pluginsDir : `${pluginsDir}${sep}`;
   if (!targetDir.startsWith(pluginsPrefix)) {
-    throw new Error(`Refusing to install plugin outside plugins directory: "${entry.id}".`);
+    throw new MarketError(
+      "ERR_INVALID_PLUGIN_ID",
+      `Refusing to install plugin outside plugins directory: "${entry.id}".`,
+    );
   }
 
   const suffix = `${Date.now()}-${randomBytes(6).toString("hex")}`;
@@ -683,6 +933,9 @@ export async function installPluginPackage(
       maxUncompressedBytes: options.maxUncompressedBytes,
       maxUnwrapLevels: options.maxUnwrapLevels,
     });
+
+    // Always validate staged manifest BEFORE moving existing targetDir to backupDir.
+    validateStagedManifest(stagingDir, entry);
 
     if (options.onBeforeSwap) {
       await options.onBeforeSwap(stagingDir, entry);
@@ -716,9 +969,12 @@ export async function installPluginPackage(
       extractedFiles: extracted.extractedFiles,
       unwrappedLevels: extracted.unwrappedLevels,
       previousVersion: options.previousVersion,
+      rolledBack: false,
       usedMirror,
+      ...(allAttempts.length > 0 ? { attempts: allAttempts } : {}),
     };
   } catch (err) {
+    let rolledBack = false;
     if (swapped) {
       try {
         rmSync(targetDir, { recursive: true, force: true });
@@ -729,9 +985,12 @@ export async function installPluginPackage(
     if (movedBackup && existsSync(backupDir)) {
       try {
         await renameWithRetry(backupDir, targetDir);
+        rolledBack = true;
       } catch {
         // Preserve backupDir for manual recovery if restore fails
       }
+    } else if (swapped) {
+      rolledBack = true;
     }
     if (existsSync(stagingDir)) {
       try {
@@ -739,6 +998,21 @@ export async function installPluginPackage(
       } catch {
         // Ignore cleanup errors
       }
+    }
+    if (err instanceof MarketError) {
+      if (allAttempts.length > 0) {
+        err.attempts = allAttempts;
+      }
+      if (rolledBack) {
+        err.rolledBack = true;
+      }
+      throw err;
+    }
+    if (err instanceof Error) {
+      const meta: { rolledBack?: boolean; attempts?: MarketFetchAttempt[] } = {};
+      if (rolledBack) meta.rolledBack = true;
+      if (allAttempts.length > 0) meta.attempts = allAttempts;
+      Object.assign(err, meta);
     }
     throw err;
   }

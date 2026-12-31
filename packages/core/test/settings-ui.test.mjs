@@ -845,8 +845,8 @@ describe("settings-ui/injector-and-hooks", () => {
     });
   }
 
-  it("uses Y7NT_UI_VERSION = 0.10.2 and reads dynamic bootMeta.version", async () => {
-    assert.equal(Y7NT_UI_VERSION, "0.10.2");
+  it("uses Y7NT_UI_VERSION = 1.0.0 and reads dynamic bootMeta.version", async () => {
+    assert.equal(Y7NT_UI_VERSION, "1.0.0");
 
     const env = createMockDomEnv({
       hash: "",
@@ -1638,7 +1638,7 @@ describe("preload-bundle/v061-blank-pool-and-pending-registry", () => {
     const env = createMockDomEnv({
       hash: "#/setting/settings/common",
       pathname: "/renderer/index.html",
-      bootMeta: { version: "0.10.2", installVueHelper: false },
+      bootMeta: { version: "1.0.0", installVueHelper: false },
     });
     const dom = env.buildSettingsDom();
 
@@ -1737,7 +1737,7 @@ describe("preload-bundle/v061-blank-pool-and-pending-registry", () => {
     assert.equal(clearBtn.classList.contains("is-visible"), false);
     assert.equal(view.querySelectorAll(".y7nt-plugin-card").length, 3);
 
-    // Refined delete modal: arms warning row on data switch, cancel closes, confirm calls deletePlugin
+    // Refined delete modal: arms warning row on checkbox, cancel closes, confirm calls deletePlugin with { deleteData, revokePermissions }
     const liteCard = view.querySelector('.y7nt-plugin-card[data-slug="lite-tools"]');
     const delBtn = [...liteCard.querySelectorAll("button")].find((b) => b.textContent.includes("删除"));
     assert.ok(delBtn);
@@ -1745,9 +1745,12 @@ describe("preload-bundle/v061-blank-pool-and-pending-registry", () => {
     const modal = view.querySelector("setting-modal");
     assert.equal(modal.getActive(), true);
     const modalRow = modal.querySelector(".y7nt-modal-row");
-    const modalSwitch = modalRow.querySelector("setting-switch");
+    const modalCheckbox = modalRow.querySelector('input[type="checkbox"]');
+    assert.ok(modalCheckbox, "delete modal must render an accessible checkbox");
+    assert.equal(modalRow.textContent.includes("同时清理插件数据与已授权权限"), true);
     assert.equal(modalRow.classList.contains("is-armed"), false);
-    modalSwitch.click();
+    modalCheckbox.checked = true;
+    modalCheckbox.dispatchEvent({ type: "change", target: modalCheckbox });
     assert.equal(modalRow.classList.contains("is-armed"), true);
 
     // Cancel clears without deleting
@@ -1756,15 +1759,19 @@ describe("preload-bundle/v061-blank-pool-and-pending-registry", () => {
     assert.equal(modal.getActive(), false);
     assert.equal(env.deleteCalls.length, 0);
 
-    // Reopen, toggle data removal ON, confirm delete
+    // Reopen, check cleanup checkbox ON, confirm delete
     delBtn.click();
     assert.equal(modal.getActive(), true);
     assert.equal(modalRow.classList.contains("is-armed"), false);
-    modalSwitch.click();
+    assert.equal(modalCheckbox.checked, false);
+    modalCheckbox.checked = true;
+    modalCheckbox.dispatchEvent({ type: "change", target: modalCheckbox });
     const confirmBtn = [...modal.querySelectorAll("button")].find((b) => b.textContent.includes("确认删除"));
     confirmBtn.click();
     await new Promise((r) => setImmediate(r));
-    assert.deepEqual(env.deleteCalls, [{ slug: "lite-tools", deleteData: true }]);
+    assert.deepEqual(JSON.parse(JSON.stringify(env.deleteCalls)), [
+      { slug: "lite-tools", deleteData: { deleteData: true, revokePermissions: true } },
+    ]);
     assert.equal(statText().includes("待重启 1"), true);
     assert.equal(view.querySelector(".y7nt-banner").classList.contains("is-visible"), true);
 
@@ -2374,7 +2381,7 @@ describe("settings-ui/m1-3tab-permissions-and-market", () => {
       ok: true,
       mode: "gui",
       safeMode: false,
-      version: "0.10.2",
+      version: "1.0.0",
       profile: "C:\\test-profile",
       versions: { node: "22.0.0", electron: "40.0.0" },
       plugins: [
@@ -2435,7 +2442,7 @@ describe("settings-ui/m1-3tab-permissions-and-market", () => {
     ];
 
     const y7ntBridge = {
-      version: "0.10.2",
+      version: "1.0.0",
       mode: "gui",
       invoke: async (ch, ...args) => {
         calls.push({ ch, args });

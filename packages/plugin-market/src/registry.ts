@@ -18,6 +18,8 @@ import type {
   InstalledPluginInfo,
   MarketCacheFile,
   MarketCacheSourceRecord,
+  MarketErrorCode,
+  MarketFetchAttempt,
   MarketListFilter,
   MarketListResult,
   MarketMirrorPreset,
@@ -83,14 +85,68 @@ const TIER_RANK: Readonly<Record<MarketPermissionTier, number>> = {
   kernel: 2,
 };
 
-export class HttpStatusError extends Error {
-  readonly status: number;
+export class MarketError extends Error {
+  readonly code: MarketErrorCode;
+  readonly status?: number;
+  attempts?: MarketFetchAttempt[];
+  rolledBack?: boolean;
+
+  constructor(
+    code: MarketErrorCode,
+    message: string,
+    options?: {
+      status?: number;
+      attempts?: MarketFetchAttempt[];
+      rolledBack?: boolean;
+    },
+  ) {
+    super(message);
+    this.name = "MarketError";
+    this.code = code;
+    this.status = options?.status;
+    this.attempts = options?.attempts;
+    this.rolledBack = options?.rolledBack;
+  }
+}
+
+export class HttpStatusError extends MarketError {
+  declare readonly status: number;
 
   constructor(status: number, message: string) {
-    super(message);
+    super(status === 404 ? "ERR_HTTP_404" : "ERR_HTTP_STATUS", message, { status });
     this.name = "HttpStatusError";
-    this.status = status;
   }
+}
+
+export function classifyMarketErrorCode(err: unknown): MarketErrorCode {
+  if (err instanceof HttpStatusError) {
+    return err.status === 404 ? "ERR_HTTP_404" : "ERR_HTTP_STATUS";
+  }
+  if (err instanceof MarketError) {
+    return err.code;
+  }
+  if (err && typeof err === "object" && "name" in err && (err as { name?: unknown }).name === "TimeoutError") {
+    return "ERR_TIMEOUT";
+  }
+  if (err && typeof err === "object" && "name" in err && (err as { name?: unknown }).name === "AbortError") {
+    return "ERR_TIMEOUT";
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  if (/SHA-256 mismatch/i.test(msg)) return "ERR_SHA256_MISMATCH";
+  if (/Missing required SHA-256|without a valid SHA-256|Invalid SHA-256/i.test(msg)) {
+    return "ERR_SHA256_MISSING";
+  }
+  if (/manifest/i.test(msg)) return "ERR_INVALID_MANIFEST";
+  if (/Invalid plugin id/i.test(msg)) return "ERR_INVALID_PLUGIN_ID";
+  if (/not a valid ZIP/i.test(msg)) return "ERR_NOT_ZIP";
+  if (/HTTP 404\b/i.test(msg)) return "ERR_HTTP_404";
+  if (/^HTTP \d{3}\b/i.test(msg)) return "ERR_HTTP_STATUS";
+  if (/timeout|timed out/i.test(msg)) return "ERR_TIMEOUT";
+  if (/Invalid registry payload|Invalid JSON/i.test(msg)) return "ERR_INVALID_PAYLOAD";
+  if (/exceeds maximum/i.test(msg)) return "ERR_SIZE_LIMIT";
+  if (/Too many redirects/i.test(msg)) return "ERR_REDIRECT_LIMIT";
+  if (/Unsupported URL scheme|Insecure http:\/\//i.test(msg)) return "ERR_INVALID_URL";
+  return "ERR_NETWORK";
 }
 
 export function isLoopbackHostname(hostname: string): boolean {
@@ -214,6 +270,13 @@ export function buildMirrorCandidates(
 export function isFallbackEligibleError(err: unknown): boolean {
   if (err instanceof HttpStatusError) {
     return err.status >= 500 || err.status === 408 || err.status === 429;
+  }
+  if (err instanceof MarketError) {
+    return (
+      err.code === "ERR_NOT_ZIP" ||
+      err.code === "ERR_NETWORK" ||
+      err.code === "ERR_TIMEOUT"
+    );
   }
   const msg = err instanceof Error ? err.message : String(err);
   if (
@@ -495,9 +558,22 @@ export function normalizeRegistryEntry(
     asString(obj.zip_url) ??
     asString(obj.downloadUrl) ??
     asString(obj.download_url);
+  let fallbackZipUrls: string[] | undefined;
+  const explicitBranch = asString(obj.branch);
   if (!zipUrl && source === "community-v4" && repo && /^[^/\s]+\/[^/\s]+$/.test(repo)) {
-    const branch = asString(obj.branch) ?? "main";
+    const branch = explicitBranch ?? "main";
     zipUrl = `https://github.com/${repo}/archive/refs/heads/${encodeURIComponent(branch)}.zip`;
+    if (!explicitBranch) {
+      fallbackZipUrls = [
+        `https://github.com/${repo}/archive/refs/heads/master.zip`,
+      ];
+    }
+  }
+  if (!fallbackZipUrls) {
+    const rawFallbacks = asStringArray(obj.fallbackZipUrls);
+    if (rawFallbacks && rawFallbacks.length > 0) {
+      fallbackZipUrls = rawFallbacks;
+    }
   }
 
   const rawSha = asString(obj.sha256);
@@ -525,6 +601,7 @@ export function normalizeRegistryEntry(
     permissions,
     replaces,
     zipUrl,
+    ...(fallbackZipUrls ? { fallbackZipUrls } : {}),
     sha256,
     repo,
     archived,
@@ -788,8 +865,10 @@ export async function fetchRegistrySource(
   }
 
   let lastError: string | undefined;
+  let lastErrorCode: MarketErrorCode | undefined;
   let lastEffectiveUrl = primaryEffectiveUrl;
   let lastMirrorLabel = primary.label;
+  const attempts: MarketFetchAttempt[] = [];
 
   const isTargetLoopback = isLoopbackHostname(new URL(canonicalUrl).hostname);
   const effectiveCandidates =
@@ -816,6 +895,7 @@ export async function fetchRegistrySource(
       headers["If-None-Match"] = cachedEtag;
     }
 
+    const startMs = Date.now();
     try {
       const response = await fetchJsonWithRedirects(effectiveUrl, headers, {
         timeoutMs,
@@ -851,6 +931,7 @@ export async function fetchRegistrySource(
           offlineFallback: false,
           usedMirror: candidate.label,
           fallbackUsed: candidate.label !== primary.label,
+          ...(attempts.length > 0 ? { attempts } : {}),
         };
         return result;
       }
@@ -894,10 +975,23 @@ export async function fetchRegistrySource(
         offlineFallback: false,
         usedMirror: candidate.label,
         fallbackUsed: candidate.label !== primary.label,
+        ...(attempts.length > 0 ? { attempts } : {}),
       };
       return result;
     } catch (err) {
+      const durationMs = Math.max(0, Date.now() - startMs);
+      const status = err instanceof HttpStatusError ? err.status : undefined;
+      const errorCode = classifyMarketErrorCode(err);
       lastError = err instanceof Error ? err.message : String(err);
+      lastErrorCode = errorCode;
+      attempts.push({
+        mirror: candidate.label,
+        url: effectiveUrl,
+        ...(status !== undefined ? { status } : {}),
+        error: lastError,
+        errorCode,
+        durationMs,
+      });
       if (!isFallbackEligibleError(err)) {
         break;
       }
@@ -927,6 +1021,8 @@ export async function fetchRegistrySource(
       usedMirror: lastMirrorLabel,
       fallbackUsed: lastMirrorLabel !== primary.label,
       error: lastError,
+      errorCode: lastErrorCode,
+      attempts,
     };
     return result;
   }
@@ -941,6 +1037,8 @@ export async function fetchRegistrySource(
     usedMirror: lastMirrorLabel,
     fallbackUsed: lastMirrorLabel !== primary.label,
     error: lastError,
+    errorCode: lastErrorCode,
+    attempts,
   };
   return result;
 }
@@ -1015,7 +1113,13 @@ export async function fetchDualRegistry(
 
   const officialMeta = official as MarketSourceFetchResult & { fallbackUsed?: boolean };
   const communityMeta = community as MarketSourceFetchResult & { fallbackUsed?: boolean };
-  const usedMirror = officialMeta.usedMirror ?? communityMeta.usedMirror ?? "";
+  const officialSucceeded = !official.error && !official.offlineFallback;
+  const communitySucceeded = !community.error && !community.offlineFallback;
+  const usedMirror = officialSucceeded
+    ? (officialMeta.usedMirror ?? "")
+    : communitySucceeded
+      ? (communityMeta.usedMirror ?? "")
+      : (officialMeta.usedMirror ?? communityMeta.usedMirror ?? "");
   const fallbackUsed = Boolean(officialMeta.fallbackUsed || communityMeta.fallbackUsed);
   const checkedAt = Math.max(official.fetchedAt || 0, community.fetchedAt || 0);
   const offlineFallback = Boolean(official.offlineFallback || community.offlineFallback);

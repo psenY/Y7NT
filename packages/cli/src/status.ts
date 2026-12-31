@@ -32,6 +32,8 @@ export interface RuntimeSnapshotCheck {
   settingsUiBytes?: number | null;
   routerUrl?: string;
   hasRouterToken: boolean;
+  loadedVNextPlugins?: string[];
+  kernelGrantsActive?: boolean;
 }
 
 export interface RouterProbeResult {
@@ -122,6 +124,8 @@ export function readRuntimeSnapshot(report: DoctorReport): RuntimeSnapshotCheck 
   let runtimeLazy: boolean | undefined;
   let routerUrl: string | undefined;
   let hasRouterToken = false;
+  let loadedVNextPlugins: string[] | undefined;
+  let kernelGrantsActive: boolean | undefined;
 
   try {
     if (existsSync(rtPath)) {
@@ -182,6 +186,14 @@ export function readRuntimeSnapshot(report: DoctorReport): RuntimeSnapshotCheck 
           (typeof parsed.routerToken === "string" && parsed.routerToken.length > 0) ||
           (typeof nestedRouter?.token === "string" && nestedRouter.token.length > 0),
       );
+      if (Array.isArray(parsed.loadedVNextPlugins)) {
+        loadedVNextPlugins = parsed.loadedVNextPlugins
+          .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+          .map((item) => item.trim());
+      }
+      if (typeof parsed.kernelGrantsActive === "boolean") {
+        kernelGrantsActive = parsed.kernelGrantsActive;
+      }
     }
   } catch {
     // Ignore unreadable runtime snapshot
@@ -223,6 +235,8 @@ export function readRuntimeSnapshot(report: DoctorReport): RuntimeSnapshotCheck 
     settingsUiBytes,
     ...(routerUrl ? { routerUrl } : {}),
     hasRouterToken,
+    ...(loadedVNextPlugins !== undefined ? { loadedVNextPlugins } : {}),
+    ...(kernelGrantsActive !== undefined ? { kernelGrantsActive } : {}),
   };
 }
 
@@ -393,6 +407,16 @@ export function formatStatusReport(status: StatusReport): string {
     `Daemon         : ${status.daemon.running ? `running (pid=${status.daemon.pid}, ${status.daemon.instances.length} instances)` : `stopped (${status.daemon.reason ?? "inactive"})`}`,
     `Router         : ${status.router.configured ? `${status.router.url} (${status.router.reachable ? `reachable HTTP ${status.router.statusCode}` : `unreachable: ${status.router.error ?? "error"}`}, token: ${status.router.hasToken ? "redacted" : "none"})` : "disabled"}`,
     `Plugins        : ${status.plugins.total} total (${status.plugins.enabled} enabled, ${status.plugins.disabled} disabled, ${status.plugins.pendingDelete} pending-delete, ${status.plugins.invalid} invalid | ${status.plugins.vnext} vNext, ${status.plugins.v4} v4)`,
+    ...(status.runtime.loadedVNextPlugins !== undefined
+      ? [
+          `vNext Loaded   : ${status.runtime.loadedVNextPlugins.length > 0 ? status.runtime.loadedVNextPlugins.join(", ") : "(none)"}`,
+        ]
+      : []),
+    ...(status.runtime.kernelGrantsActive !== undefined
+      ? [
+          `Kernel Active  : ${status.runtime.kernelGrantsActive ? "yes" : "no"}`,
+        ]
+      : []),
     `Permissions    : ${status.plugins.elevatedGrants} elevated, ${status.plugins.kernelGrants} kernel` +
       (status.plugins.kernelGrantIds.length > 0
         ? ` (${status.plugins.kernelGrantIds.join(", ")})`

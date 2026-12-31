@@ -1,0 +1,31 @@
+name: 功能建议（Feature Request）
+description: 为 Y7NT 框架、CLI 或分发工具提出新功能建议
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        欢迎提出改进建议！请确保建议符合 Y7NT 的 MIT 协议、零二进制补丁与零外部运行时依赖原则。
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: 想解决什么问题？
+      description: 简要说明当前遇到的痛点或使用场景
+    validations:
+      required: true
+
+  - type: textarea
+    id: solution
+    attributes:
+      label: 期望的方案
+      description: 你希望 Y7NT 提供怎样的命令、API 或行为
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: 备选方案或补充信息
+      description: 是否考虑过其他实现方式？是否属于官方插件仓库（psenY/Y7NT-Plugins）更合适的范畴？

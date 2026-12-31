@@ -6,6 +6,58 @@
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-31
+
+Y7NT 首个面向公众的正式发布版本：补齐一键便携安装脚本与自动发布流水线、`y7nt setup` / `doctor --fix --strict` 新手引导闭环、插件市场解包校验与离线/镜像恢复、宿主 `y7nt:perf` 与原生 `扩展设置页` 渲染、全面无障碍与主题打磨，以及跨仓库 6 款真实官方插件端到端联调。
+
+### Added
+- **便携发布包流水线与跨平台一键安装脚本（Wave 2）：**
+  - 新增 `scripts/build-portable.mjs`：打包全部 7 个 `@y7nt/*` 工作区包至 `node_modules/@y7nt/*`、生成 `bin/y7nt.{cmd,ps1}` 与 `bin/y7nt`，强制执行零专有二进制检查与脱离 monorepo 冒烟测试，输出 `y7nt-v<version>-portable.{zip,tar.gz}` 与 `checksums.txt`。
+  - 新增 `.github/workflows/release.yml`：推送 `v*` 标签自动运行校验、构建便携包并发布 GitHub Release。
+  - 新增 `scripts/install.ps1`（Windows PowerShell 5.1+）与 `scripts/install.sh`（POSIX `sh`）：支持 `direct`、`gh-proxy`、`ghfast`、`ghproxy-net` 与自定义 HTTPS 镜像前缀回退，解压前强制校验 SHA-256（失败关闭），完成后自动调用 `y7nt setup`。
+- **CLI 新手引导与诊断增强（`@y7nt/cli`, Wave 2）：**
+  - 新增 `y7nt setup [--qq-dir <dir>] [--profile <dir>] [--entry <path>] [--dry-run] [--json]` 一键初始化向导。
+  - `y7nt doctor` 新增 `--fix`（自动补齐缺失目录并在 QQNT 更新 `versions/config.json` 后重连启动器）与 `--strict`（检测异常时返回退出码 `1`）。
+  - 增强 Windows（只读注册表 `HKLM\SOFTWARE\Tencent\QQNT`、`Uninstall\QQ`、`WOW6432Node` 与 `%LOCALAPPDATA%`）、Linux（`/usr/share/qq`、Flatpak）与 macOS（`~/Applications`）QQNT 自动探测。
+  - `y7nt status` 新增展示 `loadedVNextPlugins` 与 `kernelGrantsActive`。
+- **宿主服务与运行时能力扩展（`@y7nt/core`, Wave 2）：**
+  - `PluginManager` 新增持久化 `registerHostService()`；启动器注册 **`y7nt:perf`** 宿主服务（提供 `getSnapshot`、`getEventLoopSnapshot`/`getEventLoopStats` 与合并指标列表 `listPluginMetrics`/`getAllPluginMetrics`/`getWatchdogMetrics`）。
+  - `PermissionManager` 新增 `deleteGrant()` 支持卸载时彻底清理授权记录。
+  - 接入 `updater-watch.ts` 检测 `versions/config.json` 版本变化并记录 `versionsConfigSnapshot`；默认 `safe` GUI 模式下启用每日静默更新检查调度（`scheduleDailyCheck`）。
+- **设置面板原生扩展设置页与商店体验升级（`@y7nt/core`, Wave 3）：**
+  - 在 **`插件管理`** 中原生渲染插件通过 `ctx.electron.registerSettingsPage` 注册的折叠式 **`扩展设置页`** 卡片（经 `sanitizeSettingsPages` 消毒并复用 `renderConfigFields`）。
+  - **`插件商店`** 新增插件详情弹窗与 `详情` 按钮、**批量 `全部更新 (N)`**（防连点与汇总 Toast）、离线/网络异常横幅与 **`切换加速镜像并重试`** 一键恢复按钮、`community-v4` / `已归档` 安装确认弹窗以及搜索清空按钮。
+  - 卸载确认弹窗将原开关升级为可访问复选框 **`同时清理插件数据与已授权权限`**（传递 `{ deleteData, revokePermissions }`）。
+  - **`Y7NT 信息`** 新增已加载 vNext 插件列表、Tier 1/2 授权计数、每日更新检查状态及快捷跳转按钮。
+  - **`插件管理`** 新增可点击 `待重启` 统计筛选与引导提示、`替代`/`冲突` 标签与防连点 **`一键停用旧插件`**。
+- **开源规范与新文档（Wave 2 / Wave 4）：**
+  - 新增 `CONTRIBUTING.md`、`.github/ISSUE_TEMPLATE/{bug_report,feature_request}.yml`、`.github/PULL_REQUEST_TEMPLATE.md` 以及 **[docs/onebot-v11-quickstart.md](docs/onebot-v11-quickstart.md)**（NoneBot2 / Koishi / AstrBot 对接指南）。
+  - 新增 `packages/cli/test/cli-wave2.test.mjs`、`packages/core/test/w2-runtime.test.mjs`、`packages/core/test/w3-ui.test.mjs` 与 **`packages/core/test/cross-repo-vnext-e2e.test.mjs`**（端到端加载 `psenY/Y7NT-Plugins` 全部 6 款真实构建插件）。
+
+### Changed
+- **CLI 文案全面中文化：** `y7nt --help` 全面采用中文优先说明，统一使用「官方仓库」/「官方插件仓库」；`installOfficialPlugin` 在检测到 `replaces` 冲突时打印提示。
+- **设置面板懒加载预算调整：** 在保持主窗口空预加载严格 `< 15 KB` 的前提下，将懒加载 `settings-ui` 预算更新为 **`140 KB` raw / `42 KB` gz**（Wave 3 实测 **`130,669 B` raw / `38,722 B` gz**，冷压缩 `62.71 ms`、缓存 `0.0017 ms`）。
+- **文档与兼容性矩阵同步：** `docs/plugin-development.md` 升级 `engines.y7nt` 指南至 `>=1.0.0` 并补全 `y7nt:perf` 与 `registerSettingsPage` 说明；`docs/compatibility-matrix.md` 同步官方插件目标版本至 `1.0.0`；`README.md` 全面升级为 `v1.0.0` 公开主页并新增 Mermaid 架构图。
+- **工程配置补齐：** `tsconfig.base.json` 补齐 `@y7nt/plugin-market` 路径别名；`scripts/bundle-size-summary.mjs` 纳入 `packages/plugin-market/dist/index.mjs`。
+
+### Fixed
+- **插件市场健壮性与防错（`@y7nt/plugin-market`, Wave 2）：**
+  - 新增解包前 `validateStagedManifest()` 校验，失败时安全回滚并标记 `rolledBack: true`；
+  - 社区 v4 插件缺少 `zipUrl`/`branch` 时在 HTTP `404` 下自动回退 `main` → `master`；
+  - 新增 ZIP 魔数检查拦截返回 HTTP `200` HTML 的故障镜像（抛出 `ERR_NOT_ZIP` 并触发回退，SHA-256 始终在回退循环外强制执行）；
+  - 放宽 `PLUGIN_ID_RE` 兼容合法大小写插件 ID，同时严格拒绝 `__proto__`、`constructor`、`prototype`；
+  - 修复 `activate(ctx)` `profileDir` 推导错误并提供幂等 `dispose()` 清理调度定时器；
+  - 记录请求 `attempts` 与 `errorCode`，修复 `fetchDualRegistry()` 中 `usedMirror` 来源取值错误。
+- **启动器与预加载安全修复（`@y7nt/core`, `@y7nt/cli`, Wave 2）：**
+  - `linkLauncher` 校验入口文件存在并支持 QQNT 根目录；`unlinkLauncher` 在文件缺少 `LAUNCHER_MARKER` 时默认拒绝覆盖（需 `--force`）；
+  - `runtime-state.ts` 增加单调 `writeSeq` 守卫防止过期异步写覆盖同步快照；`mountMilkyPlugin()` 改为仅定向加载 `bot-milky`；
+  - `preload-bundle.ts` 的 `escapeScriptJson()` 补全 `<`、`\u2028`、`\u2029` 转义；
+  - `compat-loader.ts` 支持 `revokePermissions` 与延迟删除持久化并在 `togglePlugin` / `deletePlugin` 中等待异步副作用。
+- **设置面板压缩器与无障碍修复（`@y7nt/core`, Wave 3）：**
+  - 修复 `settings-ui-compact.ts` 中局部绑定短名长度相等时可能遮蔽外层已重命名变量的潜在 bug，新增安全 CSS 字符串压缩、连续 `var` 合并等优化；
+  - 补齐 `SettingSwitch` / `SettingModal` 键盘操作、焦点陷阱、主题实时 `MutationObserver` 断开与暗/亮 `<select option>` 不透明背景令牌；
+  - 修复商店卡片 `pendingDelete` 与 `pendingRestart` 优先级冲突，以及诊断导出补全 `pluginFormat` / `permissionTier` / `pendingRestart`。
+
 ## [0.10.2] - 2026-12-31
 
 视觉全面焕新、商店按钮状态机完善、暗/亮不透明主题令牌与 CLI 商店/更新命令维护版本。已通过 **`247` 项自动化测试**（`237` 工作区 + `10` 示例，`0` 失败）。

@@ -38,7 +38,7 @@ import {
 } from "./settings-ui-styles";
 import { compactSettingsUiSource } from "./settings-ui-compact";
 
-export const Y7NT_UI_VERSION = "0.10.2";
+export const Y7NT_UI_VERSION = "1.0.0";
 
 export const SETTING_ELEMENT_TAGS = [
   "setting-section",
@@ -63,7 +63,7 @@ let _cachedSettingsUiSource: string | null = null;
  * Returns a self-contained ES2020 IIFE script safe for execution in the
  * Electron renderer main world. Registers all 12 `setting-*` custom elements,
  * installs `globalThis.__y7ntRendererRegistry` + the leak-free Vue component
- * hook proxy, and mounts the 3-page Y7NT v0.10.2 Settings UI (`Y7NT 信息`,
+ * hook proxy, and mounts the 3-page Y7NT v1.0.0 Settings UI (`Y7NT 信息`,
  * `插件管理`, and `插件商店`) on both `#/setting` and `/setting/settings/*` routes.
  */
 export function serializeSettingsUiSource(): string {
@@ -129,7 +129,7 @@ export function serializeSettingsUiSource(): string {
     try {
       if (
         typeof CSSStyleSheet === "function" &&
-        typeof CSSStyleSheet.prototype.replaceSync === "function" &&
+        isFn(CSSStyleSheet.prototype.replaceSync) &&
         "adoptedStyleSheets" in shadow
       ) {
         var sheet = new CSSStyleSheet();
@@ -141,7 +141,7 @@ export function serializeSettingsUiSource(): string {
       // Fallback to inline <style>
     }
     try {
-      if (typeof document !== "undefined" && typeof document.createElement === "function") {
+      if (typeof document !== "undefined" && isFn(document.createElement)) {
         var style = document.createElement("style");
         style.textContent = fullCss;
         shadow.appendChild(style);
@@ -150,18 +150,18 @@ export function serializeSettingsUiSource(): string {
   }
 
   function safeToggleAttr(el, name, force) {
-    if (typeof el.toggleAttribute === "function") {
+    if (isFn(el.toggleAttribute)) {
       el.toggleAttribute(name, Boolean(force));
       return;
     }
-    if (force) el.setAttribute(name, "");
+    if (force) sa(el,name, "");
     else el.removeAttribute(name);
   }
 
   function registerSettingElements() {
     var ce = __root.customElements;
     var BaseHtml = __root.HTMLElement;
-    if (!ce || typeof ce.get !== "function" || typeof ce.define !== "function" || typeof BaseHtml !== "function") {
+    if (!ce || !isFn(ce.get) || !isFn(ce.define) || !isFn(BaseHtml)) {
       return false;
     }
 
@@ -171,7 +171,7 @@ export function serializeSettingsUiSource(): string {
       }
       constructor() {
         super();
-        if (typeof this.attachShadow === "function") {
+        if (isFn(this.attachShadow)) {
           var sr = this.shadowRoot || this.attachShadow({ mode: "open" });
           if (sr) {
             sr.innerHTML = this.getTemplate();
@@ -196,14 +196,14 @@ export function serializeSettingsUiSource(): string {
         if (type !== "primary" && type !== "secondary") {
           throw new Error("Type must be 'primary' or 'secondary'");
         }
-        this.setAttribute("data-type", type);
+        sa(this,"data-type", type);
       }
       getType() { return this.getAttribute("data-type"); }
       setDirection(direction) {
         if (direction !== "column" && direction !== "row") {
           throw new Error("Direction must be 'column' or 'row'");
         }
-        this.setAttribute("data-direction", direction);
+        sa(this,"data-direction", direction);
       }
       getDirection() { return this.getAttribute("data-direction"); }
       setCollapsible(collapsible) { safeToggleAttr(this, "is-collapsible", collapsible); }
@@ -224,7 +224,7 @@ export function serializeSettingsUiSource(): string {
         return "h1{margin:0 0 8px;padding:0 16px;color:var(--text_primary,inherit);font-weight:var(--font-bold,600);font-size:min(var(--font_size_3,15px),18px);line-height:min(var(--line_height_3,22px),24px)}";
       }
       update() {
-        var h1 = this.shadowRoot && this.shadowRoot.querySelector("h1");
+        var h1 = srq(this,"h1");
         if (h1) h1.textContent = this.getTitle() || "";
       }
     }
@@ -265,10 +265,10 @@ export function serializeSettingsUiSource(): string {
         };
       }
       connectedCallback() {
-        var head = this.shadowRoot && this.shadowRoot.querySelector("setting-item");
+        var head = srq(this,"setting-item");
         if (head) {
-          head.removeEventListener("click", this._onHeadClick);
-          head.addEventListener("click", this._onHeadClick);
+          off(head,"click", this._onHeadClick);
+          on(head,"click", this._onHeadClick);
         }
         if (typeof MutationObserver === "function" && !this._observer) {
           var self = this;
@@ -284,8 +284,8 @@ export function serializeSettingsUiSource(): string {
         this.update();
       }
       disconnectedCallback() {
-        var head = this.shadowRoot && this.shadowRoot.querySelector("setting-item");
-        if (head) head.removeEventListener("click", this._onHeadClick);
+        var head = srq(this,"setting-item");
+        if (head) off(head,"click", this._onHeadClick);
         if (this._observer) {
           this._observer.disconnect();
           this._observer = null;
@@ -298,9 +298,9 @@ export function serializeSettingsUiSource(): string {
         return ":host([data-direction=\\"column\\"]){display:block;padding:0 16px}:host([data-direction=\\"row\\"]){display:flex;justify-content:space-between;padding:16px 0}:host([is-collapsible]) slot{display:none!important}:host([is-active]) slot{display:block!important}:host([is-active]) svg{transform:rotate(-180deg)}setting-item{cursor:pointer;font-size:min(var(--font_size_3,14px),18px);line-height:min(var(--line_height_3,22px),24px)}svg{width:16px;height:16px;color:var(--icon_primary,currentColor);transition:transform .2s ease}h2{font:inherit;border:0;margin:0;padding:0;color:var(--text_primary,inherit)}";
       }
       update() {
-        var h2 = this.shadowRoot && this.shadowRoot.querySelector("h2");
+        var h2 = srq(this,"h2");
         if (h2) h2.textContent = this.getTitle() || "";
-        var head = this.shadowRoot && this.shadowRoot.querySelector("setting-item");
+        var head = srq(this,"setting-item");
         if (head && head.classList) {
           head.classList.toggle("hidden", !this.getCollapsible());
         }
@@ -309,7 +309,7 @@ export function serializeSettingsUiSource(): string {
       _updateDividers() {
         if (typeof document === "undefined" || !this.shadowRoot) return;
         var slot = this.shadowRoot.querySelector("slot");
-        if (!slot || typeof slot.assignedElements !== "function") return;
+        if (!slot || !isFn(slot.assignedElements)) return;
         var direction = this.getDirection() || "column";
         var collapsible = this.getCollapsible();
         var direct = this.children || [];
@@ -325,8 +325,8 @@ export function serializeSettingsUiSource(): string {
         var children = slot.assignedElements();
         var dividerDir = direction === "column" ? "row" : "column";
         var applyDirs = function (divider, node) {
-          if (typeof divider.setDirection === "function") divider.setDirection(dividerDir);
-          if (node && typeof node.setDirection === "function") node.setDirection(dividerDir);
+          if (isFn(divider.setDirection)) divider.setDirection(dividerDir);
+          if (node && isFn(node.setDirection)) node.setDirection(dividerDir);
         };
         for (var i = 0; i < children.length; i++) {
           var node = children[i];
@@ -339,8 +339,8 @@ export function serializeSettingsUiSource(): string {
           } else {
             applyDirs(divider, node);
           }
-          if (shouldBefore && typeof node.before === "function") node.before(divider);
-          else if (shouldAfter && typeof node.after === "function") node.after(divider);
+          if (shouldBefore && isFn(node.before)) node.before(divider);
+          else if (shouldAfter && isFn(node.after)) node.after(divider);
         }
       }
     }
@@ -359,12 +359,12 @@ export function serializeSettingsUiSource(): string {
         super();
         this._open = false;
         this._onButtonClick = (event) => {
-          if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+          sp(event);
           this._toggleMenu();
         };
         this._onPointerUp = (event) => {
           var target = event && event.target;
-          if (!target || target === this || (typeof this.contains === "function" && this.contains(target))) {
+          if (!target || target === this || (isFn(this.contains) && this.contains(target))) {
             return;
           }
           if (target.tagName !== "SETTING-SELECT") {
@@ -374,24 +374,24 @@ export function serializeSettingsUiSource(): string {
         this._onContextClick = (event) => {
           var opt = event && event.target && (event.target.closest ? event.target.closest("setting-option") : event.target);
           if (!opt || opt.tagName !== "SETTING-OPTION") return;
-          if (typeof opt.getSelected === "function" && !opt.getSelected()) {
+          if (isFn(opt.getSelected) && !opt.getSelected()) {
             var prev = this.querySelectorAll ? this.querySelectorAll("setting-option[is-selected]") : [];
             for (var i = 0; i < prev.length; i++) {
               if (typeof prev[i].setSelected === "function") prev[i].setSelected(false);
               else prev[i].removeAttribute("is-selected");
             }
-            if (typeof opt.setSelected === "function") opt.setSelected(true);
-            else opt.setAttribute("is-selected", "");
-            var input = this.shadowRoot && this.shadowRoot.querySelector("input");
+            if (isFn(opt.setSelected)) opt.setSelected(true);
+            else sa(opt,"is-selected", "");
+            var input = srq(this,"input");
             if (input) input.value = opt.textContent || "";
             this._closeMenu();
-            if (typeof this.dispatchEvent === "function" && typeof CustomEvent === "function") {
+            if (isFn(this.dispatchEvent) && typeof CustomEvent === "function") {
               this.dispatchEvent(new CustomEvent("selected", {
                 bubbles: true,
                 composed: true,
                 detail: {
                   name: opt.textContent || "",
-                  value: typeof opt.getValue === "function" ? opt.getValue() : opt.getAttribute("data-value"),
+                  value: isFn(opt.getValue) ? opt.getValue() : opt.getAttribute("data-value"),
                 },
               }));
             }
@@ -399,7 +399,7 @@ export function serializeSettingsUiSource(): string {
         };
       }
       _toggleMenu() {
-        var ul = this.shadowRoot && this.shadowRoot.querySelector("ul");
+        var ul = srq(this,"ul");
         if (!ul) return;
         this._open = !this._open;
         ul.classList.toggle("hidden", !this._open);
@@ -409,46 +409,46 @@ export function serializeSettingsUiSource(): string {
               ul.style.width = getComputedStyle(this).getPropertyValue("width");
             }
           } catch (_e) {}
-          if (typeof __root.addEventListener === "function") {
-            __root.addEventListener("pointerup", this._onPointerUp);
+          if (isFn(__root.addEventListener)) {
+            on(__root,"pointerup", this._onPointerUp);
           }
         } else {
           if (ul.style) ul.style.width = "";
-          if (typeof __root.removeEventListener === "function") {
-            __root.removeEventListener("pointerup", this._onPointerUp);
+          if (isFn(__root.removeEventListener)) {
+            off(__root,"pointerup", this._onPointerUp);
           }
         }
       }
       _closeMenu() {
         if (!this._open) return;
         this._open = false;
-        var ul = this.shadowRoot && this.shadowRoot.querySelector("ul");
+        var ul = srq(this,"ul");
         if (ul) {
-          ul.classList.add("hidden");
+          cla(ul,"hidden");
           if (ul.style) ul.style.width = "";
         }
-        if (typeof __root.removeEventListener === "function") {
-          __root.removeEventListener("pointerup", this._onPointerUp);
+        if (isFn(__root.removeEventListener)) {
+          off(__root,"pointerup", this._onPointerUp);
         }
       }
       connectedCallback() {
-        var btn = this.shadowRoot && this.shadowRoot.querySelector(".menu-button");
-        var ul = this.shadowRoot && this.shadowRoot.querySelector("ul");
+        var btn = srq(this,".menu-button");
+        var ul = srq(this,"ul");
         if (btn) {
-          btn.removeEventListener("click", this._onButtonClick);
-          btn.addEventListener("click", this._onButtonClick);
+          off(btn,"click", this._onButtonClick);
+          on(btn,"click", this._onButtonClick);
         }
         if (ul) {
-          ul.removeEventListener("click", this._onContextClick);
-          ul.addEventListener("click", this._onContextClick);
+          off(ul,"click", this._onContextClick);
+          on(ul,"click", this._onContextClick);
         }
         this.update();
       }
       disconnectedCallback() {
-        var btn = this.shadowRoot && this.shadowRoot.querySelector(".menu-button");
-        var ul = this.shadowRoot && this.shadowRoot.querySelector("ul");
-        if (btn) btn.removeEventListener("click", this._onButtonClick);
-        if (ul) ul.removeEventListener("click", this._onContextClick);
+        var btn = srq(this,".menu-button");
+        var ul = srq(this,"ul");
+        if (btn) off(btn,"click", this._onButtonClick);
+        if (ul) off(ul,"click", this._onContextClick);
         this._closeMenu();
       }
       getTemplate() {
@@ -458,13 +458,36 @@ export function serializeSettingsUiSource(): string {
         return ":host{display:block;position:relative;min-width:100px;color:var(--text_primary,inherit);font-size:12px}.menu-button{display:flex;justify-content:space-between;align-items:center;height:24px;padding:0 8px;background:0 0;border:1px solid var(--border_dark,rgba(127,127,127,.35));border-radius:4px;cursor:pointer}.menu-button input{flex:1;width:0;margin-right:6px;padding:0;background:0 0;border:0;outline:0;color:var(--text_primary,inherit);cursor:pointer;overflow:hidden;text-overflow:ellipsis}.menu-button svg{width:14px;height:14px;flex-shrink:0;color:var(--icon_primary,currentColor)}ul{position:absolute;top:calc(100% + 4px);left:0;right:0;display:flex;flex-direction:column;gap:2px;max-height:var(--q-contextmenu-max-height,240px);margin:0;padding:4px;background-color:var(--blur_middle_standard,var(--bg_top_light,#fff));border:1px solid var(--border_secondary,rgba(127,127,127,.25));border-radius:6px;box-shadow:var(--shadow_bg_middle_secondary,0 6px 20px rgba(0,0,0,.16));backdrop-filter:blur(8px);list-style:none;overflow-y:auto;z-index:999}";
       }
       update() {
-        var input = this.shadowRoot && this.shadowRoot.querySelector("input");
+        var input = srq(this,"input");
         var selected = this.querySelector ? this.querySelector("setting-option[is-selected]") : null;
         if (input) input.value = selected ? (selected.textContent || "") : "";
       }
     }
 
     class SettingSwitch extends Y7ntSettingBase {
+      constructor() {
+        super();
+        this._onKeyDown = (event) => {
+          if (!event || (event.key !== "Enter" && event.key !== " ")) return;
+          if (this.getDisabled()) return;
+          if (isFn(event.preventDefault)) event.preventDefault();
+          if (isFn(this.click)) this.click();
+        };
+      }
+      connectedCallback() {
+        sa(this,"role", "switch");
+        if (!this.hasAttribute("tabindex")) sa(this,"tabindex", "0");
+        off(this,"keydown", this._onKeyDown);
+        on(this,"keydown", this._onKeyDown);
+        this.update();
+      }
+      disconnectedCallback() {
+        off(this,"keydown", this._onKeyDown);
+      }
+      update() {
+        var active = this.hasAttribute(ACT) || Boolean(this.classList && this.classList.contains(ACT));
+        sa(this,"aria-checked", active ? "true" : "false");
+      }
       getTemplate() {
         return "<span><slot></slot></span>";
       }
@@ -501,7 +524,7 @@ export function serializeSettingsUiSource(): string {
           if (!/^[a-zA-Z]:[\\\\/]/.test(value)) {
             try {
               var parsedUrl = new URL(value);
-              if (parsedUrl && parsedUrl.protocol && ll && ll.api && typeof ll.api.openExternal === "function") {
+              if (parsedUrl && parsedUrl.protocol && ll && ll.api && isFn(ll.api.openExternal)) {
                 ll.api.openExternal(value);
                 return;
               }
@@ -510,8 +533,8 @@ export function serializeSettingsUiSource(): string {
             }
           }
           var y7ntKinds = { profile: 1, plugins: 1, data: 1, bootLog: 1, logs: 1, cache: 1 };
-          var hasY7ntOpen = Boolean(__root.y7nt && __root.y7nt.settings && typeof __root.y7nt.settings.openPath === "function");
-          var hasLlOpen = Boolean(ll && ll.api && typeof ll.api.openPath === "function");
+          var hasY7ntOpen = Boolean(__root.y7nt && __root.y7nt.settings && isFn(__root.y7nt.settings.openPath));
+          var hasLlOpen = Boolean(ll && ll.api && isFn(ll.api.openPath));
           if (y7ntKinds[value] && hasY7ntOpen) {
             __root.y7nt.settings.openPath(value);
           } else if (hasLlOpen) {
@@ -522,12 +545,12 @@ export function serializeSettingsUiSource(): string {
         };
       }
       connectedCallback() {
-        this.removeEventListener("click", this._onClick);
-        this.addEventListener("click", this._onClick);
+        off(this,"click", this._onClick);
+        on(this,"click", this._onClick);
         this.update();
       }
       disconnectedCallback() {
-        this.removeEventListener("click", this._onClick);
+        off(this,"click", this._onClick);
       }
       getTemplate() {
         return "<slot></slot>";
@@ -547,76 +570,75 @@ export function serializeSettingsUiSource(): string {
         super();
         this._prevFocus = null;
         this._wasActive = false;
-        this._toggleActive = () => {
-          this.setActive(!this.getActive());
-        };
-        this._onKeyDown = (event) => {
-          if (event && event.key === "Escape" && this.getActive()) {
-            if (typeof event.stopPropagation === "function") event.stopPropagation();
-            if (typeof event.preventDefault === "function") event.preventDefault();
-            this.setActive(false);
+        this._themeObs = null;
+        this._y7ntCloseObs = null;
+        this._toggleActive = () => { this.setActive(!this.getActive()); };
+        this._onCloseKey = (e) => { if (e && (e.key === "Enter" || e.key === " ")) { pd(e); this._toggleActive(); } };
+        this._onKeyDown = (e) => {
+          if (!e || !this.getActive()) return;
+          if (e.key === "Escape") { sp(e); pd(e); this.setActive(false); return; }
+          if (e.key !== "Tab") return;
+          var fs = [], cb = srq(this, ".close");
+          if (cb) fs.push(cb);
+          var ns = this.querySelectorAll ? this.querySelectorAll("button,input,select,textarea,a,[tabindex],setting-switch") : [];
+          for (var i = 0; i < ns.length; i++) {
+            var n = ns[i];
+            if (n && !n.disabled && !(n.hasAttribute && n.hasAttribute("is-disabled")) && !(n.getAttribute && n.getAttribute("tabindex") === "-1") && (!n.style || n.style.display !== "none") && (!n.parentElement || !n.parentElement.style || n.parentElement.style.display !== "none")) fs.push(n);
           }
+          if (!fs.length) return;
+          var idx = fs.indexOf((typeof document !== "undefined" && document.activeElement) || null);
+          if (e.shiftKey ? idx <= 0 : (idx < 0 || idx >= fs.length - 1)) { pd(e); foc(fs[e.shiftKey ? fs.length - 1 : 0]); }
         };
       }
+      _stopThemeObs() { if (this._themeObs) { this._themeObs.disconnect(); this._themeObs = null; } }
       connectedCallback() {
-        this.setAttribute("role", "dialog");
-        this.setAttribute("aria-modal", "true");
-        var closeBtn = this.shadowRoot && this.shadowRoot.querySelector(".close");
-        var backdrop = this.shadowRoot && this.shadowRoot.querySelector(".modal");
-        if (closeBtn) {
-          closeBtn.removeEventListener("click", this._toggleActive);
-          closeBtn.addEventListener("click", this._toggleActive);
-        }
-        if (backdrop) {
-          backdrop.removeEventListener("click", this._toggleActive);
-          backdrop.addEventListener("click", this._toggleActive);
-        }
-        if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
-          document.removeEventListener("keydown", this._onKeyDown);
-          document.addEventListener("keydown", this._onKeyDown);
-        }
+        sa(this, "role", "dialog");
+        sa(this, "aria-modal", "true");
+        var cb = srq(this, ".close"), bd = srq(this, ".modal");
+        if (cb) { off(cb, "click", this._toggleActive); on(cb, "click", this._toggleActive); off(cb, "keydown", this._onCloseKey); on(cb, "keydown", this._onCloseKey); }
+        if (bd) { off(bd, "click", this._toggleActive); on(bd, "click", this._toggleActive); }
+        if (typeof document !== "undefined" && isFn(document.addEventListener)) { off(document, "keydown", this._onKeyDown); on(document, "keydown", this._onKeyDown); }
         this.update();
       }
       disconnectedCallback() {
-        var closeBtn = this.shadowRoot && this.shadowRoot.querySelector(".close");
-        var backdrop = this.shadowRoot && this.shadowRoot.querySelector(".modal");
-        if (closeBtn) closeBtn.removeEventListener("click", this._toggleActive);
-        if (backdrop) backdrop.removeEventListener("click", this._toggleActive);
-        if (typeof document !== "undefined" && typeof document.removeEventListener === "function") {
-          document.removeEventListener("keydown", this._onKeyDown);
-        }
+        var cb = srq(this, ".close"), bd = srq(this, ".modal");
+        if (cb) { off(cb, "click", this._toggleActive); off(cb, "keydown", this._onCloseKey); }
+        if (bd) off(bd, "click", this._toggleActive);
+        if (typeof document !== "undefined" && isFn(document.removeEventListener)) off(document, "keydown", this._onKeyDown);
+        this._stopThemeObs();
+        if (this._y7ntCloseObs) { this._y7ntCloseObs.disconnect(); this._y7ntCloseObs = null; }
       }
       getTemplate() {
-        return '<div class="modal"></div><div class="main"><div class="header"><div class="title"></div><span class="close" role="button" tabindex="0" aria-label="Close">' +
-          CLOSE_SVG +
-          '</span></div><div class="body"><slot></slot></div></div>';
+        return '<div class="modal"></div><div class="main"><div class="header"><div class="title"></div><span class="close" role="button" tabindex="0" aria-label="Close">' + CLOSE_SVG + '</span></div><div class="body"><slot></slot></div></div>';
       }
       getStyles() {
-        return ":host{display:none;--b:var(--brand_standard,#09f);--s:var(--bg_bottom_standard,var(--fill_light_primary,#ffffff));--si:var(--fill_light_primary,#f3f4f6);--bd:var(--border_secondary,#d0d5dd);--bds:var(--border_dark,#b8c0cc);--i:var(--text_primary,#1a1d21);--i2:var(--text_secondary,#5c6470);--dg:#dc2626;--dgb:rgba(220,38,38,.36);--wa:#b45309;--wab:rgba(180,83,9,.36);--t-bg:var(--bg_bottom_standard,#ffffff);--t-fg:var(--text_primary,#1a1d21)}:host-context([q-theme=\\"dark\\"]),:host-context([data-theme=\\"dark\\"]),:host(.y7nt-theme-dark){--s:#23262b;--si:#2c3037;--bd:#3a404a;--bds:#4c5461;--i:#eef1f5;--i2:#a5adb8;--dg:#f87171;--dgb:rgba(248,113,113,.42);--wa:#fbbf24;--wab:rgba(251,191,36,.42);--t-bg:#23262b;--t-fg:#eef1f5}@media (prefers-color-scheme:dark){:host(:not(.y7nt-theme-light)){--s:#23262b;--si:#2c3037;--bd:#3a404a;--bds:#4c5461;--i:#eef1f5;--i2:#a5adb8;--dg:#f87171;--dgb:rgba(248,113,113,.42);--wa:#fbbf24;--wab:rgba(251,191,36,.42);--t-bg:#23262b;--t-fg:#eef1f5}}:host([is-active]){display:flex;justify-content:center;align-items:center;position:fixed;inset:0;z-index:5000}.modal{position:fixed;inset:0;background-color:rgba(0,0,0,.48)}.main{position:relative;display:flex;flex-direction:column;width:min(460px,90vw);max-height:85vh;background-color:var(--t-bg,var(--s,#ffffff));color:var(--t-fg,var(--i,#1a1d21));border:1px solid var(--bds);border-radius:10px;box-shadow:var(--shadow_bg_middle_primary,0 12px 36px rgba(0,0,0,.28));overflow:hidden;z-index:1}.header{position:relative;flex-shrink:0;height:36px;display:flex;align-items:center;justify-content:center;background-color:var(--si);color:var(--t-fg,var(--i));border-bottom:1px solid var(--bd)}.title{font-size:13px;font-weight:600}.close{position:absolute;right:10px;top:50%;width:18px;height:18px;display:inline-flex;align-items:center;justify-content:center;color:var(--icon_primary,currentColor);transform:translateY(-50%);cursor:pointer;border-radius:4px}.close:hover{background-color:var(--overlay_hover,rgba(127,127,127,.14))}.close svg{width:14px;height:14px}.body{flex:1;padding:16px 20px;overflow-y:auto;background-color:var(--t-bg,var(--s,#ffffff));color:var(--t-fg,var(--i,#1a1d21))}";
+        return ":host{display:none;--b:var(--brand_standard,#09f);--s:var(--bg_bottom_standard,#fff);--si:var(--fill_light_primary,#f3f4f6);--bd:var(--border_secondary,#d0d5dd);--bds:var(--border_dark,#b8c0cc);--i:var(--text_primary,#1a1d21);--i2:var(--text_secondary,#5c6470);--dg:#dc2626;--dgb:rgba(220,38,38,.36);--wa:#b45309;--wab:rgba(180,83,9,.36);--t-bg:var(--s);--t-fg:var(--i)}:host-context([q-theme=\\"dark\\"]),:host-context([data-theme=\\"dark\\"]),:host(.y7nt-theme-dark){--s:#23262b;--si:#2c3037;--bd:#3a404a;--bds:#4c5461;--i:#eef1f5;--i2:#a5adb8;--dg:#f87171;--dgb:rgba(248,113,113,.42);--wa:#fbbf24;--wab:rgba(251,191,36,.42)}@media (prefers-color-scheme:dark){:host(:not(.y7nt-theme-light)){--s:#23262b;--si:#2c3037;--bd:#3a404a;--bds:#4c5461;--i:#eef1f5;--i2:#a5adb8;--dg:#f87171;--dgb:rgba(248,113,113,.42);--wa:#fbbf24;--wab:rgba(251,191,36,.42)}}:host([is-active]){display:flex;justify-content:center;align-items:center;position:fixed;inset:0;z-index:5000}.modal{position:fixed;inset:0;background:rgba(0,0,0,.48)}.main{position:relative;display:flex;flex-direction:column;width:min(460px,90vw);max-height:85vh;background:var(--t-bg);color:var(--t-fg);border:1px solid var(--bds);border-radius:10px;box-shadow:0 12px 36px rgba(0,0,0,.28);overflow:hidden;z-index:1}.header{position:relative;flex-shrink:0;height:36px;display:flex;align-items:center;justify-content:center;background:var(--si);color:var(--t-fg);border-bottom:1px solid var(--bd)}.title{font-size:13px;font-weight:600}.close{position:absolute;right:10px;top:50%;width:18px;height:18px;display:inline-flex;align-items:center;justify-content:center;color:var(--icon_primary,currentColor);transform:translateY(-50%);cursor:pointer;border-radius:4px}.close:hover{background:rgba(127,127,127,.14)}.close svg{width:14px;height:14px}.body{flex:1;padding:16px 20px;overflow-y:auto;background:var(--t-bg);color:var(--t-fg)}";
       }
       update() {
-        var titleText = this.getTitle() || "";
-        var titleEl = this.shadowRoot && this.shadowRoot.querySelector(".title");
-        if (titleEl) titleEl.textContent = titleText;
-        if (titleText) this.setAttribute("aria-label", titleText);
-        var isActive = this.getActive();
-        if (isActive && typeof syncThemeTokens === "function") {
-          syncThemeTokens(this);
-        }
-        if (isActive && !this._wasActive) {
+        var tt = this.getTitle() || "", te = srq(this, ".title");
+        if (te) te.textContent = tt;
+        if (tt) sa(this, "aria-label", tt);
+        var act = this.getActive();
+        if (act && isFn(syncThemeTokens)) syncThemeTokens(this);
+        if (act && !this._wasActive) {
           this._prevFocus = (typeof document !== "undefined" && document.activeElement) || null;
-          var closeBtn = this.shadowRoot && this.shadowRoot.querySelector(".close");
-          if (closeBtn && typeof closeBtn.focus === "function") {
-            closeBtn.focus();
+          foc(srq(this, ".close"));
+          if (typeof MutationObserver === "function" && typeof document !== "undefined" && !this._themeObs) {
+            var self = this;
+            try {
+              this._themeObs = new MutationObserver(function () { if (self.getActive()) syncThemeTokens(self); });
+              var oo = { attributes: true, attributeFilter: ["q-theme", "data-theme", "class"] };
+              if (document.documentElement) this._themeObs.observe(document.documentElement, oo);
+              if (document.body) this._themeObs.observe(document.body, oo);
+            } catch (_to) { this._themeObs = null; }
           }
-        } else if (!isActive && this._wasActive) {
+        } else if (!act && this._wasActive) {
+          this._stopThemeObs();
           var prev = this._prevFocus;
           this._prevFocus = null;
-          if (prev && typeof prev.focus === "function") {
-            prev.focus();
-          }
+          foc(prev);
         }
-        this._wasActive = isActive;
+        this._wasActive = act;
       }
     }
 
@@ -671,8 +693,8 @@ export function serializeSettingsUiSource(): string {
 
   function isLightweightWindow() {
     var loc = __root.location || {};
-    var hash = typeof loc.hash === "string" ? loc.hash : "";
-    var pathname = typeof loc.pathname === "string" ? loc.pathname : "";
+    var hash = isStr(loc.hash) ? loc.hash : "";
+    var pathname = isStr(loc.pathname) ? loc.pathname : "";
     var combined = (hash + " " + pathname).trim();
     if (!combined) return false;
     if (
@@ -693,8 +715,8 @@ export function serializeSettingsUiSource(): string {
     registryEntries.forEach(function (entry) {
       if (found || !entry || !entry.module) return;
       if (
-        typeof entry.module.onVueComponentMount === "function" ||
-        typeof entry.module.onVueComponentUnmount === "function"
+        isFn(entry.module.onVueComponentMount) ||
+        isFn(entry.module.onVueComponentUnmount)
       ) {
         found = true;
       }
@@ -703,7 +725,7 @@ export function serializeSettingsUiSource(): string {
   }
 
   function safeFindHostElement(node) {
-    var HtmlCtor = typeof __root.HTMLElement === "function" ? __root.HTMLElement : null;
+    var HtmlCtor = isFn(__root.HTMLElement) ? __root.HTMLElement : null;
     var el = node;
     while (el) {
       if (HtmlCtor) {
@@ -722,8 +744,8 @@ export function serializeSettingsUiSource(): string {
     if (!el) return null;
     if (!Array.isArray(el.__VUE__)) el.__VUE__ = [];
     if (el.__VUE__.indexOf(component) < 0) el.__VUE__.push(component);
-    if (el.classList && typeof el.classList.add === "function") {
-      el.classList.add("vue-component");
+    if (el.classList && isFn(el.classList.add)) {
+      cla(el,"vue-component");
     }
     return el;
   }
@@ -732,60 +754,25 @@ export function serializeSettingsUiSource(): string {
     if (!el || !Array.isArray(el.__VUE__)) return;
     var idx = el.__VUE__.indexOf(component);
     if (idx >= 0) el.__VUE__.splice(idx, 1);
-    if (el.__VUE__.length === 0 && el.classList && typeof el.classList.remove === "function") {
-      el.classList.remove("vue-component");
+    if (el.__VUE__.length === 0 && el.classList && isFn(el.classList.remove)) {
+      clr(el,"vue-component");
     }
   }
 
-  function dispatchVueMount(component) {
-    vueMountListeners.forEach(function (fn) {
-      if (typeof fn !== "function") return;
-      try {
-        fn(component);
-      } catch (err) {
-        if (typeof console !== "undefined" && console.error) {
-          console.error("[Y7NT renderer] vueMount listener failed:", err);
-        }
-      }
+  function dispatchVue(listeners, hookName, component) {
+    listeners.forEach(function (fn) {
+      if (!isFn(fn)) return;
+      try { fn(component); } catch (err) { logE("[Y7NT renderer] vue listener failed:", hookName, err); }
     });
     registryEntries.forEach(function (entry) {
-      var fn = entry && entry.module && entry.module.onVueComponentMount;
-      if (typeof fn === "function" && !vueMountListeners.has(fn)) {
-        try {
-          fn(component);
-        } catch (err) {
-          if (typeof console !== "undefined" && console.error) {
-            console.error("[Y7NT renderer] onVueComponentMount failed:", entry.slug, err);
-          }
-        }
+      var fn = entry && entry.module && entry.module[hookName];
+      if (isFn(fn) && !listeners.has(fn)) {
+        try { fn(component); } catch (err) { logE("[Y7NT renderer] " + hookName + " failed:", entry.slug, err); }
       }
     });
   }
-
-  function dispatchVueUnmount(component) {
-    vueUnmountListeners.forEach(function (fn) {
-      if (typeof fn !== "function") return;
-      try {
-        fn(component);
-      } catch (err) {
-        if (typeof console !== "undefined" && console.error) {
-          console.error("[Y7NT renderer] vueUnmount listener failed:", err);
-        }
-      }
-    });
-    registryEntries.forEach(function (entry) {
-      var fn = entry && entry.module && entry.module.onVueComponentUnmount;
-      if (typeof fn === "function" && !vueUnmountListeners.has(fn)) {
-        try {
-          fn(component);
-        } catch (err) {
-          if (typeof console !== "undefined" && console.error) {
-            console.error("[Y7NT renderer] onVueComponentUnmount failed:", entry.slug, err);
-          }
-        }
-      }
-    });
-  }
+  function dispatchVueMount(component) { dispatchVue(vueMountListeners, "onVueComponentMount", component); }
+  function dispatchVueUnmount(component) { dispatchVue(vueUnmountListeners, "onVueComponentUnmount", component); }
 
   function watchVueUnmount(component, hostElRef) {
     if (!component || component.__y7ntUnmountWatched) return;
@@ -860,14 +847,14 @@ export function serializeSettingsUiSource(): string {
     if (__root[hookGuard] || __root[standaloneGuard]) return false;
     if (isSettingsRoute() || isLightweightWindow()) return false;
     if (!hasVueListeners()) return false;
-    if (typeof __root.Proxy !== "function") return false;
+    if (!isFn(__root.Proxy)) return false;
     var NativeProxy = __root.Proxy;
     var wrappedProxy = new NativeProxy(NativeProxy, {
       construct: function (target, argArray, newTarget) {
         if (hasVueListeners()) {
           var first = argArray && argArray[0];
           var comp = first && first._;
-          if (comp && typeof comp.uid === "number" && comp.uid >= 0) {
+          if (comp && isNum(comp.uid) && comp.uid >= 0) {
             if (comp.vnode && comp.vnode.el) {
               var hostEl = recordVueComponent(comp);
               watchVueUnmount(comp, { el: hostEl });
@@ -901,29 +888,29 @@ export function serializeSettingsUiSource(): string {
   }
 
   // -------------------------------------------------------------------------
-  // 3. Y7NT v0.10.2 Settings UI (3-page: Y7NT 信息 + 插件管理 + 插件商店)
+  // 3. Y7NT v1.0.0 Settings UI (3-page: Y7NT 信息 + 插件管理 + 插件商店)
   // -------------------------------------------------------------------------
 
   var PERM_INFO = {
-    "fs:plugin-data": ["safe", "插件数据目录", "读写插件自身数据目录"],
-    "storage:global": ["safe", "全局配置存储", "读写非账号隔离全局配置"],
-    "window:observe": ["safe", "窗口观察", "监听窗口创建与生命周期（只读）"],
-    "preload:register": ["safe", "Preload 注册", "注入受限 preload 脚本"],
-    "scheme:register": ["safe", "自定义协议", "注册隔离的自定义资源协议"],
-    "ipc:observe": ["safe", "IPC 观察", "只读观察 IPC 消息事件"],
-    "ipc:transform": ["elevated", "IPC 拦截修改", "拦截并修改 QQ 进程间 IPC 消息"],
-    "window:control": ["elevated", "窗口控制", "调整 QQ 窗口置顶、尺寸与样式"],
-    "network:external": ["elevated", "外部网络访问", "向外部地址发起 HTTP/WS 请求"],
-    "router:http": ["elevated", "本地 HTTP 路由", "暴露受 Token 保护的本地 HTTP API"],
-    "router:ws": ["elevated", "本地 WebSocket 路由", "暴露本地 WebSocket 推送通道"],
-    "storage:account": ["elevated", "账号隔离存储", "按登录账号哈希隔离读写数据"],
-    "native:read": ["kernel", "内核只读访问", "读取底层 wrapper.node 内核状态（高风险）"],
-    "native:listener": ["kernel", "内核事件监听", "挂载底层内核事件监听器（高风险）"],
-    "native:service": ["kernel", "内核服务调用", "调用底层内核服务 / Bot 动作（最高风险）"],
+    "fs:plugin-data": ["safe", "插件数据", "读写数据目录"],
+    "storage:global": ["safe", "全局存储", "读写全局配置"],
+    "window:observe": ["safe", "窗口观察", "只读窗口生命周期"],
+    "preload:register": ["safe", "Preload", "注册受限脚本"],
+    "scheme:register": ["safe", "自定义协议", "注册资源协议"],
+    "ipc:observe": ["safe", "IPC 观察", "只读 IPC 事件"],
+    "ipc:transform": ["elevated", "IPC 拦截", "拦截修改 IPC"],
+    "window:control": ["elevated", "窗口控制", "调整窗口样式尺寸"],
+    "network:external": ["elevated", "外部网络", "发起 HTTP/WS 请求"],
+    "router:http": ["elevated", "HTTP 路由", "本地 HTTP API"],
+    "router:ws": ["elevated", "WS 路由", "本地 WebSocket"],
+    "storage:account": ["elevated", "账号存储", "按账号哈希隔离"],
+    "native:read": ["kernel", "内核只读", "读 wrapper.node（高危）"],
+    "native:listener": ["kernel", "内核监听", "挂载内核事件（高危）"],
+    "native:service": ["kernel", "内核服务", "调用内核/Bot（高危）"],
   };
 
   function getPermMeta(perm) {
-    if (Object.prototype.hasOwnProperty.call(PERM_INFO, perm)) {
+    if (hasOwn(PERM_INFO, perm)) {
       var row = PERM_INFO[perm];
       return { tier: row[0], label: row[1], desc: row[2] };
     }
@@ -939,7 +926,7 @@ export function serializeSettingsUiSource(): string {
   ];
 
   function inferMirrorPreset(prefix) {
-    var p = typeof prefix === "string" ? prefix.trim() : "";
+    var p = isStr(prefix) ? prefix.trim() : "";
     if (!p) return "direct";
     var norm = p.endsWith("/") ? p : p + "/";
     for (var i = 1; i < 4; i++) if (norm === PRESET_DEFS[i][2]) return PRESET_DEFS[i][0];
@@ -989,7 +976,7 @@ export function serializeSettingsUiSource(): string {
     if (y && y[ns] && typeof y[ns][method] === "function") {
       return Promise.resolve(y[ns][method].apply(y[ns], args));
     }
-    if (y && typeof y.invoke === "function") {
+    if (y && isFn(y.invoke)) {
       return Promise.resolve(y.invoke.apply(y, [channel].concat(args)));
     }
     return Promise.resolve({ ok: false, error: ns === "market" ? "market-unavailable" : "ipc-unavailable" });
@@ -1032,6 +1019,165 @@ export function serializeSettingsUiSource(): string {
   var ACT = "is-active";
   var BG = "y7nt-badge y7nt-badge-";
   var BT = "y7nt-btn y7nt-btn-";
+
+  function isFn(v) { return typeof v === "function"; }
+  function isStr(v) { return typeof v === "string"; }
+  function isNum(v) { return typeof v === "number"; }
+  function isObj(v) { return Boolean(v && typeof v === "object"); }
+  function hasOwn(o, k) { return Object.prototype.hasOwnProperty.call(o, k); }
+  function ha(n, k) { return n.hasAttribute(k); }
+  function srq(n, s) { return n && n.shadowRoot ? n.shadowRoot.querySelector(s) : null; }
+  function sd(n, v) { n.style.display = v; return n; }
+  function tg(n, c, f) { n.classList.toggle(c, Boolean(f)); return n; }
+  function cla(n) { for (var i = 1; i < arguments.length; i++) n.classList.add(arguments[i]); return n; }
+  function clr(n) { for (var i = 1; i < arguments.length; i++) n.classList.remove(arguments[i]); return n; }
+  function tog(n, f) { safeToggleAttr(n, ACT, f); return n; }
+  function off(n, ev, fn) { n.removeEventListener(ev, fn); return n; }
+  function pd(ev) { if (ev && isFn(ev.preventDefault)) ev.preventDefault(); }
+  function sp(ev) { if (ev && isFn(ev.stopPropagation)) ev.stopPropagation(); }
+  function foc(n) { if (n && isFn(n.focus)) n.focus(); }
+  function logE(a, b, c) { if (typeof console !== "undefined" && console.error) console.error(a, b, c); }
+  function mkPills(p, defs, attr, cur, cb) {
+    var m = {};
+    for (var i = 0; i < defs.length; i++) (function (k, lb) {
+      var b = el("button", "y7nt-filter-pill" + (k === cur ? " " + ACT : ""), lb);
+      b.type = "button"; sa(b, attr, k); sa(b, "aria-pressed", k === cur ? "true" : "false");
+      on(b, "click", function () { cb(k); }); ap(p, b); m[k] = b;
+    })(defs[i][0], defs[i][1]);
+    return m;
+  }
+  function mkExtLink(url, text, cls) {
+    var a = el("a", cls || "y7nt-repo-link", text);
+    sa(a, "href", url); sa(a, "target", "_blank"); sa(a, "rel", "noopener noreferrer");
+    on(a, "click", function (ev) { pd(ev); openExt(url); });
+    return a;
+  }
+  function openExt(url) {
+    var safe = normalizeSafeHttpUrl(url);
+    if (!safe) return;
+    var ll = __root.LiteLoader;
+    if (ll && ll.api && isFn(ll.api.openExternal)) ll.api.openExternal(safe);
+  }
+  function fmtHHMM(ms) {
+    var d = new Date(ms);
+    return String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0");
+  }
+  function makeModal(title, dataModal) {
+    var m = el("setting-modal");
+    sa(m, "data-title", title);
+    if (dataModal) sa(m, "data-modal", dataModal);
+    var b = el("div", "y7nt-modal-body");
+    ap(m, b);
+    return { modal: m, body: b };
+  }
+  function makeSearchBox(placeholder, ariaLabel, onChange) {
+    var box = el("div", "y7nt-search-box");
+    ap(box, svgSpan("y7nt-search-icon", SEARCH_SVG));
+    var inp = el("input", "y7nt-search-input");
+    inp.type = "search";
+    sa(inp, "type", "search");
+    sa(inp, "placeholder", placeholder);
+    sa(inp, "aria-label", ariaLabel);
+    var clr = el("button", "y7nt-search-clear");
+    clr.type = "button";
+    sa(clr, "aria-label", "清空搜索");
+    clr.innerHTML = CLEAR_SVG;
+    var fire = function () {
+      var v = String(inp.value || "");
+      tg(clr, "is-visible", v.trim().length > 0);
+      onChange(v);
+    };
+    on(inp, "input", fire);
+    on(inp, "search", fire);
+    on(clr, "click", function () {
+      inp.value = "";
+      fire();
+      if (isFn(inp.focus)) inp.focus();
+    });
+    ap(box, inp, clr);
+    return { box: box, input: inp, clear: clr };
+  }
+  function renderConfigFields(wrap, fields, cfgVals, pluginId, ctrl) {
+    var vals = isObj(cfgVals) ? cfgVals : {};
+    for (var i = 0; i < fields.length; i++) (function (f) {
+      var d = f.def || f, key = f.key, title = d.title || d.label || key;
+      var row = el("div", "y7nt-cfg-row"), lbl = el("div", "y7nt-policy-text");
+      ap(lbl, el("div", "y7nt-policy-title", title));
+      if (d.description) ap(lbl, el("div", "y7nt-policy-desc", d.description));
+      var cur = hasOwn(vals, key) ? vals[key] : d.default;
+      var cw = el("div", "y7nt-cfg-ctrl"), err = sd(el("div", "y7nt-cfg-err"), "none");
+      var setErr = function (m) { err.textContent = m || ""; sd(err, m ? "block" : "none"); };
+      var save = function (v) { setErr(""); void ctrl.setPluginConfig(pluginId, key, v); };
+      var opts = isA(d.enum) ? d.enum : (isA(d.options) ? d.options : null), cEl;
+      if (opts) {
+        cEl = el("select", "y7nt-cfg-select");
+        var rv = opts.map(function (o) { return isObj(o) && hasOwn(o, "value") ? o.value : o; });
+        var mi = rv.indexOf(cur);
+        for (var j = 0; j < opts.length; j++) {
+          var o = opts[j], op = el("option", "", String(isObj(o) && hasOwn(o, "label") ? o.label : rv[j]));
+          op.value = String(j);
+          if (mi === j || (mi < 0 && String(cur) === String(rv[j]))) op.selected = true;
+          ap(cEl, op);
+        }
+        on(cEl, "change", function () { var x = parseInt(cEl.value, 10); save(x >= 0 && x < rv.length ? rv[x] : cEl.value); });
+        ap(cw, cEl);
+      } else if (d.type === "boolean") {
+        cEl = el("setting-switch"); tog(cEl, Boolean(cur));
+        on(cEl, "click", function () { var nv = !ha(cEl, ACT); tog(cEl, nv); save(nv); });
+        ap(cw, cEl);
+      } else if (d.type === "array" || d.type === "object") {
+        var isO = d.type === "object";
+        cEl = el("textarea", "y7nt-cfg-textarea" + (isO ? " y7nt-cfg-json" : ""));
+        sa(cEl, "placeholder", isO ? "{}" : "每行或逗号分隔");
+        try { cEl.value = isO ? (isObj(cur) && !isA(cur) ? JSON.stringify(cur, null, 2) : "{}") : (isA(cur) ? cur.join("\\n") : ""); } catch (_e) { cEl.value = isO ? "{}" : ""; }
+        on(cEl, "change", function () {
+          if (!isO) return save(String(cEl.value || "").split(/[\\r\\n,]+/).map(function (s) { return s.trim(); }).filter(Boolean));
+          var po;
+          try { po = JSON.parse(String(cEl.value || "{}")); } catch (_p) { return setErr("JSON 无效"); }
+          if (!isObj(po) || isA(po)) return setErr("需为对象");
+          save(po);
+        });
+        ap(cw, cEl);
+      } else if (d.type === "number" || d.type === "integer") {
+        cEl = el("input", "y7nt-cfg-input"); cEl.type = "number";
+        var lo = isNum(d.minimum) ? d.minimum : (isNum(d.min) ? d.min : null);
+        var hi = isNum(d.maximum) ? d.maximum : (isNum(d.max) ? d.max : null);
+        if (lo !== null) sa(cEl, "min", String(lo));
+        if (hi !== null) sa(cEl, "max", String(hi));
+        sa(cEl, "step", isNum(d.multipleOf) ? String(d.multipleOf) : (d.type === "integer" ? "1" : "any"));
+        cEl.value = cur != null ? String(cur) : "";
+        on(cEl, "change", function () {
+          var num = Number(cEl.value);
+          if (!String(cEl.value).trim() || !Number.isFinite(num)) return setErr("数字无效");
+          if (d.type === "integer" && !Number.isInteger(num)) return setErr("需整数");
+          if (lo !== null && num < lo) return setErr("最小 " + lo);
+          if (hi !== null && num > hi) return setErr("最大 " + hi);
+          save(num);
+        });
+        ap(cw, cEl);
+      } else {
+        var sec = d.secret === true;
+        cEl = el("input", "y7nt-cfg-input"); cEl.type = sec ? "password" : "text";
+        if (isNum(d.minLength)) sa(cEl, "minlength", String(d.minLength));
+        if (isNum(d.maxLength)) sa(cEl, "maxlength", String(d.maxLength));
+        cEl.value = cur != null ? String(cur) : "";
+        on(cEl, "change", function () {
+          var v = String(cEl.value || "");
+          if (isNum(d.minLength) && v.length < d.minLength) return setErr("至少 " + d.minLength + " 字");
+          if (isNum(d.maxLength) && v.length > d.maxLength) return setErr("最多 " + d.maxLength + " 字");
+          if (isStr(d.pattern) && d.pattern) { try { if (!new RegExp(d.pattern).test(v)) return setErr("格式不符"); } catch (_r) {} }
+          save(v);
+        });
+        if (sec) {
+          var sw = el("div", "y7nt-cfg-secret"), eb = makeBtn(BT + "sm", "", "显示");
+          on(eb.btn, "click", function () { var sh = cEl.type === "password"; cEl.type = sh ? "text" : "password"; eb.label.textContent = sh ? "隐藏" : "显示"; });
+          ap(sw, cEl, eb.btn); ap(cw, sw);
+        } else ap(cw, cEl);
+      }
+      sa(cEl, "data-cfg-key", key); sa(cEl, "aria-label", title);
+      ap(cw, err); ap(row, lbl, cw); ap(wrap, row);
+    })(fields[i]);
+  }
 
   function ap(p) {
     for (var i = 1; i < arguments.length; i++) p.appendChild(arguments[i]);
@@ -1084,7 +1230,7 @@ export function serializeSettingsUiSource(): string {
   }
 
   function formatMs(num) {
-    return typeof num === "number" && Number.isFinite(num) ? num.toFixed(1) : "—";
+    return isNum(num) && Number.isFinite(num) ? num.toFixed(1) : "—";
   }
 
   function getMonogram(name, slug) {
@@ -1124,10 +1270,10 @@ export function serializeSettingsUiSource(): string {
 
   function normalizeSafeHttpUrl(raw) {
     var s = "";
-    if (typeof raw === "string") s = raw.trim();
+    if (isStr(raw)) s = raw.trim();
     else if (raw && typeof raw === "object") {
-      if (typeof raw.url === "string") s = raw.url.trim();
-      else if (typeof raw.repo === "string") s = raw.repo.trim();
+      if (isStr(raw.url)) s = raw.url.trim();
+      else if (isStr(raw.repo)) s = raw.repo.trim();
     }
     if (!s) return "";
     if (/^https?:\\/\\//i.test(s)) return s;
@@ -1136,7 +1282,7 @@ export function serializeSettingsUiSource(): string {
   }
 
   function normalizeThumbUrl(raw) {
-    if (typeof raw !== "string") return "";
+    if (!isStr(raw)) return "";
     var s = raw.trim();
     if (!s) return "";
     if (/^(?:local|y7nt|file|https?):\\/\\//i.test(s) || /^data:image\\//i.test(s)) return s;
@@ -1144,13 +1290,13 @@ export function serializeSettingsUiSource(): string {
   }
 
   function formatAuthorsText(raw) {
-    if (typeof raw === "string") return raw.trim();
+    if (isStr(raw)) return raw.trim();
     if (!isA(raw)) return "";
     var names = [];
     for (var i = 0; i < raw.length; i++) {
       var item = raw[i];
-      if (typeof item === "string" && item.trim()) names.push(item.trim());
-      else if (item && typeof item === "object" && typeof item.name === "string" && item.name.trim()) {
+      if (isStr(item) && item.trim()) names.push(item.trim());
+      else if (item && typeof item === "object" && isStr(item.name) && item.name.trim()) {
         names.push(item.name.trim());
       }
     }
@@ -1187,13 +1333,16 @@ export function serializeSettingsUiSource(): string {
         name: p.name || p.slug,
         version: p.version || "0.0.0",
         type: p.type || "unknown",
+        pluginFormat: p.pluginFormat || null,
+        permissionTier: p.permissionTier || null,
         disabled: Boolean(p.disabled),
         pendingDelete: Boolean(p.pendingDelete),
+        pendingRestart: Boolean(p.pendingRestart || (store.prS && store.prS.has(p.slug))),
         incompatible: Boolean(p.incompatible),
         calls: lat ? (lat.calls ?? lat.count ?? 0) : 0,
         avgMs: lat ? (lat.avgMs ?? lat.meanMs) : null,
         maxMs: lat ? (lat.maxMs ?? lat.peakMs) : null,
-        slowCalls: lat && typeof lat.slowCalls === "number" ? lat.slowCalls : 0,
+        slowCalls: lat && isNum(lat.slowCalls) ? lat.slowCalls : 0,
         throttled: Boolean(lat && (lat.throttled || lat.isolated)),
       };
     });
@@ -1211,7 +1360,7 @@ export function serializeSettingsUiSource(): string {
       },
       preloadBundleBytes: perf.preloadBundleBytes ?? perf.preloadSizeBytes ?? null,
       settingsUiLazy: Boolean(perf.settingsUiLazy ?? (__bootMeta && __bootMeta.settingsUiLazy)),
-      settingsUiBytes: typeof perf.settingsUiBytes === "number" ? perf.settingsUiBytes : null,
+      settingsUiBytes: isNum(perf.settingsUiBytes) ? perf.settingsUiBytes : null,
       eventLoopLag: lag ? {
         p50: lag.p50 ?? lag.p50Ms,
         p95: lag.p95 ?? lag.p95Ms,
@@ -1229,7 +1378,7 @@ export function serializeSettingsUiSource(): string {
       typeof __root.navigator === "object" &&
       __root.navigator &&
       __root.navigator.clipboard &&
-      typeof __root.navigator.clipboard.writeText === "function"
+      isFn(__root.navigator.clipboard.writeText)
     ) {
       return __root.navigator.clipboard.writeText(text).then(
         function () { return true; },
@@ -1243,7 +1392,7 @@ export function serializeSettingsUiSource(): string {
       ta.style.opacity = "0";
       ap(document.body, ta);
       ta.select();
-      var ok = typeof document.execCommand === "function" ? document.execCommand("copy") : false;
+      var ok = isFn(document.execCommand) ? document.execCommand("copy") : false;
       ta.remove();
       return Promise.resolve(ok);
     } catch (_e) {
@@ -1268,17 +1417,17 @@ export function serializeSettingsUiSource(): string {
     for (var i = 0; i < nodes.length; i++) {
       var n = nodes[i];
       while (n && n.nodeType === 1) {
-        var qt = typeof n.getAttribute === "function" ? (n.getAttribute("q-theme") || n.getAttribute("data-theme") || "") : "";
+        var qt = isFn(n.getAttribute) ? (n.getAttribute("q-theme") || n.getAttribute("data-theme") || "") : "";
         if (qt === "dark") return true;
         if (qt === "light") return false;
-        if (n.classList && typeof n.classList.contains === "function") {
+        if (n.classList && isFn(n.classList.contains)) {
           if (n.classList.contains("y7nt-theme-dark") || n.classList.contains("dark")) return true;
           if (n.classList.contains("y7nt-theme-light") || n.classList.contains("light")) return false;
         }
         n = n.parentElement;
       }
     }
-    if (typeof __root.matchMedia === "function") {
+    if (isFn(__root.matchMedia)) {
       try {
         var mq = __root.matchMedia("(prefers-color-scheme: dark)");
         if (mq && typeof mq.matches === "boolean") return mq.matches;
@@ -1294,18 +1443,18 @@ export function serializeSettingsUiSource(): string {
       || (typeof document !== "undefined" && document.querySelector && document.querySelector(".y7nt-panel"))
       || null;
     var dark = detectDarkTheme(panel);
-    if (targetEl.classList && typeof targetEl.classList.toggle === "function") {
+    if (targetEl.classList && isFn(targetEl.classList.toggle)) {
       targetEl.classList.toggle("y7nt-theme-dark", dark === true);
       targetEl.classList.toggle("y7nt-theme-light", dark === false);
     }
     var style = targetEl.style;
-    if (!style || typeof style.setProperty !== "function") return;
+    if (!style || !isFn(style.setProperty)) return;
     var cs = null;
     if (panel && typeof getComputedStyle === "function") {
       try { cs = getComputedStyle(panel); } catch (_e) { cs = null; }
     }
     var solidBg = "";
-    if (cs && typeof cs.getPropertyValue === "function") {
+    if (cs && isFn(cs.getPropertyValue)) {
       var nativeBg = (cs.getPropertyValue("--bg_bottom_standard") || cs.getPropertyValue("--bg_top_light") || "").trim();
       solidBg = isOpaqueColor(nativeBg) ? nativeBg : (dark === true ? "#23262b" : (dark === false ? "#ffffff" : ""));
       for (var i = 0; i < THEME_TOKEN_KEYS.length; i++) {
@@ -1331,7 +1480,7 @@ export function serializeSettingsUiSource(): string {
   }
 
   function ensureToastStack() {
-    if (typeof document === "undefined" || typeof document.createElement !== "function") return null;
+    if (typeof document === "undefined" || !isFn(document.createElement)) return null;
     if (_toastStackEl && _toastStackEl.isConnected !== false) {
       syncThemeTokens(_toastStackEl);
       return _toastStackEl;
@@ -1342,9 +1491,9 @@ export function serializeSettingsUiSource(): string {
       syncThemeTokens(_toastStackEl);
       return _toastStackEl;
     }
-    var host = (document.body && typeof document.body.appendChild === "function" && document.body)
-      || (mountedTabs.settingView && typeof mountedTabs.settingView.appendChild === "function" && mountedTabs.settingView)
-      || (mountedTabs.settingTab && typeof mountedTabs.settingTab.appendChild === "function" && mountedTabs.settingTab)
+    var host = (document.body && isFn(document.body.appendChild) && document.body)
+      || (mountedTabs.settingView && isFn(mountedTabs.settingView.appendChild) && mountedTabs.settingView)
+      || (mountedTabs.settingTab && isFn(mountedTabs.settingTab.appendChild) && mountedTabs.settingTab)
       || null;
     if (!host) return null;
     var stack = el("div", "y7nt-toast-stack");
@@ -1368,9 +1517,9 @@ export function serializeSettingsUiSource(): string {
     }
     var idx = _activeToasts.indexOf(rec);
     if (idx >= 0) _activeToasts.splice(idx, 1);
-    if (rec.el && typeof rec.el.remove === "function") {
+    if (rec.el && isFn(rec.el.remove)) {
       rec.el.remove();
-    } else if (rec.el && rec.el.parentElement && typeof rec.el.parentElement.removeChild === "function") {
+    } else if (rec.el && rec.el.parentElement && isFn(rec.el.parentElement.removeChild)) {
       rec.el.parentElement.removeChild(rec.el);
     }
   }
@@ -1385,7 +1534,7 @@ export function serializeSettingsUiSource(): string {
       removeToastNow(rec);
       return;
     }
-    if (rec.el && rec.el.classList) rec.el.classList.add("is-leaving");
+    if (rec.el && rec.el.classList) cla(rec.el,"is-leaving");
     if (typeof setTimeout === "function") {
       rec.leaveTimer = setTimeout(function () { removeToastNow(rec); }, 180);
     } else {
@@ -1399,7 +1548,7 @@ export function serializeSettingsUiSource(): string {
     var stack = ensureToastStack();
     if (!stack) return null;
     var tone = kind === "ok" || kind === "warn" || kind === "danger" ? kind : "info";
-    var duration = (opts && typeof opts.durationMs === "number" && opts.durationMs > 0) ? opts.durationMs : 3800;
+    var duration = (opts && isNum(opts.durationMs) && opts.durationMs > 0) ? opts.durationMs : 3800;
 
     while (_activeToasts.length >= 3) {
       dismissToast(_activeToasts[0], true);
@@ -1450,24 +1599,27 @@ export function serializeSettingsUiSource(): string {
       state: null,
       perf: null,
       plugins: [],
-      sessionInstalled: new Map(),
-      pendingRestartSlugs: new Set(),
+      sInst: new Map(),
+      prS: new Set(),
       restartMsg: "",
       errorMsg: "",
-      marketEntries: [],
-      marketUpdates: [],
-      marketSettings: {
+      mEnt: [],
+      mUpd: [],
+      mSet: {
         autoCheckUpdates: true,
         mirrorPreset: "direct",
         mirrorPrefix: "",
         autoFallbackMirror: true,
       },
-      marketActiveMirror: "",
-      marketFallbackUsed: false,
-      marketLastSyncedAt: "",
-      marketLoaded: false,
-      marketError: "",
-      marketLoading: false,
+      mMir: "",
+      mFb: false,
+      mOff: false,
+      mWrn: [],
+      mCat: 0,
+      mSync: "",
+      mLd: false,
+      mErr: "",
+      mBus: false,
     };
 
     function notify() {
@@ -1504,7 +1656,7 @@ export function serializeSettingsUiSource(): string {
 
     function refreshState() {
       var api = __root.y7nt && __root.y7nt.settings;
-      if (!api || typeof api.getState !== "function") {
+      if (!api || !isFn(api.getState)) {
         store.errorMsg = "settings IPC 不可用";
         notify();
         return Promise.resolve();
@@ -1521,7 +1673,7 @@ export function serializeSettingsUiSource(): string {
           store.perf = null;
           notify();
           var perfApi = __root.y7nt && __root.y7nt.perf;
-          if (perfApi && typeof perfApi.getMetrics === "function") {
+          if (perfApi && isFn(perfApi.getMetrics)) {
             Promise.resolve(perfApi.getMetrics()).then(function (metrics) {
               if (metrics) {
                 store.perf = metrics;
@@ -1537,14 +1689,14 @@ export function serializeSettingsUiSource(): string {
 
     function applyConfigPatch(patch, switchEl, prevActive, restartHint) {
       var api = __root.y7nt && __root.y7nt.settings;
-      if (!api || typeof api.updateConfig !== "function") {
-        safeToggleAttr(switchEl, ACT, prevActive);
+      if (!api || !isFn(api.updateConfig)) {
+        tog(switchEl,prevActive);
         showToast("danger", "当前环境不支持在线修改配置（updateConfig 不可用）");
         return;
       }
       Promise.resolve(api.updateConfig(patch)).then(function (res) {
         if (res && res.ok === false) {
-          safeToggleAttr(switchEl, ACT, prevActive);
+          tog(switchEl,prevActive);
           showToast("danger", "保存失败: " + (res.error || "未知错误"));
           return;
         }
@@ -1556,7 +1708,7 @@ export function serializeSettingsUiSource(): string {
         }
         void refreshState();
       }).catch(function (err) {
-        safeToggleAttr(switchEl, ACT, prevActive);
+        tog(switchEl,prevActive);
         showToast("danger", "保存失败: " + (err && err.message ? err.message : String(err)));
       });
     }
@@ -1566,10 +1718,10 @@ export function serializeSettingsUiSource(): string {
       plugin.disabled = !nextEnabled;
       notify();
       var api = __root.y7nt && __root.y7nt.settings;
-      if (!api || typeof api.togglePlugin !== "function") return;
+      if (!api || !isFn(api.togglePlugin)) return;
       Promise.resolve(api.togglePlugin(plugin.slug, nextEnabled)).then(function (res) {
         if (res && res.ok) {
-          store.pendingRestartSlugs.add(plugin.slug);
+          store.prS.add(plugin.slug);
           var msg = (nextEnabled ? "已启用 " : "已禁用 ") + (plugin.name || plugin.slug) + "，重启 QQ 后生效";
           showRestartBanner(msg);
           showToast("ok", msg);
@@ -1589,19 +1741,19 @@ export function serializeSettingsUiSource(): string {
       if (!file) return;
       var bridge = __root.y7nt;
       var pathGetter =
-        (bridge && typeof bridge.getPathForFile === "function" && bridge.getPathForFile) ||
-        (bridge && bridge.webUtils && typeof bridge.webUtils.getPathForFile === "function" && bridge.webUtils.getPathForFile);
+        (bridge && isFn(bridge.getPathForFile) && bridge.getPathForFile) ||
+        (bridge && bridge.webUtils && isFn(bridge.webUtils.getPathForFile) && bridge.webUtils.getPathForFile);
       var filePath = pathGetter ? pathGetter(file) : "";
       if (!filePath) {
         showToast("danger", "无法解析文件路径（需要 Electron webUtils.getPathForFile）");
         return;
       }
-      if (!bridge || !bridge.settings || typeof bridge.settings.installPlugin !== "function") return;
+      if (!bridge || !bridge.settings || !isFn(bridge.settings.installPlugin)) return;
       Promise.resolve(bridge.settings.installPlugin(filePath)).then(function (res) {
         if (res && res.ok) {
           if (res.slug) {
-            store.pendingRestartSlugs.add(res.slug);
-            store.sessionInstalled.set(res.slug, {
+            store.prS.add(res.slug);
+            store.sInst.set(res.slug, {
               version: res.version || "0.0.0",
               needsApproval: Boolean(res.requiresApproval),
             });
@@ -1646,9 +1798,9 @@ export function serializeSettingsUiSource(): string {
     function grantPermissions(id, permissions, version) {
       return invokeBridge("settings", "grantPermissions", "y7nt:settings:grantPermissions", id, permissions, version).then(function (res) {
         if (res && res.ok) {
-          store.pendingRestartSlugs.add(id);
-          var prevSess = store.sessionInstalled.get(id);
-          store.sessionInstalled.set(id, {
+          store.prS.add(id);
+          var prevSess = store.sInst.get(id);
+          store.sInst.set(id, {
             version: version || (prevSess && prevSess.version) || "0.0.0",
             needsApproval: false,
           });
@@ -1682,8 +1834,8 @@ export function serializeSettingsUiSource(): string {
     function revokePermissions(id, permissions) {
       return invokeBridge("settings", "revokePermissions", "y7nt:settings:revokePermissions", id, permissions).then(function (res) {
         if (res && res.ok) {
-          store.pendingRestartSlugs.add(id);
-          store.sessionInstalled.delete(id);
+          store.prS.add(id);
+          store.sInst.delete(id);
           var idx = findPluginIndex(id);
           if (idx >= 0) {
             var cur = store.plugins[idx];
@@ -1711,18 +1863,22 @@ export function serializeSettingsUiSource(): string {
       });
     }
 
-    function disableConflicts(vnextId) {
+    function disableConflicts(vnextId, opts) {
       return invokeBridge("settings", "disableConflicts", "y7nt:settings:disableConflicts", vnextId).then(function (res) {
         if (res && res.ok) {
-          showRestartBanner("已停用与 " + vnextId + " 冲突的旧插件，重启 QQ 后生效");
-          showToast("ok", "已停用冲突旧插件，重启 QQ 后生效");
-          void refreshState();
-        } else {
+          var ds = isA(res.disabled) ? res.disabled : [];
+          for (var i = 0; i < ds.length; i++) store.prS.add(ds[i]);
+          if (!(opts && opts.silentToast)) {
+            showRestartBanner("已停用与 " + vnextId + " 冲突的旧插件，重启 QQ 后生效");
+            showToast("ok", "已停用冲突旧插件，重启 QQ 后生效");
+            void refreshState();
+          }
+        } else if (!(opts && opts.silentToast)) {
           showToast("danger", "停用冲突插件失败: " + ((res && res.error) || "未知错误"));
         }
         return res;
       }).catch(function (err) {
-        fail("停用冲突插件失败", err);
+        if (!(opts && opts.silentToast)) fail("停用冲突插件失败", err);
         return { ok: false };
       });
     }
@@ -1743,44 +1899,62 @@ export function serializeSettingsUiSource(): string {
     }
 
     function loadMarketList(forceRefresh) {
-      store.marketLoading = true;
-      store.marketError = "";
+      store.mBus = true;
+      store.mErr = "";
       notify();
       var ch = forceRefresh ? "y7nt:market:refresh" : "y7nt:market:list";
       var m = forceRefresh ? "refresh" : "list";
       return invokeBridge("market", m, ch, m === "refresh" ? { force: true } : undefined).then(function (res) {
-        store.marketLoading = false;
+        store.mBus = false;
         if (!res || res.ok === false) {
-          store.marketError = (res && res.error) || "market-unavailable";
-          store.marketEntries = [];
-          if (forceRefresh) showToast("danger", "刷新失败: " + store.marketError);
+          store.mErr = (res && res.error) || "market-unavailable";
+          if (forceRefresh) showToast("danger", "刷新失败: " + store.mErr);
         } else {
-          store.marketEntries = isA(res.entries) ? res.entries : (isA(res.plugins) ? res.plugins : (isA(res) ? res : []));
+          store.mEnt = isA(res.entries) ? res.entries : (isA(res.plugins) ? res.plugins : (isA(res) ? res : []));
           var om = res.official || {};
-          store.marketActiveMirror = res.usedMirror || om.usedMirror || "";
-          store.marketFallbackUsed = Boolean(res.fallbackUsed || om.fallbackUsed);
-          var d = new Date();
-          var hh = String(d.getHours()).padStart(2, "0");
-          var mm = String(d.getMinutes()).padStart(2, "0");
-          store.marketLastSyncedAt = hh + ":" + mm;
-          store.marketLoaded = true;
-          if (forceRefresh) showToast("ok", "刷新完成（共 " + store.marketEntries.length + " 项）");
+          store.mMir = res.usedMirror || om.usedMirror || "";
+          store.mFb = Boolean(res.fallbackUsed || om.fallbackUsed);
+          store.mOff = Boolean(res.offlineFallback || om.offlineFallback);
+          store.mWrn = isA(res.warnings) ? res.warnings : (isA(om.warnings) ? om.warnings : []);
+          var ca = isNum(res.checkedAt) && res.checkedAt > 0 ? res.checkedAt : 0;
+          store.mCat = ca;
+          store.mSync = ca ? fmtHHMM(ca) : "";
+          store.mLd = true;
+          if (forceRefresh) {
+            showToast(store.mOff ? "warn" : "ok", (store.mOff ? "离线缓存已加载（" : "刷新完成（共 ") + store.mEnt.length + " 项）");
+          }
         }
         notify();
       }).catch(function (err) {
-        store.marketLoading = false;
-        store.marketError = err && err.message ? err.message : String(err);
-        if (forceRefresh) showToast("danger", "刷新失败: " + store.marketError);
+        store.mBus = false;
+        store.mErr = err && err.message ? err.message : String(err);
+        if (forceRefresh) showToast("danger", "刷新失败: " + store.mErr);
         notify();
       });
     }
 
+    function switchMirrorAndRetry() {
+      var ms = store.mSet || {};
+      if ((ms.mirrorPreset || "direct") === "direct") {
+        return saveMarketSettings({ mirrorPreset: "gh-proxy", mirrorPrefix: "https://gh-proxy.com/", autoFallbackMirror: true }).then(function () {
+          return loadMarketList(true);
+        });
+      }
+      return loadMarketList(true);
+    }
+
+    function jumpToTab(slug) {
+      var nb = mountedTabs.navBar;
+      var item = nb && nb.querySelector ? nb.querySelector('[data-slug="' + slug + '"]') : null;
+      if (item && isFn(item.click)) item.click();
+    }
+
     function normalizeMarketSettingsObj(s) {
-      var prev = store.marketSettings;
-      var mp = typeof s.mirrorPrefix === "string" ? s.mirrorPrefix : prev.mirrorPrefix;
+      var prev = store.mSet;
+      var mp = isStr(s.mirrorPrefix) ? s.mirrorPrefix : prev.mirrorPrefix;
       return {
         autoCheckUpdates: s.autoCheckUpdates !== undefined ? Boolean(s.autoCheckUpdates) : prev.autoCheckUpdates !== false,
-        mirrorPreset: s.mirrorPreset || (typeof s.mirrorPrefix === "string" ? inferMirrorPreset(mp) : prev.mirrorPreset) || "direct",
+        mirrorPreset: s.mirrorPreset || (isStr(s.mirrorPrefix) ? inferMirrorPreset(mp) : prev.mirrorPreset) || "direct",
         mirrorPrefix: mp || "",
         autoFallbackMirror: s.autoFallbackMirror !== undefined ? Boolean(s.autoFallbackMirror) : prev.autoFallbackMirror !== false,
       };
@@ -1789,7 +1963,7 @@ export function serializeSettingsUiSource(): string {
     function loadMarketSettings() {
       return invokeBridge("market", "getSettings", "y7nt:market:getSettings").then(function (res) {
         if (res && res.ok !== false) {
-          store.marketSettings = normalizeMarketSettingsObj(res.settings || res);
+          store.mSet = normalizeMarketSettingsObj(res.settings || res);
           notify();
         }
       }).catch(function () {});
@@ -1798,7 +1972,7 @@ export function serializeSettingsUiSource(): string {
     function saveMarketSettings(patch) {
       return invokeBridge("market", "setSettings", "y7nt:market:setSettings", patch).then(function (res) {
         if (res && res.ok !== false) {
-          store.marketSettings = normalizeMarketSettingsObj(res.settings || patch);
+          store.mSet = normalizeMarketSettingsObj(res.settings || patch);
           showToast("ok", "镜像设置已保存");
         } else {
           showToast("danger", "保存商店设置失败: " + ((res && res.error) || "未知错误"));
@@ -1812,10 +1986,10 @@ export function serializeSettingsUiSource(): string {
     function checkMarketUpdates(force) {
       return invokeBridge("market", "checkUpdates", "y7nt:market:checkUpdates", { force: Boolean(force) }).then(function (res) {
         if (res && res.ok !== false) {
-          store.marketUpdates = isA(res.updates) ? res.updates : (isA(res) ? res : []);
+          store.mUpd = isA(res.updates) ? res.updates : (isA(res) ? res : []);
           if (force) {
-            if (store.marketUpdates.length > 0) {
-              showToast("info", "发现 " + store.marketUpdates.length + " 个官方仓库插件可更新");
+            if (store.mUpd.length > 0) {
+              showToast("info", "发现 " + store.mUpd.length + " 个官方仓库插件可更新");
             } else {
               showToast("ok", "未发现更新，所有插件均为最新版");
             }
@@ -1831,8 +2005,9 @@ export function serializeSettingsUiSource(): string {
 
     function fail(prefix, e) { showToast("danger", prefix + ": " + (e && e.message ? e.message : String(e))); }
 
-    function installFromMarket(entry) {
-      var targetId = entry && typeof entry.id === "string" ? entry.id : String(entry || "");
+    function installFromMarket(entry, opts) {
+      var silent = Boolean(opts && opts.silentToast);
+      var targetId = entry && isStr(entry.id) ? entry.id : String(entry || "");
       return invokeBridge("market", "install", "y7nt:market:install", targetId).then(function (res) {
         if (res && res.ok) {
           var installedId = res.id || res.slug || targetId;
@@ -1840,8 +2015,8 @@ export function serializeSettingsUiSource(): string {
           var entryTier = entry && (entry.tier === "elevated" || entry.tier === "kernel") ? entry.tier : undefined;
           var reqPerms = res.requiredPermissions || (entry && entry.permissions) || [];
           var needsApproval = Boolean(res.requiresApproval || (entryTier && reqPerms.length > 0));
-          store.pendingRestartSlugs.add(installedId);
-          store.sessionInstalled.set(installedId, {
+          store.prS.add(installedId);
+          store.sInst.set(installedId, {
             version: installedVer,
             needsApproval: needsApproval,
             tier: res.permissionTier || entryTier || "elevated",
@@ -1863,43 +2038,54 @@ export function serializeSettingsUiSource(): string {
           });
           if (idx >= 0) store.plugins[idx] = syncedRecord;
           else store.plugins.push(syncedRecord);
-          if (isA(store.marketUpdates) && store.marketUpdates.length > 0) {
-            store.marketUpdates = store.marketUpdates.filter(function (u) {
+          if (isA(store.mUpd) && store.mUpd.length > 0) {
+            store.mUpd = store.mUpd.filter(function (u) {
               return !u || u.id !== installedId || compareSemver(u.latestVersion, installedVer) > 0;
             });
           }
           var msg = "已从商店安装 " + ((entry && entry.name) || installedId) + "，重启 QQ 后生效";
           showRestartBanner(msg);
-          showToast("ok", msg);
+          if (!silent) showToast("ok", msg);
           notify();
           void refreshState().then(function () {
-            maybePromptApprovalAfterInstall({
-              slug: installedId,
-              name: (entry && entry.name) || installedId,
-              version: installedVer,
-              requiresApproval: needsApproval,
-              permissionTier: res.permissionTier || entryTier,
-              requiredPermissions: reqPerms,
-              addedPermissions: res.addedPermissions,
-            });
+            if (!silent) {
+              maybePromptApprovalAfterInstall({
+                slug: installedId,
+                name: (entry && entry.name) || installedId,
+                version: installedVer,
+                requiresApproval: needsApproval,
+                permissionTier: res.permissionTier || entryTier,
+                requiredPermissions: reqPerms,
+                addedPermissions: res.addedPermissions,
+              });
+            }
           });
-          void checkMarketUpdates(false);
-        } else {
+          if (!silent) void checkMarketUpdates(false);
+        } else if (!silent) {
           showToast("danger", "安装失败: " + ((res && res.error) || "未知错误"));
         }
         return res;
       }).catch(function (err) {
-        fail("安装失败", err);
+        if (!silent) fail("安装失败", err);
         return { ok: false };
       });
     }
 
     function deletePlugin(slug, removeData) {
       var api = __root.y7nt && __root.y7nt.settings;
-      if (!api || typeof api.deletePlugin !== "function") return;
-      Promise.resolve(api.deletePlugin(slug, removeData)).then(function (res) {
+      if (!api || !isFn(api.deletePlugin)) return;
+      var checked = Boolean(removeData);
+      var callDelete = function () {
+        var payload = { deleteData: checked, revokePermissions: checked };
+        return Promise.resolve(api.deletePlugin(slug, payload)).catch(function (e) {
+          if (e && e.name === "TypeError") return api.deletePlugin(slug, checked);
+          throw e;
+        });
+      };
+      callDelete().then(function (res) {
         if (res && res.ok) {
-          store.pendingRestartSlugs.add(slug);
+          store.prS.add(slug);
+          store.sInst.delete(slug);
           var idx = findPluginIndex(slug);
           if (idx >= 0) store.plugins[idx].pendingDelete = true;
           var msg = "已标记删除 " + slug + "，重启 QQ 后生效";
@@ -1916,7 +2102,7 @@ export function serializeSettingsUiSource(): string {
 
     function copyRouterToken(labelEl) {
       var api = __root.y7nt && __root.y7nt.settings;
-      if (!api || typeof api.getRouterToken !== "function") return;
+      if (!api || !isFn(api.getRouterToken)) return;
       Promise.resolve(api.getRouterToken()).then(function (token) {
         if (!token) {
           showToast("danger", "Router 尚未就绪或无可用 Token");
@@ -1936,7 +2122,7 @@ export function serializeSettingsUiSource(): string {
 
     function openPath(kind) {
       var api = __root.y7nt && __root.y7nt.settings;
-      if (api && typeof api.openPath === "function") {
+      if (api && isFn(api.openPath)) {
         void api.openPath(kind);
       }
     }
@@ -1954,12 +2140,12 @@ export function serializeSettingsUiSource(): string {
     function syncBanners(restartBanner, noticeBanner) {
       if (store.restartMsg) {
         restartBanner.text.textContent = store.restartMsg;
-        restartBanner.bar.classList.add("is-visible");
+        cla(restartBanner.bar,"is-visible");
       } else {
-        restartBanner.bar.classList.remove("is-visible");
+        clr(restartBanner.bar,"is-visible");
       }
       if (noticeBanner && noticeBanner.bar && noticeBanner.bar.classList) {
-        noticeBanner.bar.classList.remove("is-visible");
+        clr(noticeBanner.bar,"is-visible");
       }
     }
 
@@ -1976,6 +2162,8 @@ export function serializeSettingsUiSource(): string {
       disableConflicts: disableConflicts,
       setPluginConfig: setPluginConfig,
       loadMarketList: loadMarketList,
+      switchMirrorAndRetry: switchMirrorAndRetry,
+      jumpToTab: jumpToTab,
       loadMarketSettings: loadMarketSettings,
       saveMarketSettings: saveMarketSettings,
       checkMarketUpdates: checkMarketUpdates,
@@ -1989,6 +2177,15 @@ export function serializeSettingsUiSource(): string {
       openPath: openPath,
       syncBanners: syncBanners,
     };
+  }
+
+  function makePolicyRow(policyList, ctrl, title, desc, key, buildPatch, restartHint, defaultVal) {
+    var row = el("div", "y7nt-policy-row"), text = el("div", "y7nt-policy-text"), sw = el("setting-switch");
+    ap(text, el("div", "y7nt-policy-title", title), el("div", "y7nt-policy-desc", desc));
+    sa(sw, "data-config-key", key); tog(sw, Boolean(defaultVal));
+    on(sw, "click", function () { var prev = ha(sw, ACT), next = !prev; tog(sw, next); ctrl.applyConfigPatch(buildPatch(next), sw, prev, restartHint); });
+    ap(row, text, sw); ap(policyList, row);
+    return sw;
   }
 
   function buildY7ntInfoPanel(view, ctrl) {
@@ -2010,9 +2207,9 @@ export function serializeSettingsUiSource(): string {
     var heroPills = el("div", "y7nt-pill-row");
     var versionPill = el("span", BG + "brand y7nt-badge-mono", "v" + Y7NT_VERSION);
     var securityPill = el("span", "y7nt-badge");
-    securityPill.style.display = "none";
+    sd(securityPill,"none");
     var kernelWarnPill = el("span", BG + "danger y7nt-badge-shield");
-    kernelWarnPill.style.display = "none";
+    sd(kernelWarnPill,"none");
     kernelWarnPill.innerHTML = WARNING_SVG;
     ap(kernelWarnPill, el("span", "", "内核权限已授权"));
     var wrapperPill = el("span", "y7nt-badge", "wrapper: ...");
@@ -2086,6 +2283,15 @@ export function serializeSettingsUiSource(): string {
     var milkyVal = el("span", "y7nt-kv-val", "OneBot v11 (y7nt-bot-onebot11) · Milky 可选兼容");
     makeMetaRow("推荐 Bot 协议", milkyVal);
 
+    var vnextSumVal = el("span", "y7nt-kv-val", "0 个");
+    makeMetaRow("vNext 插件", vnextSumVal);
+
+    var grantSumVal = el("span", "y7nt-kv-val", "扩展 0 · 内核 0");
+    makeMetaRow("权限授权统计", grantSumVal);
+
+    var dailyUpdVal = el("span", "y7nt-kv-val", "已启用");
+    makeMetaRow("每日更新检查", dailyUpdVal);
+
     ap(metaCard, metaList);
     ap(metaSec, metaCard);
     ap(root, metaSec);
@@ -2122,25 +2328,7 @@ export function serializeSettingsUiSource(): string {
     var policyCard = el("div", "y7nt-card");
     var policyList = el("div", "y7nt-policy-list");
 
-    function makePolicyRow(title, desc, key, buildPatch, restartHint, defaultVal) {
-      var row = el("div", "y7nt-policy-row");
-      var text = el("div", "y7nt-policy-text");
-      ap(text, el("div", "y7nt-policy-title", title), el("div", "y7nt-policy-desc", desc));
-      var sw = el("setting-switch");
-      sa(sw, "data-config-key", key);
-      safeToggleAttr(sw, ACT, Boolean(defaultVal));
-      on(sw, "click", function () {
-        var prev = sw.hasAttribute(ACT);
-        var next = !prev;
-        safeToggleAttr(sw, ACT, next);
-        ctrl.applyConfigPatch(buildPatch(next), sw, prev, restartHint);
-      });
-      ap(row, text, sw);
-      ap(policyList, row);
-      return sw;
-    }
-
-    var safeModeSw = makePolicyRow(
+    var safeModeSw = makePolicyRow(policyList, ctrl,
       "安全模式（零内核触碰 / 零端口 / 最低风控面）",
       "关闭 wrapper.node 挂钩与本地 Bot HTTP 端口；切换后需重启 QQ 生效",
       "securityProfile",
@@ -2148,7 +2336,7 @@ export function serializeSettingsUiSource(): string {
       true,
       true,
     );
-    var perfBoostSw = makePolicyRow(
+    var perfBoostSw = makePolicyRow(policyList, ctrl,
       "性能加速（轻量窗口跳过注入 / 分帧加载 / 后台节流）",
       "在托盘/浮窗/提示窗跳过重型脚本，并将渲染插件按每帧 4 个分片懒加载",
       "perfBoost",
@@ -2156,7 +2344,7 @@ export function serializeSettingsUiSource(): string {
       true,
       true,
     );
-    var autoThrottleSw = makePolicyRow(
+    var autoThrottleSw = makePolicyRow(policyList, ctrl,
       "慢插件自动熔断保护（连续阻塞 >25ms 自动隔离）",
       "监控插件 IPC/Hook 阻塞时长，连续超过阈值时自动隔离避免主线程卡顿",
       "autoThrottleSlowPlugins",
@@ -2164,7 +2352,7 @@ export function serializeSettingsUiSource(): string {
       false,
       true,
     );
-    var cssBoostSw = makePolicyRow(
+    var cssBoostSw = makePolicyRow(policyList, ctrl,
       "本地渲染轻量 CSS 优化（contain / content-visibility）",
       "默认关闭；开启后仅向本地渲染层应用 CSS 布局隔离优化，不触碰任何协议",
       "rendererCssBoost",
@@ -2184,13 +2372,17 @@ export function serializeSettingsUiSource(): string {
     var openData = makeBtn("y7nt-btn", FOLDER_SVG, "数据目录");
     var openLog = makeBtn("y7nt-btn", LOG_SVG, "启动日志");
     var exportDiag = makeBtn("y7nt-btn", COPY_SVG, "复制诊断信息");
+    var goPlugins = makeBtn("y7nt-btn", PLUGINS_ICON_SVG, "插件管理");
+    var goMarket = makeBtn("y7nt-btn", STORE_ICON_SVG, "插件商店");
     var refresh = makeBtn("y7nt-btn", REFRESH_SVG, "刷新");
     on(openPlugins.btn, "click", function () { ctrl.openPath("plugins"); });
     on(openData.btn, "click", function () { ctrl.openPath("data"); });
     on(openLog.btn, "click", function () { ctrl.openPath("bootLog"); });
     on(exportDiag.btn, "click", function () { ctrl.copyDiagnostics(); });
+    on(goPlugins.btn, "click", function () { ctrl.jumpToTab("y7nt-plugins"); });
+    on(goMarket.btn, "click", function () { ctrl.jumpToTab("y7nt-market"); });
     on(refresh.btn, "click", function () { void ctrl.refreshState(); });
-    ap(leftActions, openPlugins.btn, openData.btn, openLog.btn, exportDiag.btn);
+    ap(leftActions, openPlugins.btn, openData.btn, openLog.btn, exportDiag.btn, goPlugins.btn, goMarket.btn);
     ap(actionsStrip, leftActions, refresh.btn);
     ap(root, actionsStrip);
 
@@ -2200,8 +2392,8 @@ export function serializeSettingsUiSource(): string {
         lagVal.textContent = "暂无采样数据";
         preloadVal.textContent = "暂无采样数据";
         lazyVal.textContent = (__bootMeta && __bootMeta.settingsUiLazy) ? "已启用（按需加载）" : "内联模式";
-        perfTableWrap.style.display = "none";
-        perfEmpty.style.display = "block";
+        sd(perfTableWrap,"none");
+        sd(perfEmpty,"block");
         return;
       }
 
@@ -2216,10 +2408,10 @@ export function serializeSettingsUiSource(): string {
       }
 
       var bundleBytes =
-        typeof perf.preloadBundleBytes === "number" ? perf.preloadBundleBytes
-        : typeof perf.preloadSizeBytes === "number" ? perf.preloadSizeBytes
+        isNum(perf.preloadBundleBytes) ? perf.preloadBundleBytes
+        : isNum(perf.preloadSizeBytes) ? perf.preloadSizeBytes
         : null;
-      if (typeof perf.preloadBundleKb === "number" && Number.isFinite(perf.preloadBundleKb)) {
+      if (isNum(perf.preloadBundleKb) && Number.isFinite(perf.preloadBundleKb)) {
         preloadVal.textContent = perf.preloadBundleKb.toFixed(1) + " KB";
       } else if (bundleBytes !== null && Number.isFinite(bundleBytes)) {
         preloadVal.textContent = (bundleBytes / 1024).toFixed(1) + " KB";
@@ -2234,18 +2426,18 @@ export function serializeSettingsUiSource(): string {
 
       var rawPlugins = extractPerfPlugins(perf);
       if (rawPlugins.length === 0) {
-        perfTableWrap.style.display = "none";
-        perfEmpty.style.display = "block";
+        sd(perfTableWrap,"none");
+        sd(perfEmpty,"block");
         return;
       }
 
-      perfTableWrap.style.display = "block";
-      perfEmpty.style.display = "none";
+      sd(perfTableWrap,"block");
+      sd(perfEmpty,"none");
       for (var i = 0; i < rawPlugins.length; i++) {
         var row = rawPlugins[i] || {};
         var tr = el("tr");
         ap(tr, el("td", "y7nt-kv-val", row.slug || row.name || "unknown"));
-        var calls = typeof row.calls === "number" ? row.calls : (typeof row.count === "number" ? row.count : 0);
+        var calls = isNum(row.calls) ? row.calls : (isNum(row.count) ? row.count : 0);
         ap(tr, el("td", "num", String(calls)));
         var avg = row.avgMs !== undefined ? row.avgMs : row.meanMs;
         var peak = row.maxMs !== undefined ? row.maxMs : row.peakMs;
@@ -2285,48 +2477,48 @@ export function serializeSettingsUiSource(): string {
         var isSafeMode = securityProfile === "safe";
         var permsObj = state.permissions && typeof state.permissions === "object" ? state.permissions : null;
         var kernelActive = Boolean(permsObj && permsObj.kernelGrantsActive);
-        kernelWarnPill.style.display = "none";
+        sd(kernelWarnPill,"none");
         if (kernelActive) {
           var kernelHooked = Boolean(state.wrapperHooked || state.sessionAttached);
-          securityPill.style.display = "inline-flex";
+          sd(securityPill,"inline-flex");
           securityPill.className = BG + "danger y7nt-badge-shield";
           securityPill.textContent = "";
           securityPill.innerHTML = WARNING_SVG;
           ap(securityPill, el("span", "", kernelHooked ? "内核模式 · 已授权插件" : "内核权限已授权 · 重启后生效"));
           if (isSafeMode) {
-            wrapperPill.style.display = "none";
+            sd(wrapperPill,"none");
             wrapperPill.textContent = "";
           } else {
-            wrapperPill.style.display = "inline-flex";
+            sd(wrapperPill,"inline-flex");
             wrapperPill.textContent = state.wrapperHooked ? "wrapper: 已挂钩" : "wrapper: 未挂钩";
             wrapperPill.className = "y7nt-badge " + (state.wrapperHooked ? "y7nt-badge-ok" : "y7nt-badge-warn");
           }
         } else if (isSafeMode) {
-          securityPill.style.display = "inline-flex";
+          sd(securityPill,"inline-flex");
           securityPill.className = BG + "ok y7nt-badge-shield";
           securityPill.textContent = "";
           securityPill.innerHTML = SHIELD_SVG;
           ap(securityPill, el("span", "", "安全模式 · 零内核触碰"));
-          wrapperPill.style.display = "none";
+          sd(wrapperPill,"none");
           wrapperPill.textContent = "";
         } else if (securityProfile === "bot") {
-          securityPill.style.display = "inline-flex";
+          sd(securityPill,"inline-flex");
           securityPill.className = BG + "brand y7nt-badge-shield";
           securityPill.textContent = "";
           securityPill.innerHTML = BOT_SVG;
           ap(securityPill, el("span", "", "内核/Bot 模式"));
-          wrapperPill.style.display = "inline-flex";
+          sd(wrapperPill,"inline-flex");
           wrapperPill.textContent = state.wrapperHooked ? "wrapper: 已挂钩" : "wrapper: 未挂钩";
           wrapperPill.className = "y7nt-badge " + (state.wrapperHooked ? "y7nt-badge-ok" : "y7nt-badge-warn");
         } else {
-          securityPill.style.display = "none";
+          sd(securityPill,"none");
           securityPill.textContent = "";
-          wrapperPill.style.display = "inline-flex";
+          sd(wrapperPill,"inline-flex");
           wrapperPill.textContent = state.wrapperHooked ? "wrapper: 已挂钩" : "wrapper: 未挂钩";
           wrapperPill.className = "y7nt-badge " + (state.wrapperHooked ? "y7nt-badge-ok" : "y7nt-badge-warn");
         }
 
-        var mCount = typeof state.milkyActionsCount === "number" ? state.milkyActionsCount : 0;
+        var mCount = isNum(state.milkyActionsCount) ? state.milkyActionsCount : 0;
         var mVer = state.milkyVersion || "1.3.0";
         if (state.milkyLoaded) {
           milkyPill.textContent = "";
@@ -2343,15 +2535,35 @@ export function serializeSettingsUiSource(): string {
           milkyVal.textContent = "推荐 OneBot v11 (y7nt-bot-onebot11) · Milky 可选兼容（未加载）";
         }
 
-        // Render Permissions Ledger
+        // Render Permissions Ledger & compact summaries
         var grants = permsObj && isA(permsObj.grants) ? permsObj.grants : [];
+        var tier1Count = 0;
+        var tier2Count = 0;
+        for (var gc = 0; gc < grants.length; gc++) {
+          if (grants[gc] && grants[gc].tier === "kernel") tier2Count += 1;
+          else if (grants[gc] && grants[gc].tier === "elevated") tier1Count += 1;
+        }
+        grantSumVal.textContent = "Tier 1 扩展 " + tier1Count + " · Tier 2 内核 " + tier2Count;
+        var vnextNames = [];
+        for (var vi = 0; vi < ctrl.store.plugins.length; vi++) {
+          var vp = ctrl.store.plugins[vi];
+          if (vp && vp.pluginFormat === "vnext") vnextNames.push(vp.name || vp.slug);
+        }
+        vnextSumVal.textContent = vnextNames.length > 0
+          ? (vnextNames.length + " 个（" + vnextNames.slice(0, 4).join("、") + (vnextNames.length > 4 ? "…" : "") + "）")
+          : "0 个";
+        var ms = ctrl.store.mSet || {};
+        var updCnt = isA(ctrl.store.mUpd) ? ctrl.store.mUpd.length : 0;
+        dailyUpdVal.textContent = (ms.autoCheckUpdates !== false ? "已启用" : "已关闭")
+          + (ctrl.store.mSync ? " · 上次 " + ctrl.store.mSync : "")
+          + (updCnt > 0 ? " · 可更新 " + updCnt + " 项" : "");
         permList.textContent = "";
         if (grants.length === 0) {
-          permList.style.display = "none";
-          permEmpty.style.display = "block";
+          sd(permList,"none");
+          sd(permEmpty,"block");
         } else {
-          permList.style.display = "flex";
-          permEmpty.style.display = "none";
+          sd(permList,"flex");
+          sd(permEmpty,"none");
           for (var gi = 0; gi < grants.length; gi++) {
             (function (g) {
               var gRow = el("div", "y7nt-ledger-row");
@@ -2378,10 +2590,10 @@ export function serializeSettingsUiSource(): string {
         var perfBoostVal = state.perfBoost !== undefined ? state.perfBoost : (cfg.perfBoost !== undefined ? cfg.perfBoost : true);
         var autoThrottleVal = state.autoThrottleSlowPlugins !== undefined ? state.autoThrottleSlowPlugins : (cfg.autoThrottleSlowPlugins !== undefined ? cfg.autoThrottleSlowPlugins : true);
         var cssBoostVal = state.rendererCssBoost !== undefined ? state.rendererCssBoost : (cfg.rendererCssBoost !== undefined ? cfg.rendererCssBoost : false);
-        safeToggleAttr(safeModeSw, ACT, isSafeMode);
-        safeToggleAttr(perfBoostSw, ACT, Boolean(perfBoostVal));
-        safeToggleAttr(autoThrottleSw, ACT, Boolean(autoThrottleVal));
-        safeToggleAttr(cssBoostSw, ACT, Boolean(cssBoostVal));
+        tog(safeModeSw,isSafeMode);
+        tog(perfBoostSw,Boolean(perfBoostVal));
+        tog(autoThrottleSw,Boolean(autoThrottleVal));
+        tog(cssBoostSw,Boolean(cssBoostVal));
 
         var hasToken = Boolean(state.hasRouterToken);
         routerVal.textContent = state.routerUrl || (isSafeMode ? "安全模式（零端口）" : "未启动");
@@ -2400,6 +2612,7 @@ export function serializeSettingsUiSource(): string {
 
     ctrl.subscribe(sync);
     ap(view, root);
+    if (!ctrl.store.mLd) void ctrl.loadMarketSettings();
     sync();
   }
 
@@ -2432,16 +2645,43 @@ export function serializeSettingsUiSource(): string {
     var statEnabled = makeStat("已启用", "y7nt-stat-ok");
     var statDisabled = makeStat("已禁用", "");
     var statPendingApproval = makeStat("待授权", "y7nt-stat-warn");
-    statPendingApproval.wrap.style.display = "none";
-    var statPending = makeStat("待重启", "");
+    sd(statPendingApproval.wrap,"none");
+    var statPendingBtn = el("button", "y7nt-stat y7nt-stat-btn");
+    statPendingBtn.type = "button";
+    sa(statPendingBtn, "title", "点击筛选待重启插件");
+    ap(statPendingBtn, el("span", "", "待重启 "));
+    var statPendingNum = el("strong", "", "0");
+    ap(statPendingBtn, statPendingNum);
+    ap(statStrip, statPendingBtn);
+    var statPending = { wrap: statPendingBtn, num: statPendingNum };
     ap(headerMain, statStrip);
+    on(statPendingBtn, "click", function () {
+      var names = [];
+      for (var pi = 0; pi < ctrl.store.plugins.length; pi++) {
+        var pl = ctrl.store.plugins[pi];
+        if (pl && (pl.pendingDelete || pl.pendingRestart || ctrl.store.prS.has(pl.slug))) {
+          names.push(pl.name || pl.slug);
+        }
+      }
+      if (filterMode === "pending") {
+        filterMode = "all";
+      } else if (names.length > 0) {
+        filterMode = "pending";
+        ctrl.showToast("info", "待重启生效：" + names.join("、") + "，请重启 QQ");
+      } else {
+        ctrl.showToast("info", "当前无待重启插件");
+      }
+      tg(statPendingBtn, ACT, filterMode === "pending");
+      syncFilterPills();
+      renderList(true);
+    });
 
     var headerCta = el("div", "y7nt-plugins-header-cta");
     var installBtnObj = makeBtn(BT + "primary", UPLOAD_SVG, "安装本地插件");
     var fileInput = el("input");
     fileInput.type = "file";
     fileInput.accept = ".zip,.json";
-    fileInput.style.display = "none";
+    sd(fileInput,"none");
     ap(headerCta, installBtnObj.btn, el("span", "y7nt-plugins-hint", "支持 .zip / manifest.json · 可拖拽至此"), fileInput);
 
     ap(header, headerMain, headerCta);
@@ -2457,30 +2697,44 @@ export function serializeSettingsUiSource(): string {
     ap(conflictMain, conflictText);
     var conflictBtn = makeBtn(BT + "sm", "", "一键停用旧插件");
     var activeConflictVnextIds = [];
+    var disablingConflicts = false;
     on(conflictBtn.btn, "click", function () {
-      for (var ci = 0; ci < activeConflictVnextIds.length; ci++) {
-        void ctrl.disableConflicts(activeConflictVnextIds[ci]);
-      }
+      if (disablingConflicts || activeConflictVnextIds.length === 0) return;
+      disablingConflicts = true;
+      conflictBtn.btn.disabled = true;
+      var ids = activeConflictVnextIds.slice();
+      Promise.all(ids.map(function (id) { return ctrl.disableConflicts(id, { silentToast: true }); })).then(function (results) {
+        disablingConflicts = false;
+        conflictBtn.btn.disabled = false;
+        var okCount = 0;
+        var failCount = 0;
+        for (var i = 0; i < results.length; i++) {
+          if (results[i] && results[i].ok) okCount += 1;
+          else failCount += 1;
+        }
+        if (okCount > 0) {
+          ctrl.showToast(failCount > 0 ? "warn" : "ok", "已停用 " + okCount + " 组冲突旧插件" + (failCount > 0 ? "（失败 " + failCount + " 组）" : "") + "，重启 QQ 后生效");
+        } else {
+          ctrl.showToast("danger", "停用冲突插件失败");
+        }
+        void ctrl.refreshState();
+      });
     });
     ap(conflictBanner, conflictMain, conflictBtn.btn);
     ap(root, restartBanner.bar, conflictBanner);
 
     var expandedConfigs = new Set();
+    var expandedPages = new Set();
 
     // 3. Search & Segmented Filter Toolbar
     var toolbar = el("div", "y7nt-toolbar");
-    var searchBox = el("div", "y7nt-search-box");
-    ap(searchBox, svgSpan("y7nt-search-icon", SEARCH_SVG));
-    var searchInput = el("input", "y7nt-search-input");
-    searchInput.type = "search";
-    sa(searchInput, "placeholder", "搜索插件名称、slug 或描述...");
-    sa(searchInput, "aria-label", "搜索插件");
-    var searchClear = el("button", "y7nt-search-clear");
-    searchClear.type = "button";
-    sa(searchClear, "type", "button");
-    sa(searchClear, "aria-label", "清空搜索");
-    searchClear.innerHTML = CLEAR_SVG;
-    ap(searchBox, searchInput, searchClear);
+    var sbObj = makeSearchBox("搜索插件名称、slug 或描述...", "搜索插件", function (v) {
+      searchQuery = v;
+      renderList();
+    });
+    var searchBox = sbObj.box;
+    var searchInput = sbObj.input;
+    var searchClear = sbObj.clear;
 
     var filterBar = el("div", "y7nt-filter-bar");
     var filterDefs = [
@@ -2498,12 +2752,13 @@ export function serializeSettingsUiSource(): string {
         sa(pill, "type", "button");
         sa(pill, "data-filter", key);
         sa(pill, "aria-pressed", key === filterMode ? "true" : "false");
-        if (key === filterMode) pill.classList.add(ACT);
+        if (key === filterMode) cla(pill,ACT);
         ap(pill, el("span", "", label));
         var countEl = el("span", "y7nt-filter-count", "0");
         ap(pill, countEl);
         on(pill, "click", function () {
           filterMode = key;
+          tg(statPendingBtn, ACT, false);
           syncFilterPills();
           renderList();
         });
@@ -2515,35 +2770,38 @@ export function serializeSettingsUiSource(): string {
     ap(toolbar, searchBox, filterBar);
     ap(root, toolbar);
 
-    // 4. Plugin Card List
+    // 4. Plugin Card List & vNext Settings Pages
     var listEl = el("div", "y7nt-plugin-list");
-    ap(root, listEl);
+    var pagesSec = makeSection("扩展设置页");
+    var pagesList = el("div", "y7nt-plugin-list");
+    ap(pagesSec, pagesList);
+    sd(pagesSec, "none");
+    ap(root, listEl, pagesSec);
 
-    // 5. Refined Delete Confirmation Modal
-    var deleteModal = el("setting-modal");
-    sa(deleteModal, "data-title", "删除插件");
-    var modalBody = el("div", "y7nt-modal-body");
+    // 5. Refined Delete Confirmation Modal (accessible checkbox + permission cleanup)
+    var dmObj = makeModal("删除插件");
+    var deleteModal = dmObj.modal;
+    var modalBody = dmObj.body;
     ap(modalBody, el("div", "", "确定要标记删除以下插件？重启 QQ 后生效。"));
     var modalTarget = el("div", "y7nt-modal-target");
     var modalTargetName = el("strong", "", "");
     var modalTargetSep = el("span", "", " ");
     var modalTargetSlug = el("code", "", "");
     ap(modalTarget, modalTargetName, modalTargetSep, modalTargetSlug);
-    var deleteDataRow = el("div", "y7nt-modal-row");
-    ap(deleteDataRow, el("span", "", "同时删除该插件的数据目录"));
-    var deleteDataSwitch = el("setting-switch");
-    on(deleteDataSwitch, "click", function () {
-      var nextActive = !deleteDataSwitch.hasAttribute(ACT);
-      safeToggleAttr(deleteDataSwitch, ACT, nextActive);
-      deleteDataRow.classList.toggle("is-armed", nextActive);
+    var deleteDataRow = el("label", "y7nt-modal-row y7nt-modal-check");
+    var deleteDataCb = el("input");
+    deleteDataCb.type = "checkbox";
+    sa(deleteDataCb, "type", "checkbox");
+    sa(deleteDataCb, "data-delete-data", "1");
+    on(deleteDataCb, "change", function () {
+      tg(deleteDataRow, "is-armed", deleteDataCb.checked);
     });
-    ap(deleteDataRow, deleteDataSwitch);
+    ap(deleteDataRow, deleteDataCb, el("span", "", "同时清理插件数据与已授权权限"));
     var modalActions = el("div", "y7nt-modal-actions");
     var cancelDel = makeBtn("y7nt-btn", "", "取消");
     var confirmDel = makeBtn(BT + "danger", "", "确认删除");
     ap(modalActions, cancelDel.btn, confirmDel.btn);
     ap(modalBody, modalTarget, deleteDataRow, modalActions);
-    ap(deleteModal, modalBody);
     ap(root, deleteModal);
 
     // Wire events
@@ -2561,7 +2819,7 @@ export function serializeSettingsUiSource(): string {
       header.classList.toggle("is-dragover", Boolean(active));
     };
     on(header, "dragover", function (ev) {
-      if (ev && typeof ev.preventDefault === "function") ev.preventDefault();
+      pd(ev);
       if (ev && ev.dataTransfer) ev.dataTransfer.dropEffect = "copy";
       setDragOver(true);
     });
@@ -2569,7 +2827,7 @@ export function serializeSettingsUiSource(): string {
       setDragOver(false);
     });
     on(header, "drop", function (ev) {
-      if (ev && typeof ev.preventDefault === "function") ev.preventDefault();
+      pd(ev);
       setDragOver(false);
       var files = ev && ev.dataTransfer && ev.dataTransfer.files;
       var file = files && files[0];
@@ -2583,9 +2841,9 @@ export function serializeSettingsUiSource(): string {
     });
 
     // Keyboard shortcuts: '/' focuses search in 插件管理; 'Esc' closes modal or clears search
-    if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
-      if (__root.__y7ntPluginsKeyHandler && typeof document.removeEventListener === "function") {
-        document.removeEventListener("keydown", __root.__y7ntPluginsKeyHandler);
+    if (typeof document !== "undefined" && isFn(document.addEventListener)) {
+      if (__root.__y7ntPluginsKeyHandler && isFn(document.removeEventListener)) {
+        off(document,"keydown", __root.__y7ntPluginsKeyHandler);
       }
       var onPluginsKeyDown = function (ev) {
         if (!ev) return;
@@ -2593,7 +2851,7 @@ export function serializeSettingsUiSource(): string {
         if (ev.key === "Escape") {
           if (deleteModal.hasAttribute(ACT)) {
             pendingDeletePlugin = null;
-            safeToggleAttr(deleteModal, ACT, false);
+            tog(deleteModal,false);
             return;
           }
           var focused = (typeof document !== "undefined" && document.activeElement) || ev.target;
@@ -2601,9 +2859,9 @@ export function serializeSettingsUiSource(): string {
             if (searchInput.value) {
               searchInput.value = "";
               searchQuery = "";
-              searchClear.classList.remove("is-visible");
+              clr(searchClear,"is-visible");
               renderList();
-            } else if (typeof searchInput.blur === "function") {
+            } else if (isFn(searchInput.blur)) {
               searchInput.blur();
             }
           }
@@ -2615,40 +2873,25 @@ export function serializeSettingsUiSource(): string {
           if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || (tgt && tgt.isContentEditable)) {
             return;
           }
-          if (typeof ev.preventDefault === "function") ev.preventDefault();
-          if (typeof searchInput.focus === "function") searchInput.focus();
+          if (isFn(ev.preventDefault)) ev.preventDefault();
+          if (isFn(searchInput.focus)) searchInput.focus();
         }
       };
       __root.__y7ntPluginsKeyHandler = onPluginsKeyDown;
       on(document, "keydown", onPluginsKeyDown);
     }
 
-    function onSearchChange() {
-      searchQuery = String(searchInput.value || "");
-      searchClear.classList.toggle("is-visible", searchQuery.trim().length > 0);
-      renderList();
-    }
-    on(searchInput, "input", onSearchChange);
-    on(searchInput, "search", onSearchChange);
-    on(searchClear, "click", function () {
-      searchInput.value = "";
-      searchQuery = "";
-      searchClear.classList.remove("is-visible");
-      renderList();
-      if (typeof searchInput.focus === "function") searchInput.focus();
-    });
-
     on(cancelDel.btn, "click", function () {
       pendingDeletePlugin = null;
-      safeToggleAttr(deleteModal, ACT, false);
+      tog(deleteModal,false);
     });
     on(confirmDel.btn, "click", function () {
       if (!pendingDeletePlugin) return;
       var targetSlug = pendingDeletePlugin.slug;
-      var removeData = deleteDataSwitch.hasAttribute(ACT);
+      var removeData = Boolean(deleteDataCb.checked);
       pendingDeletePlugin = null;
-      safeToggleAttr(deleteModal, ACT, false);
-      deleteDataRow.classList.remove("is-armed");
+      tog(deleteModal,false);
+      clr(deleteDataRow,"is-armed");
       ctrl.deletePlugin(targetSlug, removeData);
     });
 
@@ -2687,14 +2930,16 @@ export function serializeSettingsUiSource(): string {
         pending: 0,
       };
       var pendingSet = new Set();
-      ctrl.store.pendingRestartSlugs.forEach(function (slug) {
+      ctrl.store.prS.forEach(function (slug) {
         pendingSet.add(slug);
       });
       for (var i = 0; i < plugins.length; i++) {
         var p = plugins[i];
         if (!p) continue;
-        if (p.pendingDelete) pendingSet.add(p.slug);
-        else if (p.disabled) counts.disabled += 1;
+        if (p.pendingDelete || p.pendingRestart) pendingSet.add(p.slug);
+        if (p.pendingDelete) {
+          // counted in pendingSet only
+        } else if (p.disabled) counts.disabled += 1;
         else if (isNeedsApproval(p)) counts.pendingApproval += 1;
         else counts.enabled += 1;
         if (isThemePlugin(p)) counts.theme += 1;
@@ -2705,6 +2950,7 @@ export function serializeSettingsUiSource(): string {
     }
 
     function matchesPlugin(p, key, q) {
+      if (key === "pending" && !(p.pendingDelete || p.pendingRestart || ctrl.store.prS.has(p.slug))) return false;
       if (key === "enabled" && (p.disabled || p.pendingDelete || isNeedsApproval(p))) return false;
       if (key === "disabled" && (!p.disabled || p.pendingDelete)) return false;
       if (key === "theme" && !isThemePlugin(p)) return false;
@@ -2732,7 +2978,7 @@ export function serializeSettingsUiSource(): string {
 
     function computeListSignature(plugins, latMap, q) {
       var parts = [filterMode, q];
-      ctrl.store.pendingRestartSlugs.forEach(function (slug) {
+      ctrl.store.prS.forEach(function (slug) {
         parts.push("pr:" + slug);
       });
       for (var i = 0; i < plugins.length; i++) {
@@ -2742,12 +2988,13 @@ export function serializeSettingsUiSource(): string {
         parts.push(
           p.slug + "|" + (p.name || "") + "|" + (p.version || "") + "|" + (p.type || "") + "|" + (p.category || "") + "|" +
           (p.pluginFormat || "") + "|" + (p.permissionTier || "") + "|" + (p.permissionStatus || "") + "|" +
-          (p.description || "") + "|" + (p.disabled ? 1 : 0) + "|" + (p.pendingDelete ? 1 : 0) + "|" +
+          (p.description || "") + "|" + (p.disabled ? 1 : 0) + "|" + (p.pendingDelete ? 1 : 0) + "|" + (p.pendingRestart ? 1 : 0) + "|" +
           (p.incompatible ? 1 : 0) + "|" + (p.replacedByShim ? 1 : 0) + "|" + (p.virtual ? 1 : 0) + "|" +
           (expandedConfigs.has(p.slug) ? 1 : 0) + "|" + (p.configValues ? JSON.stringify(p.configValues) : "") + "|" +
           (p.error || "") + "|" +
           (isA(p.missingPermissions) ? p.missingPermissions.join(",") : "") + "|" +
           (isA(p.addedPermissions) ? p.addedPermissions.join(",") : "") + "|" +
+          (isA(p.replaces) ? p.replaces.join(",") : "") + "|" +
           (isA(p.conflicts) ? p.conflicts.join(",") : "") + "|" +
           formatAuthorsText(p.authors) + "|" + normalizeSafeHttpUrl(p.repository) + "|" +
           (isA(p.dependencies) ? p.dependencies.join(",") : "") + "|" + (p.thumb || "") + "|" +
@@ -2779,10 +3026,10 @@ export function serializeSettingsUiSource(): string {
       var sig = computeListSignature(plugins, latMap, q);
       if (!force && sig === lastListSig) return;
       var activeEl = typeof document !== "undefined" ? document.activeElement : null;
-      if (!force && activeEl && typeof activeEl.getAttribute === "function" && activeEl.getAttribute("data-cfg-key")) {
+      if (!force && activeEl && isFn(activeEl.getAttribute) && activeEl.getAttribute("data-cfg-key")) {
         var apNode = activeEl.parentNode;
         while (apNode && apNode !== listEl) {
-          if (typeof apNode.getAttribute === "function" && apNode.getAttribute("data-config-for")) return;
+          if (isFn(apNode.getAttribute) && apNode.getAttribute("data-config-for")) return;
           apNode = apNode.parentNode;
         }
       }
@@ -2819,7 +3066,7 @@ export function serializeSettingsUiSource(): string {
           filterMode = "all";
           searchQuery = "";
           searchInput.value = "";
-          searchClear.classList.remove("is-visible");
+          clr(searchClear,"is-visible");
           syncFilterPills();
           renderList();
         });
@@ -2835,9 +3082,9 @@ export function serializeSettingsUiSource(): string {
           var hasCfg = cfgFields.length > 0;
           var card = el("div", "y7nt-plugin-card" + (hasCfg ? " y7nt-plugin-card-col" : ""));
           sa(card, "data-slug", p.slug);
-          if (p.disabled) card.classList.add("y7nt-plugin-disabled");
-          if (p.pendingDelete) card.classList.add("y7nt-plugin-deleted");
-          if (p.incompatible) card.classList.add("y7nt-plugin-incompatible");
+          if (p.disabled) cla(card,"y7nt-plugin-disabled");
+          if (p.pendingDelete) cla(card,"y7nt-plugin-deleted");
+          if (p.incompatible) cla(card,"y7nt-plugin-incompatible");
           var cardTop = hasCfg ? el("div", "y7nt-plugin-card-top") : card;
 
           var tile = el("div", "y7nt-plugin-tile " + hashTileClass(p.slug, p.replacedByShim));
@@ -2887,11 +3134,20 @@ export function serializeSettingsUiSource(): string {
           } else if (!needsApproval) {
             ap(head, el("span", BG + "ok", "已启用"));
           }
+          if (!p.pendingDelete && (p.pendingRestart || ctrl.store.prS.has(p.slug))) {
+            ap(head, el("span", BG + "warn", "待重启"));
+          }
+          if (isA(p.replaces) && p.replaces.length > 0) {
+            ap(head, el("span", BG + "brand", "替代: " + p.replaces.join(",")));
+          }
+          if (isA(p.conflicts) && p.conflicts.length > 0) {
+            ap(head, el("span", BG + "danger", "冲突: " + p.conflicts.join(",")));
+          }
           var lat = latMap[p.slug];
           if (lat) {
             var avg = lat.avgMs !== undefined ? lat.avgMs : lat.meanMs;
             var throttled = Boolean(lat.throttled || lat.isolated);
-            var slowCalls = typeof lat.slowCalls === "number" ? lat.slowCalls : 0;
+            var slowCalls = isNum(lat.slowCalls) ? lat.slowCalls : 0;
             ap(head, el(
               "span",
               "y7nt-badge y7nt-chip-latency " + (throttled ? "y7nt-badge-danger" : ""),
@@ -2925,9 +3181,9 @@ export function serializeSettingsUiSource(): string {
             sa(repoLink, "rel", "noopener noreferrer");
             sa(repoLink, "title", repoUrl);
             on(repoLink, "click", function (ev) {
-              if (ev && typeof ev.preventDefault === "function") ev.preventDefault();
+              pd(ev);
               var ll = __root.LiteLoader;
-              if (ll && ll.api && typeof ll.api.openExternal === "function") {
+              if (ll && ll.api && isFn(ll.api.openExternal)) {
                 ll.api.openExternal(repoUrl);
               }
             });
@@ -2971,7 +3227,7 @@ export function serializeSettingsUiSource(): string {
           }
           var sw = el("setting-switch");
           var enabled = !p.disabled;
-          safeToggleAttr(sw, ACT, enabled);
+          tog(sw,enabled);
           if (p.replacedByShim && p.virtual) {
             safeToggleAttr(sw, "is-disabled", true);
           } else {
@@ -2989,10 +3245,10 @@ export function serializeSettingsUiSource(): string {
               pendingDeletePlugin = p;
               modalTargetName.textContent = p.name || p.slug;
               modalTargetSlug.textContent = p.slug;
-              safeToggleAttr(deleteDataSwitch, ACT, false);
-              deleteDataRow.classList.remove("is-armed");
+              deleteDataCb.checked = false;
+              clr(deleteDataRow,"is-armed");
               syncThemeTokens(deleteModal);
-              safeToggleAttr(deleteModal, ACT, true);
+              tog(deleteModal,true);
             });
             ap(actions, del.btn);
           }
@@ -3003,114 +3259,82 @@ export function serializeSettingsUiSource(): string {
             if (expandedConfigs.has(p.slug)) {
               var cfgWrap = el("div", "y7nt-cfg-wrap");
               sa(cfgWrap, "data-config-for", p.slug);
-              var cfgVals = p.configValues && typeof p.configValues === "object" ? p.configValues : {};
-              for (var ci = 0; ci < cfgFields.length; ci++) {
-                (function (f) {
-                  var d = f.def;
-                  var row = el("div", "y7nt-cfg-row");
-                  var lblBox = el("div", "y7nt-policy-text");
-                  ap(lblBox, el("div", "y7nt-policy-title", d.title || d.label || f.key));
-                  if (d.description) ap(lblBox, el("div", "y7nt-policy-desc", d.description));
-                  ap(row, lblBox);
-                  var curVal = Object.prototype.hasOwnProperty.call(cfgVals, f.key) ? cfgVals[f.key] : d.default;
-                  var ctrlWrap = el("div", "y7nt-cfg-ctrl");
-                  var errEl = el("div", "y7nt-cfg-err");
-                  errEl.style.display = "none";
-                  function setCfgErr(msg) {
-                    errEl.textContent = msg || "";
-                    errEl.style.display = msg ? "block" : "none";
-                  }
-                  if (isA(d.enum)) {
-                    var sel = el("select", "y7nt-cfg-select");
-                    sa(sel, "data-cfg-key", f.key);
-                    var mIdx = d.enum.indexOf(curVal);
-                    for (var ei = 0; ei < d.enum.length; ei++) {
-                      var ov = String(d.enum[ei]);
-                      var opt = el("option", "", ov);
-                      opt.value = String(ei);
-                      if (mIdx === ei || (mIdx < 0 && String(curVal) === ov)) opt.selected = true;
-                      ap(sel, opt);
-                    }
-                    on(sel, "change", function () {
-                      var idx = parseInt(sel.value, 10);
-                      setCfgErr("");
-                      void ctrl.setPluginConfig(p.slug, f.key, idx >= 0 && idx < d.enum.length ? d.enum[idx] : sel.value);
-                    });
-                    ap(ctrlWrap, sel);
-                  } else if (d.type === "boolean") {
-                    var csw = el("setting-switch");
-                    sa(csw, "data-cfg-key", f.key);
-                    safeToggleAttr(csw, ACT, Boolean(curVal));
-                    on(csw, "click", function () {
-                      var nv = !csw.hasAttribute(ACT);
-                      safeToggleAttr(csw, ACT, nv);
-                      setCfgErr("");
-                      void ctrl.setPluginConfig(p.slug, f.key, nv);
-                    });
-                    ap(ctrlWrap, csw);
-                  } else if (d.type === "array" || d.type === "object") {
-                    var isObj = d.type === "object";
-                    var ta = el("textarea", isObj ? "y7nt-cfg-textarea y7nt-cfg-json" : "y7nt-cfg-textarea");
-                    sa(ta, "data-cfg-key", f.key);
-                    sa(ta, "placeholder", isObj ? "{}" : "每行或逗号分隔");
-                    if (isObj) {
-                      try { ta.value = curVal && typeof curVal === "object" && !isA(curVal) ? JSON.stringify(curVal, null, 2) : "{}"; } catch (_je) { ta.value = "{}"; }
-                    } else {
-                      ta.value = isA(curVal) ? curVal.join("\\n") : "";
-                    }
-                    on(ta, "change", function () {
-                      if (isObj) {
-                        var po;
-                        try { po = JSON.parse(String(ta.value || "{}")); } catch (_pe) { setCfgErr("JSON 格式错误"); return; }
-                        if (!po || typeof po !== "object" || isA(po)) { setCfgErr("需为 JSON 对象"); return; }
-                        setCfgErr("");
-                        void ctrl.setPluginConfig(p.slug, f.key, po);
-                      } else {
-                        var arr = String(ta.value || "").split(/[\\r\\n,]+/).map(function (s) { return s.trim(); }).filter(Boolean);
-                        setCfgErr("");
-                        void ctrl.setPluginConfig(p.slug, f.key, arr);
-                      }
-                    });
-                    ap(ctrlWrap, ta);
-                  } else if (d.type === "number" || d.type === "integer") {
-                    var ninp = el("input", "y7nt-cfg-input");
-                    ninp.type = "number";
-                    sa(ninp, "data-cfg-key", f.key);
-                    if (typeof d.minimum === "number") sa(ninp, "min", String(d.minimum));
-                    if (typeof d.maximum === "number") sa(ninp, "max", String(d.maximum));
-                    sa(ninp, "step", typeof d.multipleOf === "number" ? String(d.multipleOf) : (d.type === "integer" ? "1" : "any"));
-                    ninp.value = curVal !== undefined && curVal !== null ? String(curVal) : "";
-                    on(ninp, "change", function () {
-                      var num = Number(ninp.value);
-                      if (!String(ninp.value).trim() || !Number.isFinite(num)) { setCfgErr("请输入有效数字"); return; }
-                      if (d.type === "integer" && !Number.isInteger(num)) { setCfgErr("请输入整数"); return; }
-                      if (typeof d.minimum === "number" && num < d.minimum) { setCfgErr("不能小于 " + d.minimum); return; }
-                      if (typeof d.maximum === "number" && num > d.maximum) { setCfgErr("不能大于 " + d.maximum); return; }
-                      setCfgErr("");
-                      void ctrl.setPluginConfig(p.slug, f.key, num);
-                    });
-                    ap(ctrlWrap, ninp);
-                  } else {
-                    var tinp = el("input", "y7nt-cfg-input");
-                    tinp.type = d.secret === true ? "password" : "text";
-                    sa(tinp, "data-cfg-key", f.key);
-                    tinp.value = curVal !== undefined && curVal !== null ? String(curVal) : "";
-                    on(tinp, "change", function () {
-                      setCfgErr("");
-                      void ctrl.setPluginConfig(p.slug, f.key, tinp.value);
-                    });
-                    ap(ctrlWrap, tinp);
-                  }
-                  ap(ctrlWrap, errEl);
-                  ap(row, ctrlWrap);
-                  ap(cfgWrap, row);
-                })(cfgFields[ci]);
-              }
+              renderConfigFields(cfgWrap, cfgFields, p.configValues, p.slug, ctrl);
               ap(card, cfgWrap);
             }
           }
           ap(listEl, card);
         })(matched[mi]);
+      }
+    }
+
+    function renderSettingsPages() {
+      var st = ctrl.store.state;
+      var pages = st && isA(st.settingsPages) ? st.settingsPages : [];
+      pagesList.textContent = "";
+      if (pages.length === 0) {
+        sd(pagesSec, "none");
+        return;
+      }
+      sd(pagesSec, "flex");
+      var byId = {};
+      for (var ip = 0; ip < ctrl.store.plugins.length; ip++) {
+        var pl = ctrl.store.plugins[ip];
+        if (pl && pl.slug) byId[pl.slug] = pl;
+      }
+      for (var i = 0; i < pages.length; i++) {
+        (function (pg) {
+          if (!pg || !pg.id) return;
+          var pid = pg.pluginId || pg.id;
+          var card = el("div", "y7nt-card");
+          sa(card, "data-settings-page", pg.id);
+          var isOpen = expandedPages.has(pg.id);
+          var headBtn = el("button", "y7nt-page-head");
+          headBtn.type = "button";
+          sa(headBtn, "aria-expanded", isOpen ? "true" : "false");
+          var hLeft = el("div", "y7nt-pill-row");
+          var iconUrl = normalizeThumbUrl(pg.icon);
+          if (iconUrl) {
+            var pImg = el("img");
+            sa(pImg, "src", iconUrl);
+            sa(pImg, "alt", "");
+            pImg.style.width = "16px";
+            pImg.style.height = "16px";
+            ap(hLeft, pImg);
+          } else if (isStr(pg.icon) && pg.icon.trim() && pg.icon.indexOf("<") < 0 && pg.icon.indexOf(">") < 0) {
+            ap(hLeft, el("span", "y7nt-chip-dep", pg.icon.trim().slice(0, 6)));
+          }
+          ap(hLeft, el("span", "", pg.title || pg.id), el("span", BG + "mono", pid));
+          ap(headBtn, hLeft, el("span", "y7nt-meta-key", isOpen ? "收起" : "展开"));
+          on(headBtn, "click", function () {
+            if (expandedPages.has(pg.id)) expandedPages.delete(pg.id);
+            else expandedPages.add(pg.id);
+            renderSettingsPages();
+          });
+          ap(card, headBtn);
+          if (isOpen) {
+            var body = el("div", "y7nt-cfg-wrap");
+            var fields = isA(pg.fields) ? pg.fields : [];
+            if (fields.length > 0) {
+              var matchPl = byId[pid];
+              renderConfigFields(body, fields, matchPl && matchPl.configValues, pid, ctrl);
+            }
+            var safeUrl = normalizeSafeHttpUrl(pg.pageUrl);
+            if (safeUrl) {
+              var lnk = el("a", "y7nt-repo-link", "打开扩展页面");
+              sa(lnk, "href", safeUrl);
+              sa(lnk, "target", "_blank");
+              sa(lnk, "rel", "noopener noreferrer");
+              on(lnk, "click", function (ev) {
+                pd(ev);
+                openExt(safeUrl);
+              });
+              ap(body, lnk);
+            }
+            ap(card, body);
+          }
+          ap(pagesList, card);
+        })(pages[i]);
       }
     }
 
@@ -3130,17 +3354,19 @@ export function serializeSettingsUiSource(): string {
         }
         activeConflictVnextIds = order;
         conflictText.textContent = "检测到替代冲突：" + order.map(function (id) { return grp[id].n + " ↔ " + grp[id].t.join("、"); }).join("；") + " 同时启用";
-        conflictBanner.classList.add("is-visible");
+        cla(conflictBanner,"is-visible");
       } else {
         activeConflictVnextIds = [];
-        conflictBanner.classList.remove("is-visible");
+        clr(conflictBanner,"is-visible");
       }
       syncFilterPills();
       renderList();
+      renderSettingsPages();
     }
 
     ctrl.subscribe(sync);
     ap(view, root);
+    if (!ctrl.store.mLd) void ctrl.loadMarketSettings();
     sync();
   }
 
@@ -3175,12 +3401,16 @@ export function serializeSettingsUiSource(): string {
     var activeReq = null;
     function close() {
       activeReq = null;
-      safeToggleAttr(modal, ACT, false);
+      tog(modal,false);
     }
     on(modal, "click", function (ev) { if (ev && ev.target === modal) close(); });
     on(modal, "close", function () { activeReq = null; });
     if (typeof MutationObserver === "function") {
-      try { new MutationObserver(function () { if (!modal.hasAttribute(ACT)) activeReq = null; }).observe(modal, { attributes: true, attributeFilter: [ACT] }); } catch (_mo) {}
+      try {
+        var permObs = new MutationObserver(function () { if (!modal.hasAttribute(ACT)) activeReq = null; });
+        permObs.observe(modal, { attributes: true, attributeFilter: [ACT] });
+        modal._y7ntCloseObs = permObs;
+      } catch (_mo) {}
     }
     on(kernelBox, "change", function () {
       if (activeReq && activeReq.tier === "kernel") {
@@ -3230,7 +3460,7 @@ export function serializeSettingsUiSource(): string {
       kernelLabel.style.display = tier === "kernel" ? "flex" : "none";
       confirmBtn.btn.disabled = tier === "kernel";
       syncThemeTokens(modal);
-      safeToggleAttr(modal, ACT, true);
+      tog(modal,true);
     });
   }
 
@@ -3258,8 +3488,47 @@ export function serializeSettingsUiSource(): string {
     // 2. Persistent banners (transient messages use floating Toast)
     var updateBanner = makeBanner("y7nt-banner-info", INFO_SVG);
     sa(updateBanner.bar, "data-banner", "market-updates");
+    var batchUpdBtn = makeBtn(BT + "sm y7nt-btn-primary", "", "全部更新");
+    var batchUpdating = false;
+    var pendingUpdEntries = [];
+    on(batchUpdBtn.btn, "click", function () {
+      if (batchUpdating || pendingUpdEntries.length === 0) return;
+      batchUpdating = true;
+      batchUpdBtn.btn.disabled = true;
+      var queue = pendingUpdEntries.slice();
+      var total = queue.length;
+      var okCnt = 0;
+      var failCnt = 0;
+      var runNext = function (idx) {
+        if (idx >= total) {
+          batchUpdating = false;
+          batchUpdBtn.btn.disabled = false;
+          batchUpdBtn.label.textContent = "全部更新 (" + total + ")";
+          ctrl.showToast(failCnt > 0 ? "warn" : "ok", "更新完成：成功 " + okCnt + " 项" + (failCnt > 0 ? "，失败 " + failCnt + " 项" : ""));
+          void ctrl.refreshState();
+          void ctrl.checkMarketUpdates(false);
+          render();
+          return;
+        }
+        batchUpdBtn.label.textContent = "更新中 (" + (idx + 1) + "/" + total + ")...";
+        void ctrl.installFromMarket(queue[idx], { silentToast: true }).then(function (res) {
+          if (res && res.ok) okCnt += 1;
+          else failCnt += 1;
+          runNext(idx + 1);
+        });
+      };
+      runNext(0);
+    });
+    ap(updateBanner.bar, batchUpdBtn.btn);
+    var offlineBanner = makeBanner("", WARNING_SVG);
+    sa(offlineBanner.bar, "data-banner", "market-offline");
+    var switchRetryBtn = makeBtn(BT + "sm y7nt-btn-warn", REFRESH_SVG, "切换加速镜像并重试");
+    on(switchRetryBtn.btn, "click", function () {
+      void ctrl.switchMirrorAndRetry();
+    });
+    ap(offlineBanner.bar, switchRetryBtn.btn);
     var restartBanner = makeBanner("", WARNING_SVG);
-    ap(root, updateBanner.bar, restartBanner.bar);
+    ap(root, updateBanner.bar, offlineBanner.bar, restartBanner.bar);
 
     var settingsCard = el("div", "y7nt-card y7nt-market-settings");
     var mirrorWrap = el("div", "y7nt-market-mirror");
@@ -3268,6 +3537,7 @@ export function serializeSettingsUiSource(): string {
     var presetDefs = PRESET_DEFS;
     var presetSel = el("select", "y7nt-cfg-select");
     sa(presetSel, "data-market-preset", "1");
+    sa(presetSel, "aria-label", "GitHub 访问方式");
     for (var pi = 0; pi < presetDefs.length; pi++) {
       var pOpt = el("option", "", presetDefs[pi][1]);
       pOpt.value = presetDefs[pi][0];
@@ -3277,7 +3547,8 @@ export function serializeSettingsUiSource(): string {
     mirrorInput.type = "text";
     sa(mirrorInput, "placeholder", "https://your-mirror.example/");
     sa(mirrorInput, "data-market-mirror", "1");
-    mirrorInput.style.display = "none";
+    sa(mirrorInput, "aria-label", "自定义镜像前缀");
+    sd(mirrorInput,"none");
     var customDraftActive = false;
     var saveMirrorBtn = makeBtn(BT + "sm", "", "保存");
     function getPresetUrl(key) {
@@ -3310,7 +3581,7 @@ export function serializeSettingsUiSource(): string {
     sa(autoFallbackSw, "data-market-autofallback", "1");
     on(autoFallbackSw, "click", function () {
       var next = !autoFallbackSw.hasAttribute(ACT);
-      safeToggleAttr(autoFallbackSw, ACT, next);
+      tog(autoFallbackSw,next);
       void ctrl.saveMarketSettings({ autoFallbackMirror: next });
     });
     ap(fallbackWrap, autoFallbackSw);
@@ -3321,7 +3592,7 @@ export function serializeSettingsUiSource(): string {
     sa(autoSw, "data-market-autoupdate", "1");
     on(autoSw, "click", function () {
       var next = !autoSw.hasAttribute(ACT);
-      safeToggleAttr(autoSw, ACT, next);
+      tog(autoSw,next);
       void ctrl.saveMarketSettings({ autoCheckUpdates: next });
     });
     ap(autoWrap, autoSw);
@@ -3331,116 +3602,152 @@ export function serializeSettingsUiSource(): string {
     var mirrorStatusText = el("span", "", "");
     var mirrorStatusMeta = el("span", "y7nt-market-status-meta", "");
     ap(mirrorStatus, mirrorDot, mirrorStatusText, mirrorStatusMeta);
-    mirrorStatus.style.display = "none";
+    sd(mirrorStatus,"none");
     ap(settingsCard, mirrorWrap, fallbackWrap, autoWrap, mirrorStatus);
     ap(root, settingsCard);
 
     // 4. Source tabs + search + category pills
     var toolbar = el("div", "y7nt-toolbar");
     var srcTabs = el("div", "y7nt-src-tabs");
-    var srcBtns = {};
-    var srcDefs = [["official", "官方仓库"], ["community-v4", "LLQQNT 社区"]];
-    for (var si = 0; si < srcDefs.length; si++) {
-      (function (k, label) {
-        var b = el("button", "y7nt-filter-pill" + (k === sourceFilter ? " is-active" : ""), label);
-        b.type = "button";
-        sa(b, "data-source", k);
-        on(b, "click", function () {
-          sourceFilter = k;
-          render();
-        });
-        ap(srcTabs, b);
-        srcBtns[k] = b;
-      })(srcDefs[si][0], srcDefs[si][1]);
-    }
-    var searchBox = el("div", "y7nt-search-box");
-    ap(searchBox, svgSpan("y7nt-search-icon", SEARCH_SVG));
-    var searchInput = el("input", "y7nt-search-input");
-    searchInput.type = "search";
-    sa(searchInput, "placeholder", "搜索商店插件...");
-    on(searchInput, "input", function () {
-      searchQuery = String(searchInput.value || "");
-      render();
-    });
-    ap(searchBox, searchInput);
-    ap(toolbar, srcTabs, searchBox);
+    var srcBtns = mkPills(srcTabs, [["official", "官方仓库"], ["community-v4", "LLQQNT 社区"]], "data-source", sourceFilter, function (k) { sourceFilter = k; render(); });
+    ap(toolbar, srcTabs, makeSearchBox("搜索商店插件...", "搜索商店插件", function (v) { searchQuery = v; render(); }).box);
     ap(root, toolbar);
 
     var catBar = el("div", "y7nt-filter-bar");
-    var catBtns = {};
-    var catDefs = [
-      ["all", "全部"],
-      ["bot", "Bot"],
-      ["essentials", "日常"],
-      ["privacy", "隐私"],
-      ["theme", "主题"],
-      ["utility", "工具"],
-      ["devtools", "开发"],
-    ];
-    for (var ci = 0; ci < catDefs.length; ci++) {
-      (function (k, label) {
-        var b = el("button", "y7nt-filter-pill" + (k === catFilter ? " is-active" : ""), label);
-        b.type = "button";
-        sa(b, "data-category", k);
-        on(b, "click", function () {
-          catFilter = k;
-          render();
-        });
-        ap(catBar, b);
-        catBtns[k] = b;
-      })(catDefs[ci][0], catDefs[ci][1]);
-    }
+    var catBtns = mkPills(catBar, [["all", "全部"], ["bot", "Bot"], ["essentials", "日常"], ["privacy", "隐私"], ["theme", "主题"], ["utility", "工具"], ["devtools", "开发"]], "data-category", catFilter, function (k) { catFilter = k; render(); });
     ap(root, catBar);
 
-    // 5. Store cards container
     var listEl = el("div", "y7nt-plugin-list");
-    ap(root, listEl);
+    var detailObj = makeModal("插件详情", "market-detail");
+    var detailModal = detailObj.modal, detailBody = detailObj.body;
+    var warnObj = makeModal("安装风险提示", "market-confirm");
+    var warnModal = warnObj.modal, warnText = el("div", "y7nt-modal-target", ""), warnActs = el("div", "y7nt-modal-actions");
+    var warnCancel = makeBtn("y7nt-btn", "", "取消"), warnConfirm = makeBtn(BT + "danger", "", "仍要安装"), pendingWarnEntry = null;
+    ap(warnActs, warnCancel.btn, warnConfirm.btn); ap(warnObj.body, warnText, warnActs);
+    ap(root, listEl, detailModal, warnModal);
+    on(warnCancel.btn, "click", function () { pendingWarnEntry = null; tog(warnModal, false); });
+    on(warnConfirm.btn, "click", function () { var t = pendingWarnEntry; pendingWarnEntry = null; tog(warnModal, false); if (t) startInstall(t); });
+
+    function openDetailModal(e) {
+      detailBody.textContent = "";
+      ap(detailBody, el("div", "y7nt-hero-title", e.name || e.id));
+      if (e.description) ap(detailBody, el("div", "", e.description));
+      var grid = el("div", "y7nt-detail-grid");
+      var rows = [["版本", "v" + (e.version || "0.0.0")], ["作者", formatAuthorsText(e.authors || e.author)], ["协议", e.license ? String(e.license) : ""]];
+      var link = normalizeSafeHttpUrl(e.homepage || e.repo || e.repository);
+      var off = (e.source || "official") === "official";
+      rows.push(["SHA-256", e.sha256 ? String(e.sha256) : (off ? "官方仓库校验" : "社区无校验")]);
+      if (isA(e.replaces) && e.replaces.length) rows.push(["替代", e.replaces.join("、")]);
+      for (var r = 0; r < rows.length; r++) if (rows[r][1]) ap(grid, el("span", "y7nt-detail-k", rows[r][0]), el("span", "y7nt-detail-v", rows[r][1]));
+      if (link) ap(grid, el("span", "y7nt-detail-k", "仓库"), mkExtLink(link, link, "y7nt-repo-link y7nt-detail-v"));
+      if (isA(e.permissions) && e.permissions.length) {
+        var pw = el("div", "y7nt-pill-row");
+        for (var k = 0; k < e.permissions.length; k++) ap(pw, el("span", "y7nt-chip-dep", getPermMeta(e.permissions[k]).label + " (" + e.permissions[k] + ")"));
+        ap(grid, el("span", "y7nt-detail-k", "权限"), pw);
+      }
+      var cr = el("div", "y7nt-modal-actions"), cb = makeBtn("y7nt-btn", "", "关闭");
+      on(cb.btn, "click", function () { tog(detailModal, false); });
+      ap(cr, cb.btn); ap(detailBody, grid, cr);
+      sa(detailModal, "data-title", (e.name || e.id) + " 详情");
+      syncThemeTokens(detailModal); tog(detailModal, true);
+    }
+
+    function startInstall(e) {
+      installingIds.add(e.id); render();
+      void ctrl.installFromMarket(e).then(function () { installingIds.delete(e.id); render(); });
+    }
+
+    function requestInstall(e) {
+      var cm = (e.source || "official") === "community-v4", ar = Boolean(e.archived);
+      if (!cm && !ar) return startInstall(e);
+      warnText.textContent = (e.name || e.id) + "：" + (cm ? "来自 LLQQNT 社区，未经 SHA-256 校验。" : "") + (ar ? "已归档，可能不再维护。" : "");
+      pendingWarnEntry = e; syncThemeTokens(warnModal); tog(warnModal, true);
+    }
 
     function render() {
       ctrl.syncBanners(restartBanner);
-      var ms = ctrl.store.marketSettings || {};
+      var ms = ctrl.store.mSet || {};
       var cp = ms.mirrorPreset || (ms.mirrorPrefix ? "custom" : "direct");
       if (!customDraftActive && (typeof document === "undefined" || document.activeElement !== presetSel)) presetSel.value = cp;
       mirrorInput.style.display = (customDraftActive || presetSel.value === "custom" || cp === "custom") ? "inline-block" : "none";
       if (!customDraftActive && mirrorInput.value !== ms.mirrorPrefix && (typeof document === "undefined" || document.activeElement !== mirrorInput)) mirrorInput.value = ms.mirrorPrefix || "";
-      safeToggleAttr(autoFallbackSw, ACT, ms.autoFallbackMirror !== false);
-      safeToggleAttr(autoSw, ACT, ms.autoCheckUpdates !== false);
-      var am = ctrl.store.marketActiveMirror;
-      var syncedAt = ctrl.store.marketLastSyncedAt || "";
+      tog(autoFallbackSw,ms.autoFallbackMirror !== false);
+      tog(autoSw,ms.autoCheckUpdates !== false);
+      var am = ctrl.store.mMir;
+      var syncedAt = ctrl.store.mSync || "";
       if (am) {
-        mirrorDot.classList.toggle("is-fallback", Boolean(ctrl.store.marketFallbackUsed));
-        mirrorStatusText.textContent = (ctrl.store.marketFallbackUsed ? "已自动回退至：" : "当前生效通道：") + am;
+        mirrorDot.classList.toggle("is-fallback", Boolean(ctrl.store.mFb));
+        mirrorStatusText.textContent = (ctrl.store.mFb ? "已自动回退至：" : "当前生效通道：") + am;
         mirrorStatusMeta.textContent = syncedAt ? "同步于 " + syncedAt : "";
-        mirrorStatus.style.display = "flex";
+        sd(mirrorStatus,"flex");
       } else {
-        mirrorStatus.style.display = "none";
+        sd(mirrorStatus,"none");
       }
 
       var updMap = {};
-      var updates = ctrl.store.marketUpdates || [];
+      var updates = ctrl.store.mUpd || [];
+      pendingUpdEntries = [];
       if (updates.length > 0) {
         var ids = [];
-        for (var ui = 0; ui < updates.length; ui++) {
-          updMap[updates[ui].id] = updates[ui];
-          ids.push(updates[ui].id);
+        var entMap = {};
+        var allEnt = ctrl.store.mEnt || [];
+        for (var ei = 0; ei < allEnt.length; ei++) {
+          if (allEnt[ei] && allEnt[ei].id) entMap[allEnt[ei].id] = allEnt[ei];
         }
-        updateBanner.text.textContent = "发现 " + updates.length + " 个官方插件可更新：" + ids.join("、");
-        updateBanner.bar.classList.add("is-visible");
+        for (var ui = 0; ui < updates.length; ui++) {
+          var u = updates[ui];
+          updMap[u.id] = u;
+          ids.push(u.id);
+          pendingUpdEntries.push(entMap[u.id] || { id: u.id, name: u.name || u.id, source: "official", version: u.latestVersion });
+        }
+        updateBanner.text.textContent = "发现 " + updates.length + " 个官方仓库插件可更新：" + ids.join("、");
+        if (!batchUpdating) batchUpdBtn.label.textContent = "全部更新 (" + updates.length + ")";
+        cla(updateBanner.bar,"is-visible");
       } else {
-        updateBanner.bar.classList.remove("is-visible");
+        clr(updateBanner.bar,"is-visible");
       }
 
-      for (var sk in srcBtns) srcBtns[sk].classList.toggle(ACT, sk === sourceFilter);
-      for (var ck in catBtns) catBtns[ck].classList.toggle(ACT, ck === catFilter);
+      var allEntries = ctrl.store.mEnt || [];
+      var showOffline = Boolean(ctrl.store.mOff || (ctrl.store.mErr && allEntries.length > 0) || (isA(ctrl.store.mWrn) && ctrl.store.mWrn.length > 0));
+      if (showOffline) {
+        var warnMsg = ctrl.store.mErr
+          ? ("刷新失败，已保留上次列表（" + ctrl.store.mErr + "）")
+          : (ctrl.store.mOff ? "当前处于离线缓存模式" : ctrl.store.mWrn.join("；"));
+        offlineBanner.text.textContent = warnMsg;
+        switchRetryBtn.btn.disabled = Boolean(ctrl.store.mBus);
+        switchRetryBtn.label.textContent = (ms.mirrorPreset || "direct") === "direct" ? "切换加速镜像并重试" : "重试";
+        cla(offlineBanner.bar,"is-visible");
+      } else {
+        clr(offlineBanner.bar,"is-visible");
+      }
+
+      for (var sk in srcBtns) {
+        tg(srcBtns[sk], ACT, sk === sourceFilter);
+        sa(srcBtns[sk], "aria-pressed", sk === sourceFilter ? "true" : "false");
+      }
+      for (var ck in catBtns) {
+        tg(catBtns[ck], ACT, ck === catFilter);
+        sa(catBtns[ck], "aria-pressed", ck === catFilter ? "true" : "false");
+      }
 
       listEl.textContent = "";
-      if (ctrl.store.marketLoading) {
+      if (ctrl.store.mBus && allEntries.length === 0) {
         ap(listEl, el("div", "y7nt-empty", "正在加载插件商店..."));
         return;
       }
-      if (ctrl.store.marketError) {
+      if (ctrl.store.mErr && allEntries.length === 0) {
         var errBox = el("div", "y7nt-empty-state");
-        ap(errBox, svgSpan("", EMPTY_SVG), el("div", "y7nt-empty-title", ctrl.store.marketError === "market-unavailable" ? "插件商店模块未加载" : "加载失败"), el("div", "y7nt-empty-desc", ctrl.store.marketError === "market-unavailable" ? "当前运行环境未包含 @y7nt/plugin-market，请确认安装包完整后重试。" : ctrl.store.marketError));
+        ap(errBox, svgSpan("", EMPTY_SVG), el("div", "y7nt-empty-title", ctrl.store.mErr === "market-unavailable" ? "插件商店模块未加载" : "加载失败"), el("div", "y7nt-empty-desc", ctrl.store.mErr === "market-unavailable" ? "当前运行环境未包含 @y7nt/plugin-market，请确认安装包完整后重试。" : ctrl.store.mErr));
+        var errActs = el("div", "y7nt-empty-actions");
+        var retryBtn = makeBtn(BT + "primary y7nt-btn-sm", REFRESH_SVG, "重试");
+        on(retryBtn.btn, "click", function () { void ctrl.loadMarketList(true); });
+        ap(errActs, retryBtn.btn);
+        if ((ms.mirrorPreset || "direct") === "direct" && ctrl.store.mErr !== "market-unavailable") {
+          var swErrBtn = makeBtn(BT + "sm y7nt-btn-warn", REFRESH_SVG, "切换加速镜像并重试");
+          on(swErrBtn.btn, "click", function () { void ctrl.switchMirrorAndRetry(); });
+          ap(errActs, swErrBtn.btn);
+        }
+        ap(errBox, errActs);
         ap(listEl, errBox);
         return;
       }
@@ -3452,7 +3759,6 @@ export function serializeSettingsUiSource(): string {
       }
 
       var q = searchQuery.trim().toLowerCase();
-      var allEntries = ctrl.store.marketEntries || [];
       var shown = [];
       for (var i = 0; i < allEntries.length; i++) {
         var e = allEntries[i];
@@ -3483,7 +3789,10 @@ export function serializeSettingsUiSource(): string {
 
           var main = el("div", "y7nt-plugin-main");
           var head = el("div", "y7nt-plugin-head");
-          ap(head, el("span", "y7nt-plugin-name", e.name || e.id), el("span", BG + "mono", "v" + (e.version || "0.0.0")));
+          var nameEl = el("span", "y7nt-plugin-name", e.name || e.id);
+          nameEl.style.cursor = "pointer";
+          on(nameEl, "click", function () { openDetailModal(e); });
+          ap(head, nameEl, el("span", BG + "mono", "v" + (e.version || "0.0.0")));
           var isOfficial = (e.source || "official") === "official";
           ap(head, el("span", isOfficial ? BG + "brand" : "y7nt-badge", isOfficial ? "官方仓库" : "LLQQNT 社区"));
           if (e.tier === "elevated" || e.tier === "kernel") {
@@ -3496,18 +3805,18 @@ export function serializeSettingsUiSource(): string {
           }
           var upd = updMap[e.id];
           var installedPl = installedMap[e.id] || null;
-          var sessPl = (ctrl.store.sessionInstalled && ctrl.store.sessionInstalled.get(e.id)) || null;
+          var sessPl = (ctrl.store.sInst && ctrl.store.sInst.get(e.id)) || null;
           var installedVer = (installedPl && installedPl.version) || (sessPl && sessPl.version) || "";
           var isInstalled = Boolean(installedPl || sessPl);
           var hasNewerVer = Boolean(upd || (installedVer && e.version && compareSemver(e.version, installedVer) > 0));
           var needsApproval = sessPl
             ? Boolean(sessPl.needsApproval)
             : Boolean(installedPl && (installedPl.permissionStatus === "pending-approval" || installedPl.permissionStatus === "pending-reapproval"));
+          var isPendingDelete = Boolean(installedPl && installedPl.pendingDelete);
           var isPendingRestart = Boolean(
-            isInstalled && !needsApproval && (
+            isInstalled && !isPendingDelete && !needsApproval && (
               Boolean(installedPl && installedPl.pendingRestart) ||
-              Boolean(sessPl) ||
-              (ctrl.store.pendingRestartSlugs && ctrl.store.pendingRestartSlugs.has(e.id))
+              (!hasNewerVer && (Boolean(sessPl) || Boolean(ctrl.store.prS && ctrl.store.prS.has(e.id))))
             )
           );
           if (upd) {
@@ -3531,6 +3840,11 @@ export function serializeSettingsUiSource(): string {
             instBtn = makeBtn(BT + "sm", "", "安装中...");
             instBtn.btn.disabled = true;
             sa(instBtn.btn, "data-market-state", "installing");
+          } else if (isPendingDelete) {
+            instBtn = makeBtn(BT + "sm y7nt-btn-danger-ghost", "", "待删除");
+            instBtn.btn.disabled = true;
+            sa(instBtn.btn, "data-market-state", "pending-delete");
+            sa(instBtn.btn, "title", "已标记删除，重启 QQ 后生效");
           } else if (isInstalled && needsApproval) {
             instBtn = makeBtn(BT + "sm y7nt-btn-warn", "", "待授权");
             sa(instBtn.btn, "data-market-state", "pending-approval");
@@ -3560,12 +3874,7 @@ export function serializeSettingsUiSource(): string {
             instBtn = makeBtn(BT + "sm y7nt-btn-primary", "", "更新" + (nextVer ? " v" + nextVer : ""));
             sa(instBtn.btn, "data-market-state", "update");
             on(instBtn.btn, "click", function () {
-              installingIds.add(e.id);
-              render();
-              void ctrl.installFromMarket(e).then(function () {
-                installingIds.delete(e.id);
-                render();
-              });
+              requestInstall(e);
             });
           } else if (isInstalled) {
             instBtn = makeBtn(BT + "sm y7nt-btn-installed", "", "✓ 已安装");
@@ -3575,15 +3884,13 @@ export function serializeSettingsUiSource(): string {
             instBtn = makeBtn(BT + "sm y7nt-btn-primary", "", "安装");
             sa(instBtn.btn, "data-market-state", "install");
             on(instBtn.btn, "click", function () {
-              installingIds.add(e.id);
-              render();
-              void ctrl.installFromMarket(e).then(function () {
-                installingIds.delete(e.id);
-                render();
-              });
+              requestInstall(e);
             });
           }
-          ap(actions, instBtn.btn);
+          var detailBtn = makeBtn(BT + "sm", "", "详情");
+          sa(detailBtn.btn, "data-market-detail", e.id);
+          on(detailBtn.btn, "click", function () { openDetailModal(e); });
+          ap(actions, instBtn.btn, detailBtn.btn);
 
           ap(card, tile, main, actions);
           ap(listEl, card);
@@ -3602,8 +3909,8 @@ export function serializeSettingsUiSource(): string {
 
   function isSettingsRoute() {
     var loc = __root.location || {};
-    var hash = typeof loc.hash === "string" ? loc.hash : "";
-    var pathname = typeof loc.pathname === "string" ? loc.pathname : "";
+    var hash = isStr(loc.hash) ? loc.hash : "";
+    var pathname = isStr(loc.pathname) ? loc.pathname : "";
     return hash.includes("#/setting") || pathname.includes("/setting");
   }
 
@@ -3631,7 +3938,7 @@ export function serializeSettingsUiSource(): string {
       var ch = nodes[k];
       if (!ch || ch.nodeType !== 1) continue;
       var isIcon = Boolean(
-        (ch.classList && typeof ch.classList.contains === "function" && ch.classList.contains("q-icon")) ||
+        (ch.classList && isFn(ch.classList.contains) && ch.classList.contains("q-icon")) ||
         (ch.tagName && String(ch.tagName).toUpperCase() === "SVG")
       );
       if (isIcon) continue;
@@ -3655,7 +3962,7 @@ export function serializeSettingsUiSource(): string {
   function createNavItem(slug, name, iconHtml, iconUrl, view) {
     var template = mountedTabs.settingTab && mountedTabs.settingTab.querySelector(".nav-item");
     var navItem;
-    if (template && typeof template.cloneNode === "function") {
+    if (template && isFn(template.cloneNode)) {
       navItem = template.cloneNode(true);
     } else {
       navItem = document.createElement("div");
@@ -3668,19 +3975,20 @@ export function serializeSettingsUiSource(): string {
       navItem.appendChild(nameWrap);
     }
     if (navItem.classList) {
-      navItem.classList.remove("nav-item-active");
-      navItem.classList.add("y7nt-nav-item");
+      clr(navItem,"nav-item-active");
+      cla(navItem,"y7nt-nav-item");
     }
-    navItem.setAttribute("data-slug", slug);
+    sa(navItem,"data-slug", slug);
 
     var qIcon = navItem.querySelector ? navItem.querySelector(".q-icon") : null;
     if (qIcon) {
+      var safeIconUrl = iconUrl ? normalizeThumbUrl(iconUrl) : "";
       if (iconHtml) {
         qIcon.innerHTML = iconHtml;
-      } else if (iconUrl) {
+      } else if (safeIconUrl) {
         qIcon.textContent = "";
         var img = document.createElement("img");
-        img.src = iconUrl;
+        img.src = safeIconUrl;
         img.alt = "";
         img.style.width = "18px";
         img.style.height = "18px";
@@ -3703,16 +4011,16 @@ export function serializeSettingsUiSource(): string {
       mountedTabs.settingView.textContent = "";
       mountedTabs.settingView.appendChild(view);
       if (mountedTabs.nativeView && mountedTabs.nativeView.style) {
-        mountedTabs.nativeView.style.display = "none";
+        sd(mountedTabs.nativeView,"none");
       }
       if (mountedTabs.settingView.style) {
-        mountedTabs.settingView.style.display = "block";
+        sd(mountedTabs.settingView,"block");
       }
       mountedTabs.settingView.scrollTop = 0;
       if (view) view.scrollTop = 0;
       var sc = mountedTabs.settingView.parentElement;
       for (var sh = 0; sc && sh < 4; sh++) {
-        if ((typeof sc.scrollTop === "number" && sc.scrollTop !== 0) || (sc.classList && (sc.classList.contains("content") || sc.classList.contains("setting-main__content") || sc.classList.contains("q-scroll-view")))) {
+        if ((isNum(sc.scrollTop) && sc.scrollTop !== 0) || (sc.classList && (sc.classList.contains("content") || sc.classList.contains("setting-main__content") || sc.classList.contains("q-scroll-view")))) {
           sc.scrollTop = 0;
         }
         sc = sc.parentElement;
@@ -3724,7 +4032,7 @@ export function serializeSettingsUiSource(): string {
       for (var i = 0; i < allItems.length; i++) {
         if (allItems[i].classList) allItems[i].classList.remove("nav-item-active");
       }
-      if (navItem.classList) navItem.classList.add("nav-item-active");
+      if (navItem.classList) cla(navItem,"nav-item-active");
     });
 
     if (mountedTabs.navBar) {
@@ -3735,7 +4043,7 @@ export function serializeSettingsUiSource(): string {
 
   function invokePluginSettingsTab(entry) {
     if (!mountedTabs.navBar || !mountedTabs.settingView) return false;
-    if (!entry || !entry.module || typeof entry.module.onSettingWindowCreated !== "function") {
+    if (!entry || !entry.module || !isFn(entry.module.onSettingWindowCreated)) {
       return false;
     }
     if (mountedTabs.invokedSlugs.has(entry.slug)) {
@@ -3743,7 +4051,7 @@ export function serializeSettingsUiSource(): string {
     }
     mountedTabs.invokedSlugs.add(entry.slug);
     var view = document.createElement("div");
-    view.classList.add("tab-view", entry.slug);
+    cla(view,"tab-view", entry.slug);
     var thumbUrl = entry.thumb || "";
     createNavItem(entry.slug, entry.name || entry.slug, thumbUrl ? "" : DEFAULT_PLUGIN_SVG, thumbUrl, view);
     try {
@@ -3780,7 +4088,7 @@ export function serializeSettingsUiSource(): string {
       disconnectSettingsObserver();
       return true;
     }
-    settingTab.setAttribute("data-y7nt-settings-mounted", "1");
+    sa(settingTab,"data-y7nt-settings-mounted", "1");
     disconnectSettingsObserver();
     injectPanelStyles();
 
@@ -3788,11 +4096,11 @@ export function serializeSettingsUiSource(): string {
     var settingTitle = document.querySelector(".setting-main .setting-title");
 
     var navBar = document.createElement("div");
-    navBar.classList.add("nav-bar", "liteloader", "y7nt-nav-bar");
+    cla(navBar,"nav-bar", "liteloader", "y7nt-nav-bar");
     navBar.appendChild(el("div", "y7nt-nav-group-label", "Y7NT"));
     var settingView = document.createElement("div");
-    settingView.classList.add("q-scroll-view", "scroll-view--show-scrollbar", "liteloader", "y7nt-setting-view");
-    settingView.style.display = "none";
+    cla(settingView,"q-scroll-view", "scroll-view--show-scrollbar", "liteloader", "y7nt-setting-view");
+    sd(settingView,"none");
 
     settingTab.appendChild(navBar);
     mainContent.appendChild(settingView);
@@ -3808,7 +4116,7 @@ export function serializeSettingsUiSource(): string {
     // Delegate clicks on native QQ setting nav items to restore native view
     settingTab.addEventListener("click", function (event) {
       var target = event && event.target;
-      var navItem = target && typeof target.closest === "function" ? target.closest(".nav-item") : null;
+      var navItem = target && isFn(target.closest) ? target.closest(".nav-item") : null;
       if (!navItem) return;
       var parent = navItem.parentElement;
       var isY7ntTab = Boolean(
@@ -3818,10 +4126,10 @@ export function serializeSettingsUiSource(): string {
       );
       if (isY7ntTab) return;
       if (mountedTabs.nativeView && mountedTabs.nativeView.style) {
-        mountedTabs.nativeView.style.display = "block";
+        sd(mountedTabs.nativeView,"block");
       }
       if (mountedTabs.settingView && mountedTabs.settingView.style) {
-        mountedTabs.settingView.style.display = "none";
+        sd(mountedTabs.settingView,"none");
       }
       var nameEl = navItem.querySelector ? navItem.querySelector(".name") : null;
       if (nameEl) updateSettingTitleText(mountedTabs.settingTitle, nameEl.textContent || "");
@@ -3829,7 +4137,7 @@ export function serializeSettingsUiSource(): string {
       for (var i = 0; i < allItems.length; i++) {
         if (allItems[i].classList) allItems[i].classList.remove("nav-item-active");
       }
-      if (navItem.classList) navItem.classList.add("nav-item-active");
+      if (navItem.classList) cla(navItem,"nav-item-active");
       mountedTabs.activeSlug = null;
     });
 
@@ -3837,17 +4145,17 @@ export function serializeSettingsUiSource(): string {
     var controller = createY7ntController();
     createPermissionModal(mainContent, controller);
     var y7ntInfoView = document.createElement("div");
-    y7ntInfoView.classList.add("tab-view", "y7nt_config_view");
+    cla(y7ntInfoView,"tab-view", "y7nt_config_view");
     createNavItem("y7nt", "Y7NT 信息", Y7NT_LOGO_SVG, "", y7ntInfoView);
     buildY7ntInfoPanel(y7ntInfoView, controller);
 
     var y7ntPluginsView = document.createElement("div");
-    y7ntPluginsView.classList.add("tab-view", "y7nt_plugins_view");
+    cla(y7ntPluginsView,"tab-view", "y7nt_plugins_view");
     createNavItem("y7nt-plugins", "插件管理", PLUGINS_ICON_SVG, "", y7ntPluginsView);
     buildY7ntPluginsPanel(y7ntPluginsView, controller);
 
     var y7ntMarketView = document.createElement("div");
-    y7ntMarketView.classList.add("tab-view", "y7nt_market_view");
+    cla(y7ntMarketView,"tab-view", "y7nt_market_view");
     var marketNav = createNavItem("y7nt-market", "插件商店", STORE_ICON_SVG, "", y7ntMarketView);
     buildY7ntMarketPanel(y7ntMarketView, controller);
     var marketBooted = false;
@@ -3894,24 +4202,24 @@ export function serializeSettingsUiSource(): string {
     var onRoute = function () {
       ensureSettingsMounted();
     };
-    if (typeof __root.addEventListener === "function") {
-      __root.addEventListener("hashchange", onRoute);
-      __root.addEventListener("popstate", onRoute);
+    if (isFn(__root.addEventListener)) {
+      on(__root,"hashchange", onRoute);
+      on(__root,"popstate", onRoute);
       __root.addEventListener("beforeunload", function () {
         disconnectSettingsObserver();
-        if (typeof __root.removeEventListener === "function") {
-          __root.removeEventListener("hashchange", onRoute);
-          __root.removeEventListener("popstate", onRoute);
+        if (isFn(__root.removeEventListener)) {
+          off(__root,"hashchange", onRoute);
+          off(__root,"popstate", onRoute);
         }
       }, { once: true });
     }
-    if (__root.navigation && typeof __root.navigation.addEventListener === "function") {
+    if (__root.navigation && isFn(__root.navigation.addEventListener)) {
       try {
-        __root.navigation.addEventListener("navigatesuccess", onRoute);
+        on(__root.navigation,"navigatesuccess", onRoute);
       } catch (_e) {}
     }
-    if (typeof document !== "undefined" && document.readyState === "loading" && typeof document.addEventListener === "function") {
-      document.addEventListener("DOMContentLoaded", onRoute, { once: true });
+    if (typeof document !== "undefined" && document.readyState === "loading" && isFn(document.addEventListener)) {
+      on(document,"DOMContentLoaded", onRoute, { once: true });
     } else {
       ensureSettingsMounted();
     }
@@ -3923,16 +4231,16 @@ export function serializeSettingsUiSource(): string {
       if (!entry || !entry.slug) return;
       registryEntries.set(entry.slug, entry);
       if (entry.module) {
-        if (typeof entry.module.onVueComponentMount === "function") vueMountListeners.add(entry.module.onVueComponentMount);
-        if (typeof entry.module.onVueComponentUnmount === "function") vueUnmountListeners.add(entry.module.onVueComponentUnmount);
+        if (isFn(entry.module.onVueComponentMount)) vueMountListeners.add(entry.module.onVueComponentMount);
+        if (isFn(entry.module.onVueComponentUnmount)) vueUnmountListeners.add(entry.module.onVueComponentUnmount);
         var actSet = __root.__y7ntActivatedRenderers || (__root.__y7ntActivatedRenderers = new Set());
         if (!actSet.has(entry.slug)) {
-          var actT = typeof entry.module.activate === "function" ? entry.module : (entry.module.default && typeof entry.module.default.activate === "function" ? entry.module.default : null);
+          var actT = isFn(entry.module.activate) ? entry.module : (entry.module.default && isFn(entry.module.default.activate) ? entry.module.default : null);
           if (actT) {
             actSet.add(entry.slug);
             try {
               var ar = actT.activate();
-              if (ar && typeof ar.then === "function") ar.catch(function (ae) { console.error("[Y7NT]", entry.slug, ae); });
+              if (ar && isFn(ar.then)) ar.catch(function (ae) { console.error("[Y7NT]", entry.slug, ae); });
             } catch (ae) { console.error("[Y7NT]", entry.slug, ae); }
           }
         }
@@ -3944,13 +4252,13 @@ export function serializeSettingsUiSource(): string {
       }
     },
     onVueComponentMount: function (fn) {
-      if (typeof fn !== "function") return function () {};
+      if (!isFn(fn)) return function () {};
       vueMountListeners.add(fn);
       maybeInstallVueProxyHook();
       return function () { vueMountListeners.delete(fn); };
     },
     onVueComponentUnmount: function (fn) {
-      if (typeof fn !== "function") return function () {};
+      if (!isFn(fn)) return function () {};
       vueUnmountListeners.add(fn);
       maybeInstallVueProxyHook();
       return function () { vueUnmountListeners.delete(fn); };

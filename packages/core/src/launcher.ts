@@ -22,6 +22,7 @@ import {
 import {
   FRAMEWORK_BUNDLE_PRELOAD_ID,
   canAssignExports,
+  compareVersionsConfig,
   createDaemonBridge,
   createPerfProfiler,
   createPermissionManager,
@@ -36,6 +37,7 @@ import {
   type ProcessGuardInput,
   type ProcessGuardResult,
   type ResolvedProfile,
+  type VersionsConfigSnapshot,
   type Y7NTHost,
   type Y7NTHostOptions,
 } from "./index";
@@ -96,6 +98,15 @@ import {
 } from "./launcher/runtime-state";
 
 export { Y7NT_VERSION, buildLivePreloadBundleCode };
+export {
+  createRuntimeStateController,
+  mountMilkyPlugin,
+} from "./launcher/runtime-state";
+export {
+  executePendingPluginDeletions,
+  parseDeleteFlags,
+  sanitizeSettingsPages,
+} from "./launcher/compat-loader";
 export type {
   LiveIpcCallback,
   LiveIpcCallbackInput,
@@ -275,14 +286,34 @@ interface MarketInstalledPluginInfo {
   dir?: string;
 }
 
+interface MarketScheduleOptions {
+  initialDelayMs?: number;
+  onError?: (err: unknown) => void;
+}
+
 interface MarketModuleExports {
   createMarketService?: (options: {
     profileDir: string;
     getInstalledPlugins?: () => MarketInstalledPluginInfo[];
   }) => MarketIpcBridge & {
-    scheduleDailyCheck?: () => void;
+    scheduleDailyCheck?: (options?: MarketScheduleOptions) => (() => void) | void;
     dispose?: () => void;
   };
+}
+
+function resolveVersionsConfigPath(resourcesPath: string): string | undefined {
+  if (!resourcesPath) return undefined;
+  const candidates = [
+    resolve(resourcesPath, "..", "..", "config.json"),
+    resolve(resourcesPath, "..", "versions", "config.json"),
+    resolve(resourcesPath, "versions", "config.json"),
+  ];
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  return undefined;
 }
 
 export function startLiveLauncher(
@@ -380,11 +411,9 @@ export function startLiveLauncher(
   const kernelGrantPluginIds = enabledVNextIds.filter((id) =>
     permissionManager.hasKernelGrants([id]),
   );
-  const kernelGrantsActive =
-    isSafeMode &&
-    kernelGrantPluginIds.length > 0 &&
-    permissionManager.hasKernelGrants(enabledVNextIds);
+  const kernelGrantsActive = isSafeMode && kernelGrantPluginIds.length > 0;
   const activateKernel = !isSafeMode || kernelGrantsActive;
+  const versionsConfigPath = resolveVersionsConfigPath(resourcesPath);
 
   const host = createY7NTHost({
     process: guardInput,
@@ -393,6 +422,7 @@ export function startLiveLauncher(
     mode: options.mode,
     hostVersion: Y7NT_VERSION,
     platform: hostPlatform,
+    versionsConfigPath,
     installDlopenHook: false,
     autoLoadPlugins: false,
     native: nativeOptions as Y7NTHostOptions["native"],
@@ -430,6 +460,9 @@ export function startLiveLauncher(
   const logBoot = createBootLogger(bootLogPath, () => currentRouterToken);
   const runtimePath = join(host.profile.configs, "y7nt-runtime.json");
   const startedAt = new Date().toISOString();
+  const prevVersionsConfig: VersionsConfigSnapshot | undefined = readJsonFile<{
+    versionsConfigSnapshot?: VersionsConfigSnapshot;
+  }>(runtimePath, {}).versionsConfigSnapshot;
 
   const runtimeState = createRuntimeStateController({
     runtimePath,
@@ -437,6 +470,16 @@ export function startLiveLauncher(
     log: logBoot,
   });
   runtimeStateRef = runtimeState;
+
+  if (host.versionsConfig) {
+    const versionReport = compareVersionsConfig(prevVersionsConfig, host.versionsConfig);
+    for (const notice of versionReport.notices) {
+      logBoot(
+        notice.severity === "warn" ? "WARN" : "INFO",
+        `[updater-watch] ${notice.message}`,
+      );
+    }
+  }
 
   logBoot(
     "INFO",
@@ -489,7 +532,10 @@ export function startLiveLauncher(
   let liteLoaderGlobal: Record<string, unknown> | undefined;
   let daemonBridge: DaemonBridge | undefined;
   let marketServiceCache:
-    | (MarketIpcBridge & { scheduleDailyCheck?: () => void; dispose?: () => void })
+    | (MarketIpcBridge & {
+        scheduleDailyCheck?: (options?: MarketScheduleOptions) => (() => void) | void;
+        dispose?: () => void;
+      })
     | null
     | undefined;
   const vnextById = new Map<string, DiscoveredVNextPlugin>(
@@ -718,7 +764,9 @@ export function startLiveLauncher(
         profileDir: host.profile.root,
         getInstalledPlugins: () => {
           const out: MarketInstalledPluginInfo[] = [];
-          for (const entry of discoveredVNext) {
+          const seenIds = new Set<string>();
+          for (const entry of vnextById.values()) {
+            seenIds.add(entry.manifest.id);
             out.push({
               id: entry.manifest.id,
               version: entry.manifest.version,
@@ -730,7 +778,22 @@ export function startLiveLauncher(
               dir: entry.pluginDir,
             });
           }
+          for (const pending of pendingRestartV4.values()) {
+            const rec = pending.record;
+            if (seenIds.has(rec.manifest.slug)) continue;
+            seenIds.add(rec.manifest.slug);
+            out.push({
+              id: rec.manifest.slug,
+              version: rec.manifest.version,
+              source: "community-v4",
+              permissions: [...pending.rawPermissions],
+              name: rec.manifest.name,
+              dir: rec.path.plugin,
+            });
+          }
           for (const rec of compatPluginsRef) {
+            if (seenIds.has(rec.manifest.slug)) continue;
+            seenIds.add(rec.manifest.slug);
             out.push({
               id: rec.manifest.slug,
               version: rec.manifest.version,
@@ -768,6 +831,69 @@ export function startLiveLauncher(
   addCleanup(() => {
     perfProfiler.dispose();
   });
+
+  if (host.runtime) {
+    const buildEventLoopPayload = () => {
+      const snap = perfProfiler.getSnapshot({ preloadBundleBytes, settingsUiLazy });
+      const lag = snap.eventLoopLag;
+      return {
+        p50Ms: lag.p50,
+        p95Ms: lag.p95,
+        maxMs: lag.max,
+        sampleCount: lag.samples,
+        sampledAt: Date.now(),
+        p50: lag.p50,
+        p95: lag.p95,
+        max: lag.max,
+        count: lag.samples,
+      };
+    };
+    const buildMergedPluginMetrics = () => {
+      const snap = perfProfiler.getSnapshot({ preloadBundleBytes, settingsUiLazy });
+      const watchdog = host.runtime!.watchdog;
+      const perfById = new Map(snap.plugins.map((p) => [p.pluginId, p]));
+      const ids = new Set<string>([
+        ...perfById.keys(),
+        ...watchdog.listPluginIds(),
+      ]);
+      const rows = [];
+      for (const pluginId of ids) {
+        const perf = perfById.get(pluginId);
+        const wd = watchdog.getMetrics(pluginId);
+        const calls = perf?.calls ?? 0;
+        const invocations = wd.invocations > 0 ? wd.invocations : calls;
+        const maxMs = Math.max(perf?.maxMs ?? 0, wd.maxDurationMs);
+        const avgMs = (perf?.avgMs ?? 0) > 0 ? perf!.avgMs : wd.avgDurationMs;
+        const avgDurationMs = wd.avgDurationMs > 0 ? wd.avgDurationMs : (perf?.avgMs ?? 0);
+        rows.push({
+          pluginId,
+          invocations,
+          calls,
+          errors: wd.errors,
+          timeouts: wd.timeouts,
+          consecutiveErrors: wd.consecutiveErrors,
+          circuitOpen: wd.circuitOpen,
+          lastDurationMs: wd.lastDurationMs,
+          maxDurationMs: maxMs,
+          maxMs,
+          avgDurationMs,
+          avgMs,
+          slowCalls: perf?.slowCalls ?? 0,
+          throttled: perf?.throttled ?? false,
+        });
+      }
+      return rows;
+    };
+    const disposePerfService = host.runtime.plugins.registerHostService("y7nt:perf", {
+      getSnapshot: () => perfProfiler.getSnapshot({ preloadBundleBytes, settingsUiLazy }),
+      getEventLoopSnapshot: buildEventLoopPayload,
+      getEventLoopStats: buildEventLoopPayload,
+      listPluginMetrics: buildMergedPluginMetrics,
+      getAllPluginMetrics: buildMergedPluginMetrics,
+      getWatchdogMetrics: buildMergedPluginMetrics,
+    });
+    addCleanup(disposePerfService);
+  }
 
   const emitLogin = async (uid: string, uinOverride?: string | number): Promise<void> => {
     if (!uid || loginEmittedUids.has(uid)) return;
@@ -963,6 +1089,9 @@ export function startLiveLauncher(
       qqVersion,
       qqPackage,
       logBoot,
+      onRevokePermissions: (slug) => {
+        permissionManager.revoke(slug);
+      },
     });
     skippedPlugins = compat.loadedSkipped.skippedPlugins;
     compatPluginsRef = compat.discovery.plugins;
@@ -1214,6 +1343,22 @@ export function startLiveLauncher(
         buildVNextSettingsEntries(compatBridge.getDisabledSlugs()),
       getPendingRestartV4Plugins: () =>
         buildPendingRestartV4Entries(compatBridge.getDisabledSlugs()),
+      getSettingsPages: () => host.electron?.settings.listPages() ?? [],
+      onDisablePlugin: async (id) => {
+        const status = host.runtime?.plugins.getStatus(id);
+        if (status && status.state === "active") {
+          try {
+            await host.runtime!.plugins.disablePlugin(id, { suspendDependents: true });
+            const idx = loadedVNextPlugins.indexOf(id);
+            if (idx >= 0) loadedVNextPlugins.splice(idx, 1);
+          } catch (err) {
+            logBoot(
+              "WARN",
+              `Failed to hot-disable vNext plugin "${id}": ${formatErrorDetail(err)}`,
+            );
+          }
+        }
+      },
       onPluginInstalled: registerPendingRestartPlugin,
       getPermissionsSummary: buildPermissionsSummary,
       onGrantPermissions: async (id, permissions, version) => {
@@ -1402,9 +1547,12 @@ export function startLiveLauncher(
       settingsUiWritePromise = atomicWriteFileAsync(
         targetSettingsUiPath,
         serializeSettingsUiSource(),
-      ).catch((err) => {
-        logBoot("WARN", `Failed to write lazy settings UI cache: ${formatErrorDetail(err)}`);
-      });
+      ).then(
+        () => undefined,
+        (err) => {
+          logBoot("WARN", `Failed to write lazy settings UI cache: ${formatErrorDetail(err)}`);
+        },
+      );
       lazyVirtualAssets = new Map([
         [
           "internal/settings-ui.js",
@@ -1625,13 +1773,25 @@ export function startLiveLauncher(
         }
       }
 
-      if (!isSafeMode && !daemonModeActive && host.mode === "gui") {
+      if (!disposed && !daemonModeActive && host.mode === "gui") {
         try {
           const marketSvc = resolveMarketBridge() as
-            | (MarketIpcBridge & { scheduleDailyCheck?: () => void })
+            | (MarketIpcBridge & {
+                scheduleDailyCheck?: (options?: MarketScheduleOptions) => (() => void) | void;
+              })
             | undefined;
           if (typeof marketSvc?.scheduleDailyCheck === "function") {
-            marketSvc.scheduleDailyCheck();
+            const disposeDailyCheck = marketSvc.scheduleDailyCheck({
+              initialDelayMs: 15_000,
+              onError: (err) =>
+                logBoot(
+                  "WARN",
+                  `Market daily update check failed: ${formatErrorDetail(err)}`,
+                ),
+            });
+            if (typeof disposeDailyCheck === "function") {
+              addCleanup(disposeDailyCheck);
+            }
           }
         } catch (err) {
           logBoot(
@@ -1666,11 +1826,18 @@ export function startLiveLauncher(
           token: startResult.router?.token ?? "",
         },
         loadedCompatPlugins: [...loadedCompatPlugins],
+        loadedVNextPlugins: [...loadedVNextPlugins],
         skippedPlugins: [...skippedPlugins],
+        kernelGrantsActive,
+        ...(host.versionsConfig
+          ? { versionsConfigSnapshot: host.versionsConfig }
+          : prevVersionsConfig
+            ? { versionsConfigSnapshot: prevVersionsConfig }
+            : {}),
       });
       logBoot(
         "INFO",
-        `Y7NT ready (securityProfile=${securityProfile}, routerPort=${runtimeSnapshot.router.port}, compat=${loadedCompatPlugins.length}, skipped=${skippedPlugins.length}, wrapperLoaded=${runtimeSnapshot.wrapperLoaded}, engineAttached=${runtimeSnapshot.engineAttached}, sessionAttached=${runtimeSnapshot.sessionAttached}, wrapperHooked=${runtimeSnapshot.wrapperHooked})`,
+        `Y7NT ready (securityProfile=${securityProfile}, routerPort=${runtimeSnapshot.router.port}, compat=${loadedCompatPlugins.length}, vnext=${loadedVNextPlugins.length}, kernelGrantsActive=${kernelGrantsActive}, skipped=${skippedPlugins.length}, wrapperLoaded=${runtimeSnapshot.wrapperLoaded}, engineAttached=${runtimeSnapshot.engineAttached}, sessionAttached=${runtimeSnapshot.sessionAttached}, wrapperHooked=${runtimeSnapshot.wrapperHooked})`,
       );
 
       return { router: startResult.router, milkyLoaded, runtimePath, runtime: runtimeSnapshot };
@@ -1718,6 +1885,7 @@ export function startLiveLauncher(
         }
       }
       await host.dispose();
+      await runtimeState.flush();
       runtimeState.flushSync();
       delete (globalThis as Record<symbol, unknown>)[AUTO_BOOT_SYMBOL];
       logBoot("INFO", "Y7NT live launcher disposed cleanly");

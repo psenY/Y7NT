@@ -28,7 +28,7 @@ import {
   sep,
 } from "node:path";
 import { pathToFileURL } from "node:url";
-import type { RuntimeMode } from "@y7nt/sdk";
+import type { RuntimeMode, SettingsPageRegistration } from "@y7nt/sdk";
 
 import type {
   LauncherBrowserWindowLike,
@@ -134,6 +134,119 @@ export interface SettingsConflictSummary {
   vnextName: string;
   replacesSlug: string;
   replacesName: string;
+}
+
+export interface SanitizedSettingsPage {
+  id: string;
+  pluginId: string;
+  title: string;
+  order: number;
+  icon?: string;
+  pageUrl?: string;
+  fields: Array<Record<string, unknown>>;
+}
+
+const ALLOWED_SETTINGS_PAGE_SCHEMES = new Set(["local:", "y7nt:", "http:", "https:"]);
+
+function sanitizeSettingsPageUrl(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  try {
+    const parsed = new URL(trimmed);
+    if (!ALLOWED_SETTINGS_PAGE_SCHEMES.has(parsed.protocol)) {
+      return undefined;
+    }
+    return parsed.href;
+  } catch {
+    return undefined;
+  }
+}
+
+function sanitizeSettingsPageIcon(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 256) return undefined;
+  // Never pass raw HTML/SVG markup from plugin registrations.
+  if (trimmed.includes("<") || trimmed.includes(">")) return undefined;
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) {
+    return sanitizeSettingsPageUrl(trimmed);
+  }
+  return trimmed.slice(0, 64);
+}
+
+function toSafeJsonValue(value: unknown, depth = 0): unknown {
+  if (depth > 6) return undefined;
+  if (
+    value === null ||
+    typeof value === "string" ||
+    typeof value === "boolean"
+  ) {
+    return value;
+  }
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? value : undefined;
+  }
+  if (Array.isArray(value)) {
+    return value
+      .map((item) => toSafeJsonValue(item, depth + 1))
+      .filter((item) => item !== undefined);
+  }
+  if (typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (UNSAFE_PLUGIN_IDS.has(k)) continue;
+      const safe = toSafeJsonValue(v, depth + 1);
+      if (safe !== undefined) out[k] = safe;
+    }
+    return out;
+  }
+  return undefined;
+}
+
+export function sanitizeSettingsPages(
+  rawPages: readonly SettingsPageRegistration[] | undefined,
+): SanitizedSettingsPage[] {
+  if (!Array.isArray(rawPages) || rawPages.length === 0) return [];
+  const out: SanitizedSettingsPage[] = [];
+  for (const page of rawPages) {
+    if (!page || typeof page !== "object") continue;
+    const id = typeof page.id === "string" ? page.id.trim() : "";
+    if (!id || UNSAFE_PLUGIN_IDS.has(id)) continue;
+    const title = typeof page.title === "string" ? page.title.trim() : "";
+    if (!title) continue;
+    const order =
+      typeof page.order === "number" && Number.isFinite(page.order)
+        ? page.order
+        : 0;
+    const pageUrl = sanitizeSettingsPageUrl(page.pageUrl);
+    const icon = sanitizeSettingsPageIcon(page.icon);
+    const fields: Array<Record<string, unknown>> = [];
+    if (Array.isArray(page.fields)) {
+      for (const field of page.fields) {
+        if (!field || typeof field !== "object" || Array.isArray(field)) continue;
+        const safeField = toSafeJsonValue(field);
+        if (safeField && typeof safeField === "object" && !Array.isArray(safeField)) {
+          const rec = safeField as Record<string, unknown>;
+          if (typeof rec.key === "string" && rec.key.trim().length > 0 && !UNSAFE_PLUGIN_IDS.has(rec.key)) {
+            fields.push(rec);
+          }
+        }
+      }
+    }
+    const entry: SanitizedSettingsPage = {
+      id,
+      pluginId: id,
+      title,
+      order,
+      fields,
+    };
+    if (icon !== undefined) entry.icon = icon;
+    if (pageUrl !== undefined) entry.pageUrl = pageUrl;
+    out.push(entry);
+  }
+  out.sort((a, b) => a.order - b.order || a.id.localeCompare(b.id));
+  return out;
 }
 
 export interface MarketIpcBridge {
@@ -401,18 +514,22 @@ export function readSanitizedQqPackage(
 export interface ParsedDeleteFlags {
   deleteSelf: boolean;
   deleteData: boolean;
+  revokePermissions: boolean;
 }
 
 export function parseDeleteFlags(flags: unknown): ParsedDeleteFlags {
   if (flags === undefined || flags === null) {
     // Official LLQQNT 1.4.1 default: [true, false]
-    return { deleteSelf: true, deleteData: false };
+    return { deleteSelf: true, deleteData: false, revokePermissions: false };
   }
   if (Array.isArray(flags)) {
     // [self, data] — note: [false, false] explicitly means NO deletion!
+    const deleteSelf = Boolean(flags[0]);
+    const deleteData = Boolean(flags[1]);
     return {
-      deleteSelf: Boolean(flags[0]),
-      deleteData: Boolean(flags[1]),
+      deleteSelf,
+      deleteData,
+      revokePermissions: deleteData,
     };
   }
   if (typeof flags === "boolean") {
@@ -420,16 +537,27 @@ export function parseDeleteFlags(flags: unknown): ParsedDeleteFlags {
     return {
       deleteSelf: true,
       deleteData: flags,
+      revokePermissions: flags,
     };
   }
   if (typeof flags === "object") {
     const rec = flags as Record<string, unknown>;
+    const deleteSelf =
+      rec.delete_self !== undefined || rec.self !== undefined || rec.deleteSelf !== undefined
+        ? Boolean(rec.delete_self ?? rec.self ?? rec.deleteSelf)
+        : true;
+    const deleteData = Boolean(rec.delete_data ?? rec.data ?? rec.deleteData);
+    const revokePermissions =
+      rec.revokePermissions !== undefined || rec.revoke_permissions !== undefined
+        ? Boolean(rec.revokePermissions ?? rec.revoke_permissions) || deleteData
+        : deleteData;
     return {
-      deleteSelf: Boolean(rec.delete_self ?? rec.self),
-      deleteData: Boolean(rec.delete_data ?? rec.data),
+      deleteSelf,
+      deleteData,
+      revokePermissions,
     };
   }
-  return { deleteSelf: false, deleteData: false };
+  return { deleteSelf: false, deleteData: false, revokePermissions: false };
 }
 
 function safeRemoveJailedDir(targetPath: string, jailRoot: string): boolean {
@@ -451,14 +579,15 @@ function safeRemoveJailedDir(targetPath: string, jailRoot: string): boolean {
   return true;
 }
 
-function executePendingPluginDeletions(options: {
+export function executePendingPluginDeletions(options: {
   llConfigPath: string;
   llConfig: LiteLoaderConfigFile;
   pluginsDir: string;
   dataDir: string;
   logBoot: BootLogger;
+  onRevokePermissions?: (slug: string) => unknown;
 }): LiteLoaderConfigFile {
-  const { llConfigPath, llConfig, pluginsDir, dataDir, logBoot } = options;
+  const { llConfigPath, llConfig, pluginsDir, dataDir, logBoot, onRevokePermissions } = options;
   const rawDeleting = llConfig.deleting_plugins;
   if (!rawDeleting || typeof rawDeleting !== "object" || Array.isArray(rawDeleting)) {
     return llConfig;
@@ -537,6 +666,23 @@ function executePendingPluginDeletions(options: {
       } catch (err) {
         logBoot("ERROR", `Failed to delete plugin data for "${slug}": ${formatErrorDetail(err)}`);
         failed = true;
+      }
+    }
+    const revokePermissions =
+      rec.revoke_permissions !== undefined
+        ? Boolean(rec.revoke_permissions) || deleteData
+        : deleteData;
+    if (revokePermissions && onRevokePermissions) {
+      try {
+        const res = onRevokePermissions(slug);
+        if (res && typeof (res as Promise<unknown>).catch === "function") {
+          void (res as Promise<unknown>).catch((err) => {
+            logBoot("WARN", `Failed to revoke permissions for deleted plugin "${slug}": ${formatErrorDetail(err)}`);
+          });
+        }
+        logBoot("INFO", `Revoked stored permissions for deleted plugin "${slug}"`);
+      } catch (err) {
+        logBoot("WARN", `Failed to revoke permissions for deleted plugin "${slug}": ${formatErrorDetail(err)}`);
       }
     }
 
@@ -1100,6 +1246,7 @@ export function discoverCompatPlugins(options: {
   qqVersion: string;
   qqPackage?: Record<string, unknown>;
   logBoot: BootLogger;
+  onRevokePermissions?: (slug: string) => unknown;
 }): {
   llConfigPath: string;
   discovery: {
@@ -1139,6 +1286,7 @@ export function discoverCompatPlugins(options: {
     pluginsDir,
     dataDir,
     logBoot,
+    onRevokePermissions: options.onRevokePermissions,
   });
   const enablePlugins = llConfig.enable_plugins !== false;
   const disabledSet = new Set<string>(
@@ -1400,6 +1548,7 @@ export interface CompatLoaderBridgeOptions {
   parseManifestV4?: (raw: unknown, sourcePath?: string) => CompatPluginRecord["manifest"];
   getVNextPlugins?: () => SettingsVNextPluginEntry[];
   getPendingRestartV4Plugins?: () => PendingRestartPluginEntry[];
+  getSettingsPages?: () => readonly SettingsPageRegistration[];
   onPluginInstalled?: (info: {
     id: string;
     installDir?: string;
@@ -1409,6 +1558,7 @@ export interface CompatLoaderBridgeOptions {
   getPermissionsSummary?: (
     v4Plugins: readonly CompatPluginRecord[],
   ) => SettingsPermissionsSummary;
+  onDisablePlugin?: (id: string) => Promise<void> | void;
   onGrantPermissions?: (
     id: string,
     permissions: string[],
@@ -1595,7 +1745,11 @@ export function installCompatLoaderBridge(
     return undefined;
   };
 
-  const setPluginDisabled = (slug: string, disabled: boolean): boolean => {
+  const setPluginDisabled = (
+    slug: string,
+    disabled: boolean,
+    notifyDisable = true,
+  ): boolean => {
     if (!isSafePluginSlug(slug)) return false;
     const cfg = readJsonFile<LiteLoaderConfigFile>(llConfigPath, {
       enable_plugins: true,
@@ -1616,6 +1770,11 @@ export function installCompatLoaderBridge(
         const found = discoveryPlugins.find((p) => p.manifest.slug === slug);
         entry.disabled = found && isSkippedCompatPlugin(found) ? false : disabled;
       }
+      if (disabled && notifyDisable && options.onDisablePlugin) {
+        void Promise.resolve(options.onDisablePlugin(slug)).catch(() => {
+          // Non-fatal hot-disable failure
+        });
+      }
       return true;
     } catch {
       return false;
@@ -1634,11 +1793,12 @@ export function installCompatLoaderBridge(
     deletedNow?: boolean;
     restartRequired?: boolean;
     error?: string;
+    __asyncWork?: Promise<unknown>;
   } => {
     if (!isSafePluginSlug(slug)) {
       return { ok: false, error: "Invalid plugin slug" };
     }
-    const { deleteSelf, deleteData } = parseDeleteFlags(flags);
+    const { deleteSelf, deleteData, revokePermissions } = parseDeleteFlags(flags);
     const cfg = readJsonFile<LiteLoaderConfigFile>(llConfigPath, {
       enable_plugins: true,
       disabled_plugins: [],
@@ -1653,7 +1813,7 @@ export function installCompatLoaderBridge(
     );
 
     // `[false, false]` means NO deletion — clear any queued entry instead.
-    if (!deleteSelf && !deleteData) {
+    if (!deleteSelf && !deleteData && !revokePermissions) {
       if (Object.prototype.hasOwnProperty.call(existingDeleting, slug)) {
         delete existingDeleting[slug];
         cfg.deleting_plugins = existingDeleting;
@@ -1676,6 +1836,26 @@ export function installCompatLoaderBridge(
     const found = discoveryPlugins.find((p) => p.manifest.slug === slug);
     const pluginPath = found?.path.plugin ?? join(profile.plugins, slug);
     const dataPath = found?.path.data ?? join(profile.data, slug);
+
+    const runDeleteSideEffects = (): Promise<unknown> | undefined => {
+      const tasks: Promise<unknown>[] = [];
+      if (deleteSelf && options.onDisablePlugin) {
+        tasks.push(
+          Promise.resolve(options.onDisablePlugin(slug)).catch(() => {
+            // Non-fatal hot-disable failure during deletion
+          }),
+        );
+      }
+      if (revokePermissions && options.onRevokePermissions) {
+        tasks.push(
+          Promise.resolve(options.onRevokePermissions(slug)).catch(() => {
+            // Non-fatal permission revocation failure during deletion
+          }),
+        );
+      }
+      if (tasks.length === 0) return undefined;
+      return Promise.all(tasks);
+    };
 
     if (now) {
       try {
@@ -1700,6 +1880,7 @@ export function installCompatLoaderBridge(
         cfg.deleting_plugins = existingDeleting;
         cfg.disabled_plugins = [...disabledList];
         atomicWriteFile(llConfigPath, JSON.stringify(cfg, null, 2));
+        const asyncWork = runDeleteSideEffects();
         return {
           ok: true,
           slug,
@@ -1707,6 +1888,7 @@ export function installCompatLoaderBridge(
           deleteData,
           deletedNow: true,
           restartRequired: false,
+          ...(asyncWork ? { __asyncWork: asyncWork } : {}),
         };
       } catch (err) {
         return { ok: false, error: err instanceof Error ? err.message : String(err) };
@@ -1718,6 +1900,7 @@ export function installCompatLoaderBridge(
       data_path: deleteData ? dataPath : null,
       delete_self: deleteSelf,
       delete_data: deleteData,
+      ...(revokePermissions ? { revoke_permissions: true } : {}),
     };
     cfg.deleting_plugins = existingDeleting;
     disabledList.add(slug);
@@ -1733,6 +1916,7 @@ export function installCompatLoaderBridge(
       if (entry && typeof entry === "object") {
         entry.disabled = true;
       }
+      const asyncWork = runDeleteSideEffects();
       return {
         ok: true,
         slug,
@@ -1740,6 +1924,7 @@ export function installCompatLoaderBridge(
         deleteData,
         deletedNow: false,
         restartRequired: true,
+        ...(asyncWork ? { __asyncWork: asyncWork } : {}),
       };
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : String(err) };
@@ -2407,6 +2592,7 @@ export function installCompatLoaderBridge(
         milkyActionsCount: milky.actionsCount,
         enablePlugins: liveEnable,
         plugins,
+        settingsPages: sanitizeSettingsPages(options.getSettingsPages?.()),
         permissions,
         conflicts,
       };
@@ -2429,13 +2615,20 @@ export function installCompatLoaderBridge(
       return options.getPerfSnapshot?.() ?? null;
     });
     addHandle("y7nt:settings:getRouterToken", () => getRouterToken() ?? "");
-    addHandle("y7nt:settings:togglePlugin", (_ev, slug, enabled) => {
+    addHandle("y7nt:settings:togglePlugin", async (_ev, slug, enabled) => {
       const safeSlug = String(slug ?? "");
       if (!isSafePluginSlug(safeSlug)) {
         return { ok: false, error: "Invalid plugin slug" };
       }
       const nextEnabled = Boolean(enabled);
-      const ok = setPluginDisabled(safeSlug, !nextEnabled);
+      const ok = setPluginDisabled(safeSlug, !nextEnabled, false);
+      if (ok && !nextEnabled && options.onDisablePlugin) {
+        try {
+          await options.onDisablePlugin(safeSlug);
+        } catch {
+          // Non-fatal hot-disable failure
+        }
+      }
       return ok
         ? { ok: true, slug: safeSlug, enabled: nextEnabled, restartRequired: true }
         : { ok: false, error: "Failed to persist plugin state" };
@@ -2454,9 +2647,19 @@ export function installCompatLoaderBridge(
     addHandle("y7nt:settings:installPlugin", (_ev, filePath) =>
       installPluginFromFile(String(filePath ?? "")),
     );
-    addHandle("y7nt:settings:deletePlugin", (_ev, slug, deleteData) =>
-      queueDeletePlugin(String(slug ?? ""), Boolean(deleteData), false),
-    );
+    addHandle("y7nt:settings:deletePlugin", async (_ev, slug, deleteDataOrOpts) => {
+      const flags =
+        deleteDataOrOpts &&
+        typeof deleteDataOrOpts === "object" &&
+        !Array.isArray(deleteDataOrOpts)
+          ? deleteDataOrOpts
+          : Boolean(deleteDataOrOpts);
+      const { __asyncWork, ...result } = queueDeletePlugin(String(slug ?? ""), flags, false);
+      if (__asyncWork) {
+        await __asyncWork;
+      }
+      return result;
+    });
     addHandle("y7nt:settings:grantPermissions", async (_ev, id, permissions, version) => {
       const safeId = typeof id === "string" ? id.trim() : "";
       if (!isSafePluginSlug(safeId)) {

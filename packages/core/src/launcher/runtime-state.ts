@@ -20,8 +20,9 @@ import type {
   PluginLifecycleHooks,
   RuntimeMode,
 } from "@y7nt/sdk";
+import type { VersionsConfigSnapshot } from "../boot/updater-watch";
 
-export const Y7NT_VERSION = "0.10.2";
+export const Y7NT_VERSION = "1.0.0";
 export const AUTO_BOOT_SYMBOL = Symbol.for("y7nt.launcher.booted");
 export const TESTING_SYMBOL = Symbol.for("y7nt.launcher.testing");
 export const PRELOAD_GUARD_SYMBOL_KEY = "y7nt.preload.bundle.loaded";
@@ -75,7 +76,10 @@ export interface RuntimeMetadataSnapshot extends TruthfulNativeFlags {
     token: string;
   };
   loadedCompatPlugins: string[];
+  loadedVNextPlugins?: string[];
   skippedPlugins: string[];
+  kernelGrantsActive?: boolean;
+  versionsConfigSnapshot?: VersionsConfigSnapshot;
 }
 
 export interface NativeFlagSource {
@@ -148,7 +152,8 @@ export function atomicWriteFile(filePath: string, content: string): void {
 export async function atomicWriteFileAsync(
   filePath: string,
   content: string,
-): Promise<void> {
+  options?: { shouldCommit?: () => boolean },
+): Promise<boolean> {
   const dir = dirname(filePath);
   await mkdir(dir, { recursive: true });
   const tmpPath = join(
@@ -157,7 +162,22 @@ export async function atomicWriteFileAsync(
   );
   try {
     await writeFile(tmpPath, content, "utf8");
+    if (options?.shouldCommit) {
+      if (!options.shouldCommit()) {
+        try {
+          await unlink(tmpPath);
+        } catch {
+          // Ignore stale temp cleanup error
+        }
+        return false;
+      }
+      // Synchronous check+rename in the same event-loop tick prevents TOCTOU
+      // races where a newer sync write completes before an async rename commits.
+      renameSync(tmpPath, filePath);
+      return true;
+    }
     await rename(tmpPath, filePath);
+    return true;
   } catch (err) {
     try {
       await unlink(tmpPath);
@@ -501,29 +521,34 @@ export function createRuntimeStateController(options: {
   let wrapperLoadedHint = false;
   let lastSnapshot: RuntimeMetadataSnapshot | undefined;
   let asyncPersistPromise: Promise<void> | undefined;
-  let pendingAsyncSnapshot: RuntimeMetadataSnapshot | undefined;
+  let pendingAsyncEntry: { seq: number; snapshot: RuntimeMetadataSnapshot } | undefined;
+  let writeSeq = 0;
 
   const getFlags = (): TruthfulNativeFlags =>
     computeTruthfulNativeFlags(options.getNative(), wrapperLoadedHint);
 
   const persistSync = (snapshot: RuntimeMetadataSnapshot): void => {
+    writeSeq += 1;
     lastSnapshot = snapshot;
-    pendingAsyncSnapshot = undefined;
+    pendingAsyncEntry = undefined;
     atomicWriteFile(options.runtimePath, JSON.stringify(snapshot, null, 2));
   };
 
   const schedulePersistAsync = (snapshot: RuntimeMetadataSnapshot): void => {
+    const seq = ++writeSeq;
     lastSnapshot = snapshot;
-    pendingAsyncSnapshot = snapshot;
+    pendingAsyncEntry = { seq, snapshot };
     if (asyncPersistPromise) return;
     const pump = async () => {
       try {
-        while (pendingAsyncSnapshot) {
-          const next = pendingAsyncSnapshot;
-          pendingAsyncSnapshot = undefined;
+        while (pendingAsyncEntry) {
+          const next = pendingAsyncEntry;
+          pendingAsyncEntry = undefined;
+          if (next.seq < writeSeq) continue;
           await atomicWriteFileAsync(
             options.runtimePath,
-            JSON.stringify(next, null, 2),
+            JSON.stringify(next.snapshot, null, 2),
+            { shouldCommit: () => next.seq === writeSeq },
           );
         }
       } catch (err) {
@@ -533,8 +558,10 @@ export function createRuntimeStateController(options: {
         );
       } finally {
         asyncPersistPromise = undefined;
-        if (pendingAsyncSnapshot) {
-          schedulePersistAsync(pendingAsyncSnapshot);
+        if (pendingAsyncEntry && pendingAsyncEntry.seq === writeSeq) {
+          const pending = pendingAsyncEntry;
+          pendingAsyncEntry = undefined;
+          schedulePersistAsync(pending.snapshot);
         }
       }
     };
@@ -576,20 +603,25 @@ export function createRuntimeStateController(options: {
       schedulePersistAsync({ ...lastSnapshot, ...flags });
     },
     async flush() {
-      while (asyncPersistPromise || pendingAsyncSnapshot) {
+      while (asyncPersistPromise || pendingAsyncEntry) {
         if (asyncPersistPromise) {
           await asyncPersistPromise;
-        } else if (pendingAsyncSnapshot) {
-          schedulePersistAsync(pendingAsyncSnapshot);
+        } else if (pendingAsyncEntry) {
+          const pending = pendingAsyncEntry;
+          pendingAsyncEntry = undefined;
+          if (pending.seq === writeSeq) {
+            schedulePersistAsync(pending.snapshot);
+          }
         }
       }
     },
     flushSync() {
-      if (!pendingAsyncSnapshot) return;
-      const snap = pendingAsyncSnapshot;
-      pendingAsyncSnapshot = undefined;
+      if (!pendingAsyncEntry) return;
+      const entry = pendingAsyncEntry;
+      pendingAsyncEntry = undefined;
+      if (entry.seq < writeSeq) return;
       try {
-        atomicWriteFile(options.runtimePath, JSON.stringify(snap, null, 2));
+        atomicWriteFile(options.runtimePath, JSON.stringify(entry.snapshot, null, 2));
       } catch (err) {
         options.log(
           "WARN",
@@ -634,6 +666,8 @@ export async function mountMilkyPlugin(options: {
   runtime: {
     plugins: {
       registerPlugin(manifest: ManifestVNext, hooks: PluginLifecycleHooks): void;
+      loadPlugin?(pluginId: string): Promise<void>;
+      getStatus?(pluginId: string): { state?: string } | undefined;
       loadAll(): Promise<{ loaded: string[] }>;
     };
   };
@@ -661,8 +695,17 @@ export async function mountMilkyPlugin(options: {
       },
       milkyHooks,
     );
-    const loadRes = await runtime.plugins.loadAll();
-    const milkyLoaded = loadRes.loaded.includes("bot-milky");
+    let milkyLoaded: boolean;
+    if (typeof runtime.plugins.loadPlugin === "function") {
+      await runtime.plugins.loadPlugin("bot-milky");
+      milkyLoaded =
+        typeof runtime.plugins.getStatus === "function"
+          ? runtime.plugins.getStatus("bot-milky")?.state === "active"
+          : true;
+    } else {
+      const loadRes = await runtime.plugins.loadAll();
+      milkyLoaded = loadRes.loaded.includes("bot-milky");
+    }
     status.loaded = milkyLoaded;
     if (typeof milkyMod.MILKY_PROTOCOL_VERSION === "string") {
       status.version = milkyMod.MILKY_PROTOCOL_VERSION;

@@ -154,6 +154,9 @@ export interface PluginInstallResult {
   permissionTier?: PermissionTier;
   requiredPermissions?: string[];
   permissionReminder?: string;
+  replaces?: string[];
+  replacesConflicts?: string[];
+  replacesHint?: string;
 }
 
 export interface OfficialInstallOptions {
@@ -1463,11 +1466,37 @@ export async function installOfficialPlugin(
       profile: profile.root,
       env: options.env,
     });
+    const entryReplaces = Array.isArray(entry.replaces)
+      ? entry.replaces
+          .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+          .map((item) => item.trim())
+      : [];
+    let replacesConflicts: string[] | undefined;
+    let replacesHint: string | undefined;
+    if (entryReplaces.length > 0) {
+      const targetKeys = new Set(entryReplaces.map((item) => item.toLowerCase()));
+      const installed = listPlugins({ profile: profile.root, env: options.env });
+      const matched = installed.plugins
+        .filter(
+          (p) =>
+            p.slug.toLowerCase() !== localRes.slug.toLowerCase() &&
+            !p.pendingDelete &&
+            (targetKeys.has(p.slug.toLowerCase()) || targetKeys.has(p.name.toLowerCase())),
+        )
+        .map((p) => p.slug);
+      if (matched.length > 0) {
+        replacesConflicts = matched;
+        replacesHint = `提示：官方插件仓库中的 ${localRes.slug} 可替代已安装插件（${matched.join(", ")}）。如功能重复，可运行 y7nt plugin disable ${matched[0]} 或 y7nt plugin remove ${matched[0]}。`;
+      }
+    }
     return {
       ...localRes,
       source: "official",
       sha256: actualSha256,
       usedMirror,
+      ...(entryReplaces.length > 0 ? { replaces: entryReplaces } : {}),
+      ...(replacesConflicts ? { replacesConflicts } : {}),
+      ...(replacesHint ? { replacesHint } : {}),
     };
   } finally {
     if (tempZipPath && existsSync(tempZipPath)) {

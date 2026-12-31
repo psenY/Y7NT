@@ -562,7 +562,8 @@ function tokenize(source: string): Token[] {
         }
         i++;
       }
-      const lit = q === '"' ? optimizeStringQuote(source.slice(start, i)) : source.slice(start, i);
+      const rawLit = source.slice(start, i);
+      const lit = minifyCssStringLiteral(q === '"' ? optimizeStringQuote(rawLit) : rawLit);
       push("str", lit);
       lastParenWasHeader = false;
       continue;
@@ -1415,8 +1416,9 @@ function mangleLocalBindings(tokens: Token[], syntax: SyntaxMap): void {
           const short = indexToShortName(cursor++);
           if (RESERVED_WORDS.has(short) || UNMANGLEABLE_NAMES.has(short)) continue;
           if (used.has(short)) continue;
-          if (short.length >= b.name.length) {
+          if (short.length >= b.name.length && !used.has(b.name)) {
             b.shortName = null;
+            used.add(b.name);
             break;
           }
           b.shortName = short;
@@ -1543,6 +1545,113 @@ function shouldKeepNewline(
   return false;
 }
 
+/**
+ * Safely compacts a CSS string literal by stripping comments, redundant
+ * whitespace around `{}:;,`, and trailing semicolons before `}`, while
+ * preserving quoted strings, `calc(...)` spacing, and `var(...)` tokens.
+ */
+function minifyCssStringLiteral(raw: string): string {
+  if (raw.length < 16) return raw;
+  const q = raw[0]!;
+  if ((q !== '"' && q !== "'") || raw[raw.length - 1] !== q) return raw;
+  const inner = raw.slice(1, -1);
+  if (!inner.includes("{") || !inner.includes("}") || !inner.includes(":")) return raw;
+  if (!/^(?:\.|#|:host|@media|@keyframes|h[12]\{|li\{|ul\{|svg\{|button\{|span\{|setting-)/.test(inner.trim())) {
+    return raw;
+  }
+  let out = "";
+  let i = 0;
+  let calcDepth = 0;
+  let parenDepth = 0;
+  const n = inner.length;
+  while (i < n) {
+    const ch = inner[i]!;
+    const next = i + 1 < n ? inner[i + 1]! : "";
+    if (ch === "\\" && i + 1 < n) {
+      out += ch + next;
+      i += 2;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      i += 2;
+      while (i + 1 < n && !(inner[i] === "*" && inner[i + 1] === "/")) i++;
+      i += 2;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      const sq = ch;
+      out += ch;
+      i++;
+      while (i < n) {
+        const c = inner[i]!;
+        if (c === "\\" && i + 1 < n) {
+          out += c + inner[i + 1]!;
+          i += 2;
+          continue;
+        }
+        out += c;
+        i++;
+        if (c === sq) break;
+      }
+      continue;
+    }
+    if (ch === "(") {
+      parenDepth++;
+      if (calcDepth > 0 || out.endsWith("calc")) calcDepth++;
+      out += ch;
+      i++;
+      continue;
+    }
+    if (ch === ")") {
+      if (parenDepth > 0) parenDepth--;
+      if (calcDepth > 0) calcDepth--;
+      out += ch;
+      i++;
+      continue;
+    }
+    if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r") {
+      while (i < n && (inner[i] === " " || inner[i] === "\t" || inner[i] === "\n" || inner[i] === "\r")) i++;
+      const prev = out.length > 0 ? out[out.length - 1]! : "";
+      const nxt = i < n ? inner[i]! : "";
+      if (
+        prev === "" ||
+        nxt === "" ||
+        "{}:;,>".includes(prev) ||
+        "{}:;,>".includes(nxt) ||
+        (calcDepth === 0 && (prev === "(" || nxt === ")"))
+      ) {
+        continue;
+      }
+      out += " ";
+      continue;
+    }
+    if (ch === ";" && i + 1 < n && inner[i + 1] === "}") {
+      i++;
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out.length < inner.length ? q + out + q : raw;
+}
+
+/**
+ * Safely rewrites `true`/`false` to `!0`/`!1` where unambiguous (outside
+ * member accesses and object-literal property keys).
+ */
+function compactBooleans(tokens: Token[]): void {
+  const len = tokens.length;
+  for (let i = 0; i < len; i++) {
+    const t = tokens[i]!;
+    if (t.kind !== "word" || (t.text !== "true" && t.text !== "false")) continue;
+    if (isMemberPrev(tokens, i)) continue;
+    const next = i + 1 < len ? tokens[i + 1] : undefined;
+    if (next && next.kind === "punct" && next.text === ":") continue;
+    t.text = t.text === "true" ? "!0" : "!1";
+    t.kind = "num";
+  }
+}
+
 function emitCompacted(tokens: Token[], syntax: SyntaxMap): string {
   const len = tokens.length;
   const out: string[] = [];
@@ -1566,6 +1675,55 @@ function emitCompacted(tokens: Token[], syntax: SyntaxMap): string {
         if (!isEmptyBody) {
           continue;
         }
+      }
+      // Merge consecutive `var a=...;var b=...;` into `var a=...,b=...;`
+      if (
+        next &&
+        next.kind === "word" &&
+        next.text === "var" &&
+        prevEmitted &&
+        !(prevEmitted.kind === "punct" && (prevEmitted.text === "{" || prevEmitted.text === ";" || prevEmitted.text === "}"))
+      ) {
+        // Walk back at statement level to verify previous statement started with `var`
+        let depth = 0;
+        let sawVar = false;
+        for (let k = out.length - 1; k >= 0; k--) {
+          const piece = out[k]!;
+          if (piece === ")" || piece === "]" || piece === "}") depth++;
+          else if (piece === "(" || piece === "[" || piece === "{") {
+            if (depth === 0) break;
+            depth--;
+          } else if (depth === 0) {
+            if (piece === ";" || piece === "\n") break;
+            if (piece === "var") {
+              const prevPiece = k > 0 ? out[k - 1] : "";
+              if (!prevPiece || prevPiece === "{" || prevPiece === ";" || prevPiece === "}" || prevPiece === "\n") {
+                sawVar = true;
+              }
+              break;
+            }
+          }
+        }
+        if (sawVar) {
+          out.push(",");
+          i++; // skip the following `var`
+          prevEmitted = { kind: "punct", text: ",", nlBefore: false, spBefore: false };
+          prevEmittedIdx = i;
+          continue;
+        }
+      }
+    }
+
+    // Drop redundant trailing `,` immediately before `}` or `]` (never sparse arrays)
+    if (tok.kind === "punct" && tok.text === "," && prevEmitted) {
+      const next = i + 1 < len ? tokens[i + 1] : undefined;
+      if (
+        next &&
+        next.kind === "punct" &&
+        (next.text === "}" || next.text === "]") &&
+        !(prevEmitted.kind === "punct" && (prevEmitted.text === "," || prevEmitted.text === "[" || prevEmitted.text === "{"))
+      ) {
+        continue;
       }
     }
 
@@ -1611,6 +1769,7 @@ export function compactSettingsUiSource(source: string): string {
   const tokens = tokenize(source);
   const syntax = analyzeStructure(tokens);
   mangleLocalBindings(tokens, syntax);
+  compactBooleans(tokens);
   const result = emitCompacted(tokens, syntax);
 
   if (_cache.size >= MAX_CACHE_ENTRIES) {

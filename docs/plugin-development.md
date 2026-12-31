@@ -1,8 +1,8 @@
 # 插件开发指南
 
-本指南介绍如何基于 **Manifest vNext** 与 **`@y7nt/sdk`** 开发原生 Y7NT 插件。
+本指南介绍如何基于 **Manifest vNext** 与 **`@y7nt/sdk`** 开发原生 Y7NT 插件（目标宿主 **`>=1.0.0`**）。
 
-使用以下命令快速创建目标版本为 `>=0.10.0`、`typescript: "^7.1.2"` 的插件模板：
+使用以下命令快速创建插件脚手架：
 
 ```bash
 y7nt init my-hello-plugin --ui   # 或 --bot
@@ -20,7 +20,7 @@ y7nt init my-hello-plugin --ui   # 或 --bot
   "version": "1.0.0",
   "description": "最小 Y7NT 插件示例",
   "engines": {
-    "y7nt": ">=0.10.0",
+    "y7nt": ">=1.0.0",
     "node": ">=22.0.0"
   },
   "mode": ["gui", "headless"],
@@ -52,7 +52,7 @@ Manifest vNext `id` 与 LiteLoaderQQNT v4 `slug` 均受 `isSafePluginSlug()` 严
 
 - 必须匹配 `/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/`；
 - **禁止**包含 `..`、`/`、`\`、NUL 字节，或等于 `.` / `..`；
-- 非法标识会在发现、配置读写、归档安装、删除与 CLI `y7nt plugin` 各环节被直接拒绝。
+- 商店安装器额外拒绝 `__proto__`、`constructor`、`prototype` 等保留名（不区分大小写），并在替换旧目录前验证解压后的 `manifest.json`。
 
 ## 2. 安全模式与三级权限模型
 
@@ -64,7 +64,7 @@ Manifest vNext `id` 与 LiteLoaderQQNT v4 `slug` 均受 `isSafePluginSlug()` 严
 | **Tier 1 — `扩展权限`（`elevated`）** | `ipc:transform`, `window:control`, `network:external`, `router:http`, `router:ws`, `storage:account` | 需用户显式授权（授权前为 `待授权`，升级新增敏感权限时为 `需重审`） |
 | **Tier 2 — `内核权限`（`kernel`）** | `native:read`, `native:listener`, `native:service` | 需高风险显式授权；**选择性内核激活**在未授权前保持 `safe` 模式不受影响 |
 
-> **徽标规则提示：** 设置面板默认**不给**普通插件或第三方 LLQQNT v4 插件贴「安全」背书徽标，仅在需要额外权限（`扩展权限` / `内核权限` / `待授权` / `需重审`）或检测到风险特征（`已归档`、`setInterval`、`sendSync`、`.node`、`冲突`、`慢调用`）时展示提示徽标；基础权限统一注明「标准权限（无需额外授权）」。
+> **徽标规则提示：** 设置面板默认**不给**普通插件或第三方 LLQQNT v4 插件贴绿色「安全」背书徽标，仅在需要额外权限（`扩展权限` / `内核权限` / `待授权` / `需重审`）或检测到风险特征（`已归档`、`setInterval`、`sendSync`、`.node`、`冲突`、`慢调用`）时展示提示徽标；基础权限统一注明「标准权限（无需额外授权）」。
 
 | 能力 | `safe`（GUI 默认） | `bot`（显式启用 / Headless / 已授权 `内核权限`） |
 | --- | --- | --- |
@@ -74,9 +74,9 @@ Manifest vNext `id` 与 LiteLoaderQQNT v4 `slug` 均受 `isSafePluginSlug()` 严
 | 本地 HTTP/SSE/WS 路由（`ctx.router`） | **禁用（0 端口）** | 可用（`127.0.0.1`，Bearer 鉴权，可选 `sse?`） |
 | `@y7nt/bot-milky` / `@y7nt/daemon` 瘦桥 | **不挂载 / 跳过** | 开启后可用 |
 
-`v0.10.0` 新增可选清单字段：
+可选清单字段：
 - `category`：`"store" | "essentials" | "privacy" | "theme" | "devtools" | "utility" | "bot"`
-- `replaces`：声明本插件替代的旧/冲突插件 ID 数组（用于设置面板一键禁用与商店安装确认）
+- `replaces`：声明本插件替代的旧/冲突插件 ID 数组（用于设置面板一键停用旧插件与商店/CLI 安装提示）
 - `securityProfile`：`"safe" | "bot"`
 
 ## 3. 主入口与生命周期
@@ -108,7 +108,8 @@ export function activate(ctx: PluginContext<HelloConfig>): void {
   ctx.effect(offMsg);
 
   // 2. 在宿主单一本地服务器上挂载鉴权 HTTP 路由
-  // 完整路径：/api/plugins/my-hello-plugin/ping
+  // auth: true（默认）完整路径：/api/plugins/my-hello-plugin/ping
+  // auth: false       完整路径：/plugins/my-hello-plugin/api/ping
   const offRoute = ctx.router.get(
     "/ping",
     (_req, res) => {
@@ -165,7 +166,7 @@ ctx.effect(
 - **严格文件检查：** 目录返回 `403`，其他非文件返回 `404`，经 `resolveRealPathWithAncestors()` 阻止符号链接逃逸。
 - **扩展 MIME 与 CORS：** 支持 `.otf`、`.eot`、`.opus`、`.aac`、`.mkv`、`.mov` 与 `.wasm`，`LOCAL_SCHEME_PRIVILEGES` 默认启用 `corsEnabled: true`。
 
-## 6. 依赖、拓扑排序与重名处理
+## 6. 依赖、拓扑排序与宿主服务（含 `y7nt:perf`）
 
 在 `manifest.services.required` / `manifest.services.optional`（或传统 manifest v4 的 `dependencies`）中声明依赖，宿主会优先激活服务提供方：
 
@@ -179,9 +180,57 @@ const fmt = ctx.services.get<{ format(s: string): string }>("my.formatter");
 
 manifest v4 发现管线会确定性排序目录，按最高语义化版本（`compareSemver`）消解重复 slug，并输出 `duplicates`、`cycles`、`missingDependencies`、`disabledDependencies` 结构化警告。
 
-## 7. 声明式设置页与诊断信息
+### 宿主内置性能服务：`y7nt:perf`
 
-在 GUI 模式下，推荐声明 `configSchema` 或注册声明式设置页，避免脆弱的 DOM 注入：
+从 `v1.0.0` 起，宿主启动器通过 `PluginManager.registerHostService("y7nt:perf", ...)` 注册了持久化（不随单个插件卸载而销毁）的性能遥测服务，可供 `y7nt-devtools` 或自定义诊断插件按需读取：
+
+```ts
+interface HostPerfService {
+  /** 完整性能快照（含 eventLoopLag 与 plugins 摘要） */
+  getSnapshot(): {
+    eventLoopLag?: { p50: number; p95: number; max: number; samples: number };
+    plugins?: Array<{
+      pluginId: string;
+      calls: number;
+      avgMs: number;
+      maxMs: number;
+      slowCalls: number;
+      throttled: boolean;
+    }>;
+  };
+  /** 事件循环延迟统计（getEventLoopStats 为兼容别名） */
+  getEventLoopSnapshot(): unknown;
+  getEventLoopStats(): unknown;
+  /** 合并 PerfProfiler 与 Watchdog 后的插件指标列表（以下三者等价） */
+  listPluginMetrics(): Array<{
+    pluginId: string;
+    invocations: number;
+    errors: number;
+    timeouts: number;
+    circuitOpen: boolean;
+    lastDurationMs: number;
+    maxDurationMs: number;
+    avgDurationMs: number;
+    slowCalls: number;
+    throttled: boolean;
+  }>;
+  getAllPluginMetrics(): unknown[];
+  getWatchdogMetrics(): unknown[];
+}
+
+const perf = ctx.services.get<HostPerfService>("y7nt:perf");
+if (perf) {
+  const snapshot = perf.getSnapshot();
+  const rows = perf.listPluginMetrics();
+  ctx.logger.debug("Host perf snapshot", { count: rows.length, snapshot });
+}
+```
+
+> 请仅在用户主动触发或调试时**按需调用** `y7nt:perf`，切勿在插件中使用 `setInterval` 轮询。
+
+## 7. 原生扩展设置页（`ctx.electron.registerSettingsPage`）与诊断信息
+
+在 GUI 模式下，推荐通过 `configSchema` 或 `ctx.electron.registerSettingsPage(...)` 注册声明式设置页，宿主会在 **`插件管理`** 标签页的 **「扩展设置页」** 区域将其**原生渲染为可折叠卡片**（无需自行注入 DOM，也不会干扰传统 LLQQNT v4 设置页）：
 
 ```ts
 if (ctx.mode === "gui") {
@@ -189,17 +238,26 @@ if (ctx.mode === "gui") {
     ctx.electron.registerSettingsPage({
       id: ctx.manifest.id,
       title: "Hello Y7NT",
+      icon: "local:///path/to/icon.png", // 仅允许安全协议或纯文本短标识，拒绝 HTML/SVG 标签
+      order: 10,
       fields: [
         { key: "greeting", type: "string", title: "问候前缀", default: "Hello" },
       ],
+      pageUrl: "https://github.com/psenY/Y7NT-Plugins", // 可选：仅允许安全 http/https 外链
     }),
   );
 }
 ```
 
-**三标签页设置面板**（`Y7NT 信息` / `插件管理` / `插件商店`）内置诊断辅助：
+宿主渲染与消毒行为（`sanitizeSettingsPages`）：
+- **图标安全校验：** `icon` 仅允许 `local:`、`y7nt:`、`http:`、`https:` 图片 URL（经 `normalizeThumbUrl` 净化）或不含 `<` / `>` 的短文本标识，彻底拒绝内联 HTML/SVG；
+- **复用表单引擎：** `fields` 直接复用 `renderConfigFields()` 渲染（支持 `string` / `number` / `integer` / `boolean` / `enum` / `array` / `object`、`secret` 显隐切换、`minLength`/`maxLength`/`pattern` 校验与无障碍 `aria-label`）；
+- **安全外链：** `pageUrl` 经 `normalizeSafeHttpUrl()` 过滤后渲染为「打开扩展页面」外链；
+- **自动清理：** 卸载插件或 `ctx.effect` 执行销毁后，对应折叠卡片自动从 **`插件管理`** 移除。
+
+**三标签页设置面板**（`Y7NT 信息` / `插件管理` / `插件商店`）同时内置：
 - **慢调用预警：** 插件卡片在触发连续 5 次慢调用（`> 25 ms`）熔断（冷却 `30 s`）前显示 `慢调用 N/5`。
-- **`复制诊断信息`：** 在 **Y7NT 信息** 中导出脱敏 JSON 报告（版本号、`securityProfile`、包体积、事件循环延迟与插件列表，自动剥离令牌、密码、Cookie 与账号 ID）。
+- **`复制诊断信息`：** 在 **`Y7NT 信息`** 中导出脱敏 JSON 报告（含版本号、`securityProfile`、`pluginFormat`、`permissionTier`、`pendingRestart`、包体积、事件循环延迟与插件列表，自动剥离令牌、密码、Cookie 与账号 ID）。
 
 ## 8. 使用 `@y7nt/sdk/testing` 编写测试
 
@@ -235,5 +293,5 @@ test("plugin unsubscribes cleanly on unload", async () => {
 
 - **绝不阻塞主线程：** 避免在热路径调用 `fs.*Sync`、`XMLHttpRequest`、`ipcRenderer.sendSync` 或常驻 `setInterval`。
 - **保持 `Buffer` / `Uint8Array` 零拷贝：** 传递媒体缓冲时不要进行 Base64 编码或深拷贝。
-- **始终释放资源：** 将监听器、定时器、路由与 socket 注册到 `ctx.effect(...)`。
+- **始终释放资源：** 将监听器、定时器、路由、socket 与 `registerSettingsPage` 注册到 `ctx.effect(...)`。
 - **遵循最小权限原则：** 仅声明业务实际所需的权限，避免滥用 `扩展权限` 或 `内核权限`。
