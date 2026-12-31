@@ -801,6 +801,43 @@ describe("electron/window-tracker", () => {
     assert.deepEqual(tracker.listWindows(), []);
     assert.doesNotThrow(() => tracker.dispose());
   });
+
+  it("guards wc.isDestroyed() before attaching dom-ready and destroyed listeners", () => {
+    const tracker = createWindowTracker();
+    const wcOnCalls = [];
+    const wcRemoveCalls = [];
+    const winListeners = new Map();
+    const destroyedWc = {
+      id: 901,
+      getURL: () => "",
+      getTitle: () => "",
+      isDestroyed: () => true,
+      send: () => {
+        throw new Error("should not send to destroyed wc");
+      },
+      on: (ev) => {
+        wcOnCalls.push(ev);
+        throw new TypeError("Object has been destroyed");
+      },
+      removeListener: (ev) => {
+        wcRemoveCalls.push(ev);
+      },
+    };
+    const win = {
+      id: 90,
+      webContents: destroyedWc,
+      isDestroyed: () => false,
+      isVisible: () => false,
+      on: (ev, fn) => winListeners.set(ev, fn),
+      removeListener: (ev) => winListeners.delete(ev),
+    };
+
+    const snap = tracker.trackWindow(win);
+    assert.equal(snap.isDestroyed(), true);
+    assert.deepEqual(wcOnCalls, []);
+    assert.doesNotThrow(() => tracker.dispose());
+    assert.deepEqual(wcRemoveCalls, []);
+  });
 });
 
 describe("electron/renderer-toolkit", () => {

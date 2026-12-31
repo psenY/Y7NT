@@ -48,8 +48,12 @@ export {
 };
 
 /** Computes a stable 12-hex-char SHA-256 fingerprint for a profile root path. */
-export function hashProfileRoot(profileRoot: string): string {
-  const normalized = resolve(profileRoot).replace(/\\/g, "/").toLowerCase();
+export function hashProfileRoot(
+  profileRoot: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const slashed = resolve(profileRoot).replace(/\\/g, "/");
+  const normalized = platform === "win32" ? slashed.toLowerCase() : slashed;
   return createHash("sha256").update(normalized, "utf8").digest("hex").slice(0, 12);
 }
 
@@ -63,7 +67,7 @@ export function resolveDaemonPipePath(
   platform: NodeJS.Platform = process.platform,
 ): string {
   const absProfile = resolve(profileRoot);
-  const digest = hashProfileRoot(absProfile);
+  const digest = hashProfileRoot(absProfile, platform);
   if (platform === "win32") {
     return `\\\\.\\pipe\\y7nt-daemon-${digest}`;
   }

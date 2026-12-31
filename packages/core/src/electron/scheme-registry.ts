@@ -8,7 +8,7 @@
  * provides traversal-safe `pathToFileURL` asset resolution.
  */
 
-import { createReadStream, existsSync, realpathSync } from "node:fs";
+import { createReadStream, realpathSync } from "node:fs";
 import { readFile, stat } from "node:fs/promises";
 import { extname, isAbsolute, resolve as resolvePath, sep } from "node:path";
 import { Readable } from "node:stream";
@@ -402,9 +402,6 @@ function getCachedRealpath(
     realpathCache.delete(key);
   }
   realpathCacheMisses += 1;
-  if (!existsSync(key)) {
-    return undefined;
-  }
   let resolved: string;
   try {
     resolved = realpathSync(key);

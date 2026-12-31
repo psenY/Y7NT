@@ -423,9 +423,12 @@ export function validateZipEntryName(entryName: string, destDir: string): void {
   ) {
     throw new Error(`Unsafe zip entry path rejected: ${entryName}`);
   }
-  const target = resolve(destDir, entryName);
-  const prefix = destDir.endsWith(sep) ? destDir : destDir + sep;
-  if (target !== destDir && !target.startsWith(prefix)) {
+  const resolvedDest = resolve(destDir);
+  const target = resolve(resolvedDest, entryName);
+  const cmpDest = process.platform === "win32" ? resolvedDest.toLowerCase() : resolvedDest;
+  const cmpTarget = process.platform === "win32" ? target.toLowerCase() : target;
+  const prefix = cmpDest.endsWith(sep) ? cmpDest : cmpDest + sep;
+  if (cmpTarget !== cmpDest && !cmpTarget.startsWith(prefix)) {
     throw new Error(`Zip entry escapes destination: ${entryName}`);
   }
 }

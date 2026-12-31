@@ -18,6 +18,7 @@ const {
   encodeBinaryFrame,
   encodeFileRefFrame,
   encodeJsonFrame,
+  hashProfileRoot,
   readDaemonState,
   resolveDaemonPipePath,
 } = await import("../dist/index.mjs");
@@ -49,6 +50,21 @@ describe("daemon/transport", () => {
 
     const longPosix = resolveDaemonPipePath("/a/very/long/" + "x".repeat(120), "linux");
     assert.match(longPosix, /y7nt-daemon-[0-9a-f]{12}\.sock$/);
+  });
+
+  it("hashProfileRoot preserves case sensitivity on POSIX and lowercases on win32", () => {
+    assert.notEqual(
+      hashProfileRoot("/tmp/Profile", "linux"),
+      hashProfileRoot("/tmp/profile", "linux"),
+    );
+    assert.notEqual(
+      hashProfileRoot("/tmp/Profile", "darwin"),
+      hashProfileRoot("/tmp/profile", "darwin"),
+    );
+    assert.equal(
+      hashProfileRoot("C:\\Users\\Alice\\.y7nt", "win32"),
+      hashProfileRoot("c:\\users\\alice\\.y7nt", "win32"),
+    );
   });
 
   it("reassembles split chunks byte-by-byte and enforces maxFrameBytes DoS guard", () => {

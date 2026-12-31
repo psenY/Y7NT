@@ -323,6 +323,7 @@ export function createWindowTracker(): WindowTracker {
     const snapshot = buildSnapshot(win, createdAt);
 
     let cleaned = false;
+    let wcListenersAttached = false;
     const onClosed = (): void => {
       removeEntry(winId, true);
     };
@@ -348,15 +349,17 @@ export function createWindowTracker(): WindowTracker {
       } catch {
         // Ignore teardown errors on destroyed BrowserWindow.
       }
-      try {
-        wc.removeListener?.("destroyed", onDestroyed);
-      } catch {
-        // Ignore teardown errors on destroyed WebContents.
-      }
-      try {
-        wc.removeListener?.("dom-ready", onDomReady);
-      } catch {
-        // Ignore teardown errors on destroyed WebContents.
+      if (wcListenersAttached) {
+        try {
+          wc.removeListener?.("destroyed", onDestroyed);
+        } catch {
+          // Ignore teardown errors on destroyed WebContents.
+        }
+        try {
+          wc.removeListener?.("dom-ready", onDomReady);
+        } catch {
+          // Ignore teardown errors on destroyed WebContents.
+        }
       }
     };
 
@@ -366,8 +369,17 @@ export function createWindowTracker(): WindowTracker {
     byWebContentsId.set(wcId, entry);
 
     win.on("closed", onClosed);
-    wc.on("destroyed", onDestroyed);
-    wc.on("dom-ready", onDomReady);
+    let wcDestroyed = false;
+    try {
+      wcDestroyed = Boolean(wc.isDestroyed());
+    } catch {
+      wcDestroyed = true;
+    }
+    if (!wcDestroyed) {
+      wc.on("destroyed", onDestroyed);
+      wc.on("dom-ready", onDomReady);
+      wcListenersAttached = true;
+    }
 
     for (const handler of [...createdHandlers]) {
       try {

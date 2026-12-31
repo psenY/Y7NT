@@ -21,6 +21,14 @@ const SRC_NATIVE_INDEX = join(CORE_DIR, "src", "native", "index.ts");
 let nativeMod;
 let tempBundleDir;
 
+async function waitFor(fn, timeoutMs = 2000, intervalMs = 10) {
+  const deadline = Date.now() + timeoutMs;
+  while (!fn() && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, intervalMs));
+  }
+  return Boolean(fn());
+}
+
 before(async () => {
   if (process.env.Y7NT_NATIVE_BUNDLE && existsSync(process.env.Y7NT_NATIVE_BUNDLE)) {
     nativeMod = await import(pathToFileURL(process.env.Y7NT_NATIVE_BUNDLE).href);
@@ -280,7 +288,7 @@ describe("native/multicast-hub", () => {
 
     // Emit through native service: verifies zero-copy identity & frozen meta & error isolation.
     msgSvc.emit("onRecvMsg", buf, u8);
-    await new Promise((r) => setTimeout(r, 10));
+    await waitFor(() => received.length === 2 && errors.length === 2);
 
     assert.equal(received.length, 2);
     assert.equal(received[0].buf, buf);

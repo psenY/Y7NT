@@ -9,7 +9,7 @@
  */
 
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { existsSync, realpathSync, readFileSync, statSync } from "node:fs";
+import { realpathSync, readFileSync, statSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { Duplex } from "node:stream";
 import { extname, isAbsolute, normalize, relative, resolve, sep } from "node:path";
@@ -540,20 +540,42 @@ function resolveSafeStaticFile(
     return { status: 403 };
   }
 
-  if (!existsSync(target)) return { status: 404 };
-  let stats = statSync(target);
+  let stats: ReturnType<typeof statSync>;
+  try {
+    stats = statSync(target);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === "ENOENT" || code === "ENOTDIR") return { status: 404 };
+    throw err;
+  }
   if (stats.isDirectory()) {
     const indexCandidate = resolve(target, "index.html");
-    if (!existsSync(indexCandidate)) return { status: 404 };
     target = indexCandidate;
-    stats = statSync(target);
+    try {
+      stats = statSync(target);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === "ENOENT" || code === "ENOTDIR") return { status: 404 };
+      throw err;
+    }
   }
   if (!stats.isFile()) return { status: 404 };
 
   // Realpath containment check blocks symlink escape attacks.
-  const realRoot = realpathSync(rootResolved);
-  const realTarget = realpathSync(target);
-  if (realTarget !== realRoot && !realTarget.startsWith(realRoot + sep)) {
+  let realRoot: string;
+  let realTarget: string;
+  try {
+    realRoot = realpathSync(rootResolved);
+    realTarget = realpathSync(target);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === "ENOENT" || code === "ENOTDIR") return { status: 404 };
+    throw err;
+  }
+  const cmpRoot = process.platform === "win32" ? realRoot.toLowerCase() : realRoot;
+  const cmpTarget = process.platform === "win32" ? realTarget.toLowerCase() : realTarget;
+  const rootPrefix = cmpRoot.endsWith(sep) ? cmpRoot : cmpRoot + sep;
+  if (cmpTarget !== cmpRoot && !cmpTarget.startsWith(rootPrefix)) {
     return { status: 403 };
   }
 

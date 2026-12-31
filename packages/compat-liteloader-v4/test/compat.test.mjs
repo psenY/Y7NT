@@ -21,6 +21,14 @@ const { createMockPluginContext, MockBrowserWindow } = await import(
     : pathToFileURL(sdkTestingPath).href
 );
 
+async function waitFor(fn, timeoutMs = 2000, intervalMs = 10) {
+  const deadline = Date.now() + timeoutMs;
+  while (!fn() && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, intervalMs));
+  }
+  return Boolean(fn());
+}
+
 // Realistic LLQQNT manifest v4 fixtures (lite-tools, HK-Theme, Kill-Update)
 const LITE_TOOLS_MANIFEST = {
   manifest_version: 4,
@@ -324,7 +332,7 @@ test("clean-room IpcInterceptor shim isolates per-window state, supports array l
   });
   const countBefore = shim.getListenerCount({ channel: "TEMP_CHANNEL" });
   assert.equal(countBefore, 1);
-  await new Promise((r) => setTimeout(r, 70));
+  await waitFor(() => timedOut && shim.getListenerCount({ channel: "TEMP_CHANNEL" }) === 0);
   assert.equal(timedOut, true);
   assert.equal(shim.getListenerCount({ channel: "TEMP_CHANNEL" }), 0);
 

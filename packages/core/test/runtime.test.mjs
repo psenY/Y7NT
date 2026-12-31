@@ -59,6 +59,16 @@ function makeManifest(overrides = {}) {
   };
 }
 
+async function waitFor(predicate, { timeoutMs = 1500, intervalMs = 5, message = "waitFor timed out" } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await new Promise((r) => setTimeout(r, intervalMs));
+  }
+  if (predicate()) return;
+  throw new Error(message);
+}
+
 function encodeClientWsFrame(payload, opcode = WS_OPCODE.TEXT) {
   const data = typeof payload === "string" ? Buffer.from(payload, "utf8") : Buffer.from(payload);
   const mask = randomBytes(4);
@@ -442,6 +452,86 @@ describe("runtime/plugin-manager", () => {
       rmSync(tempRoot, { recursive: true, force: true });
     }
   });
+
+  it("keeps running plugin active and records error when reloadPlugin encounters malformed or invalid manifest.json", async () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), "y7nt-pm-reload-"));
+    const profile = makeProfile(tempRoot);
+    const pluginDir = join(profile.plugins, "reload-safe");
+    mkdirSync(pluginDir, { recursive: true });
+    const manifestPath = join(pluginDir, "manifest.json");
+    const entryPath = join(pluginDir, "index.mjs");
+    writeFileSync(
+      manifestPath,
+      JSON.stringify(makeManifest({ id: "reload-safe", version: "1.0.0" })),
+      "utf8",
+    );
+    writeFileSync(
+      entryPath,
+      `
+      export function activate(ctx) {
+        globalThis.__reloadSafeEvents.push("activate:" + ctx.manifest.version);
+        ctx.effect(() => {
+          globalThis.__reloadSafeEvents.push("dispose:" + ctx.manifest.version);
+        });
+      }
+      `,
+      "utf8",
+    );
+
+    globalThis.__reloadSafeEvents = [];
+    const pm = new PluginManager({ profile, mode: "headless" });
+    try {
+      const disc = pm.discover();
+      assert.deepEqual(disc.discovered, ["reload-safe"]);
+      assert.deepEqual(disc.errors, []);
+      const loaded = await pm.loadAll();
+      assert.deepEqual(loaded.loaded, ["reload-safe"]);
+      assert.equal(pm.getStatus("reload-safe").state, "active");
+      assert.deepEqual(globalThis.__reloadSafeEvents, ["activate:1.0.0"]);
+
+      // Malformed JSON must not deactivate the healthy running plugin.
+      writeFileSync(manifestPath, "{ broken json", "utf8");
+      await assert.rejects(
+        () => pm.reloadPlugin("reload-safe"),
+        /parse|JSON/i,
+      );
+      const afterMalformed = pm.getStatus("reload-safe");
+      assert.equal(afterMalformed.state, "active");
+      assert.match(String(afterMalformed.error), /parse error/i);
+      assert.deepEqual(globalThis.__reloadSafeEvents, ["activate:1.0.0"]);
+
+      // Schema-invalid manifest must also leave the running plugin intact.
+      writeFileSync(manifestPath, JSON.stringify({ manifestVersion: 99 }), "utf8");
+      await assert.rejects(
+        () => pm.reloadPlugin("reload-safe"),
+        /validation/i,
+      );
+      const afterInvalid = pm.getStatus("reload-safe");
+      assert.equal(afterInvalid.state, "active");
+      assert.ok(afterInvalid.error);
+      assert.deepEqual(globalThis.__reloadSafeEvents, ["activate:1.0.0"]);
+
+      // Restoring valid manifest reloads cleanly and clears lastError.
+      writeFileSync(
+        manifestPath,
+        JSON.stringify(makeManifest({ id: "reload-safe", version: "1.0.1" })),
+        "utf8",
+      );
+      const reloaded = await pm.reloadPlugin("reload-safe");
+      assert.equal(reloaded.state, "active");
+      assert.equal(pm.getStatus("reload-safe").error, undefined);
+      assert.deepEqual(globalThis.__reloadSafeEvents, [
+        "activate:1.0.0",
+        "dispose:1.0.0",
+        "activate:1.0.1",
+      ]);
+
+      await pm.unloadAll();
+    } finally {
+      delete globalThis.__reloadSafeEvents;
+      rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("runtime/router & hmr-bridge", () => {
@@ -731,7 +821,9 @@ describe("runtime/router & hmr-bridge", () => {
       assert.equal(f2.payload.toString("utf8"), "srv-pong");
 
       ws.socket.write(encodeClientWsFrame("cli-pong", WS_OPCODE.PONG));
-      await new Promise((r) => setTimeout(r, 30));
+      await waitFor(() => pongPayloads.length === 1 && pongErrors === 1, {
+        message: "WS pong handler did not fire",
+      });
       assert.deepEqual(pongPayloads, ["cli-pong"]);
       assert.equal(pongErrors, 1);
 
@@ -773,7 +865,9 @@ describe("runtime/router & hmr-bridge", () => {
       assert.match(sseBody, /: hello\n\n/);
       assert.match(sseBody, /event: msg injected\n/);
       assert.match(sseBody, /id: evt-1\n/);
-      await new Promise((r) => setTimeout(r, 30));
+      await waitFor(() => sseClosed && activeSse.closed, {
+        message: "SSE connection did not close",
+      });
       assert.equal(sseClosed, true);
       assert.equal(activeSse.closed, true);
     } finally {

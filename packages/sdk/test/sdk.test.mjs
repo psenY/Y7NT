@@ -18,6 +18,14 @@ import {
 
 const SDK_DIST = join(dirname(fileURLToPath(import.meta.url)), "..", "dist");
 
+async function waitFor(fn, timeoutMs = 2000, intervalMs = 10) {
+  const deadline = Date.now() + timeoutMs;
+  while (!fn() && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, intervalMs));
+  }
+  return Boolean(fn());
+}
+
 describe("@y7nt/sdk schema and testing mocks", () => {
   it("exports MANIFEST_VNEXT_JSON_SCHEMA with required fields", () => {
     assert.equal(MANIFEST_VNEXT_JSON_SCHEMA.type, "object");
@@ -143,7 +151,7 @@ describe("@y7nt/sdk schema and testing mocks", () => {
     const off3 = bundle.ctx.native.hub.subscribeService("Msg", new GoodListener());
 
     bundle.ctx.native.hub.dispatch("Msg", "onRecvMsg", [{ id: 1 }], "bot");
-    await new Promise((r) => setTimeout(r, 10));
+    await waitFor(() => seen.length === 1);
 
     assert.equal(seen.length, 1);
     assert.deepEqual(seen[0].payload, { id: 1 });

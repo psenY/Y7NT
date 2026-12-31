@@ -740,6 +740,56 @@ export class PluginManager {
     const record = this.plugins.get(pluginId);
     if (!record) throw new Error(`Plugin "${pluginId}" not found`);
 
+    // Read, parse, and validate manifest.json before deactivating the running plugin.
+    let nextManifest: ManifestVNext | undefined;
+    let nextEntryPath: string | undefined;
+    const manifestPath = join(record.pluginDir, "manifest.json");
+    let rawManifest: string | undefined;
+    try {
+      rawManifest = readFileSync(manifestPath, "utf8");
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code !== "ENOENT") {
+        const message = err instanceof Error ? err.message : String(err);
+        record.lastError = `manifest.json read error: ${message}`;
+        if (record.state !== "active") {
+          record.state = "error";
+        }
+        throw new Error(`Reload manifest read failed for "${pluginId}": ${record.lastError}`);
+      }
+    }
+    if (rawManifest !== undefined) {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(rawManifest);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        record.lastError = `manifest.json parse error: ${message}`;
+        if (record.state !== "active") {
+          record.state = "error";
+        }
+        throw new Error(`Reload manifest JSON parse failed for "${pluginId}": ${record.lastError}`);
+      }
+      const validation = validateManifest(parsed, {
+        hostVersion: this.hostVersion,
+        nodeVersion: process.versions.node,
+        electronVersion: this.electronVersion,
+        mode: this.mode,
+        platform: this.platform,
+      });
+      if (!validation.valid || !validation.manifest) {
+        record.lastError = validation.errors.map((e) => `${e.field}: ${e.message}`).join("; ");
+        if (record.state !== "active") {
+          record.state = "error";
+        }
+        throw new Error(`Reload manifest validation failed for "${pluginId}": ${record.lastError}`);
+      }
+      nextManifest = validation.manifest;
+      nextEntryPath = validation.manifest.entry.main
+        ? resolve(record.pluginDir, validation.manifest.entry.main)
+        : undefined;
+    }
+
     const graph = this.getDependencyGraph();
     const depSet = new Set(getTransitiveDependents(pluginId, graph.dependents));
     const activeDepsInOrder = graph.order
@@ -759,26 +809,9 @@ export class PluginManager {
       await this.deactivateRecord(record, "discovered");
     }
 
-    // Re-read manifest from disk if present.
-    const manifestPath = join(record.pluginDir, "manifest.json");
-    if (existsSync(manifestPath)) {
-      const parsed: unknown = JSON.parse(readFileSync(manifestPath, "utf8"));
-      const validation = validateManifest(parsed, {
-        hostVersion: this.hostVersion,
-        nodeVersion: process.versions.node,
-        electronVersion: this.electronVersion,
-        mode: this.mode,
-        platform: this.platform,
-      });
-      if (!validation.valid || !validation.manifest) {
-        record.state = "error";
-        record.lastError = validation.errors.map((e) => `${e.field}: ${e.message}`).join("; ");
-        throw new Error(`Reload manifest validation failed for "${pluginId}": ${record.lastError}`);
-      }
-      record.manifest = validation.manifest;
-      record.entryPath = validation.manifest.entry.main
-        ? resolve(record.pluginDir, validation.manifest.entry.main)
-        : undefined;
+    if (nextManifest) {
+      record.manifest = nextManifest;
+      record.entryPath = nextEntryPath;
     }
 
     this.watchdog.reset(pluginId);

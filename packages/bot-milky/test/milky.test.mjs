@@ -18,6 +18,14 @@ const { createMockPluginContext, MockWrapperNode } = await import(
     : pathToFileURL(sdkTestingPath).href
 );
 
+async function waitFor(fn, timeoutMs = 2000, intervalMs = 10) {
+  const deadline = Date.now() + timeoutMs;
+  while (!fn() && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, intervalMs));
+  }
+  return Boolean(fn());
+}
+
 function createMockResponse() {
   const res = {
     statusCode: 200,
@@ -429,7 +437,7 @@ test("Milky event hub fans out recall/nudge/message events to WS + Webhook with 
   ]);
 
   // Wait for async webhook retries to settle
-  await new Promise((r) => setTimeout(r, 80));
+  await waitFor(() => ws.sent.length >= 3 && webhookCalls.length >= 4);
 
   const eventTypes = ws.sent.map((e) => e.event_type);
   assert.deepEqual(eventTypes, [
@@ -767,7 +775,7 @@ test("Milky v1.3.0 wave-2 hardening: event filtering/dedup, at_nt_uid, >2^53 msg
   // Deduplication: firing the same nudge from both Msg and Group emits ONCE
   bundle.ctx.native.hub.dispatch("Msg", "onGroupNudge", [{ groupCode: 30001, senderUin: 20001, receiverUin: 10001 }]);
   bundle.ctx.native.hub.dispatch("Group", "onGroupNudge", [{ groupCode: 30001, senderUin: 20001, receiverUin: 10001 }]);
-  await new Promise((r) => setTimeout(r, 20));
+  await waitFor(() => ws.sent.some((e) => e.event_type === "group_nudge"));
   assert.equal(ws.sent.filter((e) => e.event_type === "group_nudge").length, 1);
 
   await bundle.disposeAll();
@@ -905,7 +913,7 @@ test("Milky SSE /event fallback stream enforces auth, headers, formatting, keepa
   assert.match(healthyRes.chunks[0], /^event: bot_offline\ndata: \{.*"reason":"test-sse".*\}\n\n$/);
 
   // Wait for keepalive ping comment
-  await new Promise((r) => setTimeout(r, 45));
+  await waitFor(() => healthyRes.chunks.some((c) => c === ": ping\n\n"));
   assert.ok(healthyRes.chunks.some((c) => c === ": ping\n\n"));
 
   // Disconnect stops further pings and drops client count to 0
@@ -1003,11 +1011,11 @@ test("Milky SSE wires into HostRouter ctx.router.sse() when available", async ()
   assert.equal(okConn.events[0].event, "group_name_change");
   assert.equal(okConn.events[0].data.data.new_group_name, "Renamed");
 
-  await new Promise((r) => setTimeout(r, 40));
+  await waitFor(() => okConn.comments.includes("ping"));
   assert.ok(okConn.comments.includes("ping"));
 
   okConn.bufferedAmount = 9999;
-  await new Promise((r) => setTimeout(r, 40));
+  await waitFor(() => okConn.closed && inst.events.getSseClientCount() === 0);
   assert.equal(okConn.closed, true);
   assert.equal(inst.events.getSseClientCount(), 0);
 
@@ -1089,7 +1097,7 @@ test("Milky WS transport hardening: optional ping/pong keepalive, pong timeout, 
   assert.equal(closedWs.sent.length, 0);
 
   // Wait for 2 ping cycles so deadWs times out on missing pong while aliveWs stays open
-  await new Promise((r) => setTimeout(r, 75));
+  await waitFor(() => aliveWs.getPings() >= 1 && deadWs.isClosed());
   assert.ok(aliveWs.getPings() >= 1);
   assert.equal(aliveWs.isClosed(), false);
   assert.equal(deadWs.isClosed(), true);
@@ -1361,7 +1369,7 @@ test("Milky v1.3.0 wave-4 event mappers: bot_offline, group_admin_change, group_
   bundle.ctx.native.hub.dispatch("Group", "onGroupWholeMute", [{ groupCode: 30001, operatorUin: 10001, is_mute: true }]);
   bundle.ctx.native.hub.dispatch("Group", "onGroupNameChange", [{ groupCode: 30001, newGroupName: "Updated", operatorUin: 10001 }]);
 
-  await new Promise((r) => setTimeout(r, 20));
+  await waitFor(() => ws.sent.length >= 5);
   assert.deepEqual(
     ws.sent.map((e) => e.event_type),
     ["bot_offline", "group_admin_change", "group_mute", "group_whole_mute", "group_name_change"],

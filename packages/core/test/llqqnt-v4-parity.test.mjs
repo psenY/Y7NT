@@ -1395,14 +1395,14 @@ describe("llqqnt-v4-parity/wave5-perf-badge-and-electron-bridge", () => {
       assert.equal(throttleCalls.filter((c) => c.id === blankWin.id).at(-1)?.allowed, false);
       blankWin.close();
 
-      // Already-destroyed webContents must not attach leaked electron-bridge nav/destroyed listeners
-      // (window-tracker.ts registers its own dom-ready/destroyed listener outside electron-bridge)
+      // Already-destroyed webContents must not attach leaked nav/destroyed listeners
+      // (both electron-bridge and window-tracker guard wc.isDestroyed())
       const deadWin = new OrigWin({ url: "about:blank" });
       deadWin._destroyed = true;
       mock.electronModule.app.emit("browser-window-created", {}, deadWin);
       assert.equal(deadWin.webContents.listenerCount("did-navigate"), 0);
-      assert.equal(deadWin.webContents.listenerCount("dom-ready"), 1);
-      assert.equal(deadWin.webContents.listenerCount("destroyed"), 1);
+      assert.equal(deadWin.webContents.listenerCount("dom-ready"), 0);
+      assert.equal(deadWin.webContents.listenerCount("destroyed"), 0);
 
       for (const w of wins) {
         if (!w.isDestroyed()) w.close();

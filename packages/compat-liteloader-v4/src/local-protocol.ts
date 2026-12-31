@@ -8,7 +8,7 @@
  * Clean-room MIT implementation.
  */
 
-import { createReadStream, existsSync, realpathSync } from "node:fs";
+import { createReadStream, realpathSync } from "node:fs";
 import { readFile, stat } from "node:fs/promises";
 import { isAbsolute, relative, resolve, win32, posix } from "node:path";
 import { Readable } from "node:stream";
@@ -59,7 +59,6 @@ function getCachedRealpath(
     realpathCache.delete(key);
   }
   cacheMisses += 1;
-  if (!existsSync(key)) return undefined;
   let real: string;
   try {
     real = realpathSync(key);
