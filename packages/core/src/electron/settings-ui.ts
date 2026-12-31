@@ -2431,6 +2431,8 @@ export function serializeSettingsUiSource(): string {
     var statInstalled = makeStat("已安装", "");
     var statEnabled = makeStat("已启用", "y7nt-stat-ok");
     var statDisabled = makeStat("已禁用", "");
+    var statPendingApproval = makeStat("待授权", "y7nt-stat-warn");
+    statPendingApproval.wrap.style.display = "none";
     var statPending = makeStat("待重启", "");
     ap(headerMain, statStrip);
 
@@ -2670,11 +2672,16 @@ export function serializeSettingsUiSource(): string {
       return !p.type && !p.replacedByShim;
     }
 
+    function isNeedsApproval(p) {
+      return Boolean(p && (p.permissionStatus === "pending-approval" || p.permissionStatus === "pending-reapproval"));
+    }
+
     function computeCounts(plugins) {
       var counts = {
         all: plugins.length,
         enabled: 0,
         disabled: 0,
+        pendingApproval: 0,
         theme: 0,
         extension: 0,
         pending: 0,
@@ -2688,6 +2695,7 @@ export function serializeSettingsUiSource(): string {
         if (!p) continue;
         if (p.pendingDelete) pendingSet.add(p.slug);
         else if (p.disabled) counts.disabled += 1;
+        else if (isNeedsApproval(p)) counts.pendingApproval += 1;
         else counts.enabled += 1;
         if (isThemePlugin(p)) counts.theme += 1;
         else if (isExtensionPlugin(p)) counts.extension += 1;
@@ -2697,7 +2705,7 @@ export function serializeSettingsUiSource(): string {
     }
 
     function matchesPlugin(p, key, q) {
-      if (key === "enabled" && (p.disabled || p.pendingDelete)) return false;
+      if (key === "enabled" && (p.disabled || p.pendingDelete || isNeedsApproval(p))) return false;
       if (key === "disabled" && (!p.disabled || p.pendingDelete)) return false;
       if (key === "theme" && !isThemePlugin(p)) return false;
       if (key === "extension" && !isExtensionPlugin(p)) return false;
@@ -2756,6 +2764,8 @@ export function serializeSettingsUiSource(): string {
       statEnabled.num.textContent = String(counts.enabled);
       statDisabled.num.textContent = String(counts.disabled);
       statDisabled.wrap.classList.toggle("y7nt-stat-warn", counts.disabled > 0);
+      statPendingApproval.num.textContent = String(counts.pendingApproval);
+      statPendingApproval.wrap.style.display = counts.pendingApproval > 0 ? "" : "none";
       statPending.num.textContent = String(counts.pending);
       statPending.wrap.classList.toggle("y7nt-stat-warn", counts.pending > 0);
 
@@ -2855,7 +2865,7 @@ export function serializeSettingsUiSource(): string {
             ap(head, el("span", "y7nt-badge", "LLQQNT v4"));
           }
           if (p.type) ap(head, el("span", "y7nt-badge", p.type));
-          var needsApproval = p.permissionStatus === "pending-approval" || p.permissionStatus === "pending-reapproval";
+          var needsApproval = isNeedsApproval(p);
           if (p.permissionStatus === "pending-reapproval") {
             ap(head, el("span", BG + "danger", "需重审"));
           } else if (p.permissionStatus === "pending-approval") {

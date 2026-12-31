@@ -1690,6 +1690,9 @@ describe("preload-bundle/v061-blank-pool-and-pending-registry", () => {
     assert.equal(statText().includes("已启用 2"), true);
     assert.equal(statText().includes("已禁用 1"), true);
     assert.equal(statText().includes("待重启 0"), true);
+    const pendingAuthChip = [...view.querySelectorAll(".y7nt-stat")].find((el) => el.textContent.includes("待授权"));
+    assert.ok(pendingAuthChip, "待授权 stat chip must exist");
+    assert.equal(pendingAuthChip.style.display, "none", "待授权 chip must stay hidden when count is 0");
     assert.equal(view.querySelectorAll(".y7nt-plugin-card").length, 3);
 
     // Filter pills: 全部 / 已启用 / 已禁用 / 主题 / 扩展
@@ -3069,7 +3072,21 @@ describe("settings-ui/wave2-refinements", () => {
     assert.equal(view.scrollTop, 0, "switching to 插件管理 must reset settingView.scrollTop");
     assert.equal(dom.mainContent.scrollTop, 0, "switching to 插件管理 must reset ancestor scrollTop");
 
-    // 4. pending-approval and pending-reapproval hide green 已启用 badge
+    // 4. Stats strip counts pending-approval & pending-reapproval under 待授权 (excluded from 已启用)
+    const statStrip = view.querySelector(".y7nt-stat-strip");
+    assert.ok(statStrip.textContent.includes("已安装 4"));
+    assert.ok(statStrip.textContent.includes("已启用 2"), "pending-approval / pending-reapproval must be excluded from 已启用 count");
+    assert.ok(statStrip.textContent.includes("已禁用 0"));
+    assert.ok(statStrip.textContent.includes("待授权 2"));
+    const authChip = [...statStrip.querySelectorAll(".y7nt-stat")].find((el) => el.textContent.includes("待授权"));
+    assert.ok(authChip && authChip.style.display !== "none", "待授权 chip must be visible when > 0");
+    const enabledPill = view.querySelector('.y7nt-filter-pill[data-filter="enabled"]');
+    assert.equal(enabledPill.querySelector(".y7nt-filter-count").textContent, "2");
+    enabledPill.click();
+    assert.equal(view.querySelectorAll(".y7nt-plugin-card").length, 2);
+    view.querySelector('.y7nt-filter-pill[data-filter="all"]').click();
+
+    // 5. pending-approval and pending-reapproval hide green 已启用 badge
     const onebotCard = view.querySelector('[data-slug="y7nt-bot-onebot11"]');
     assert.ok(onebotCard.textContent.includes("待授权"));
     assert.ok(onebotCard.textContent.includes("内核权限"));

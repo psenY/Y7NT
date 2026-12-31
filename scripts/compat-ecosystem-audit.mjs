@@ -459,6 +459,12 @@ function scanPluginSignals(pluginDir, files) {
 
 function classifyPlugin(entry) {
   const caveats = [];
+  if (entry.pluginFormat === "vnext") {
+    return {
+      verdict: "NATIVE_VNEXT",
+      caveats: ["Y7NT native Manifest vNext (manifestVersion: 2) plugin — excluded from LLQQNT v4 compatibility checks"],
+    };
+  }
   if (entry.skipped) {
     return {
       verdict: "SKIPPED_REPLACED",
@@ -569,7 +575,43 @@ function main() {
     const pluginDir = join(absPluginsDir, dirName);
     const rec = byDir.get(resolve(pluginDir));
     const manifest = rec?.manifest ?? readJsonSafe(join(pluginDir, "manifest.json"), null);
-    const slug = manifest?.slug ?? dirName;
+    const isVNext = Boolean(manifest && manifest.manifestVersion === 2);
+    const slug = isVNext
+      ? (typeof manifest.id === "string" && manifest.id.trim() ? manifest.id.trim() : dirName)
+      : (manifest?.slug ?? dirName);
+    if (isVNext) {
+      const enabled = !disabledSet.has(slug) && !disabledSet.has(dirName);
+      const entry = {
+        dir: dirName,
+        slug,
+        name: manifest?.name ?? dirName,
+        version: manifest?.version ?? "0.0.0",
+        type: manifest?.category ?? "vnext",
+        pluginFormat: "vnext",
+        manifestValid: Boolean(
+          typeof manifest.id === "string" &&
+          manifest.id.trim() &&
+          typeof manifest.name === "string" &&
+          manifest.name.trim() &&
+          typeof manifest.version === "string" &&
+          manifest.version.trim(),
+        ),
+        topoOrder: -1,
+        dependencies: [],
+        enabled,
+        skipped: false,
+        syntax: {},
+        preloadSandbox: { ran: false, ok: true, skipped: true },
+        missingDeps: [],
+        signals: null,
+      };
+      const { verdict, caveats } = classifyPlugin(entry);
+      entry.verdict = verdict;
+      entry.caveats = caveats;
+      results.push(entry);
+      continue;
+    }
+
     const skipped = slug === "ipc_interceptor";
     const enabled = skipped ? true : !disabledSet.has(slug) && !rec?.disabled;
     const files = walkFiles(pluginDir);
@@ -603,6 +645,7 @@ function main() {
       name: manifest?.name ?? dirName,
       version: manifest?.version ?? "0.0.0",
       type: manifest?.type ?? "unknown",
+      pluginFormat: manifest?.manifest_version === 4 ? "v4" : "unknown",
       manifestValid: Boolean(rec && manifest?.manifest_version === 4),
       topoOrder: topoIndex.has(slug) ? topoIndex.get(slug) : -1,
       dependencies: manifest?.dependencies ?? [],
@@ -628,6 +671,9 @@ function main() {
     return a.dir.localeCompare(b.dir);
   });
 
+  const vnextCount = results.filter((r) => r.pluginFormat === "vnext").length;
+  const v4Count = results.length - vnextCount;
+
   const summary = {};
   for (const r of results) {
     summary[r.verdict] = (summary[r.verdict] ?? 0) + 1;
@@ -639,6 +685,8 @@ function main() {
     pluginsDir: absPluginsDir,
     readOnly: true,
     totalPlugins: results.length,
+    v4Plugins: v4Count,
+    vnextPlugins: vnextCount,
     discoveryWarnings: discovery.warnings,
     summary,
     plugins: results,
@@ -650,7 +698,7 @@ function main() {
     writeFileSync(outPath, JSON.stringify(report, null, 2), "utf8");
   }
 
-  console.log(`[compat-audit] plugins=${report.totalPlugins} readOnly=true`);
+  console.log(`[compat-audit] plugins=${report.totalPlugins} v4=${report.v4Plugins} vNext=${report.vnextPlugins} readOnly=true`);
   for (const [k, v] of Object.entries(summary).sort()) {
     console.log(`  ${k}: ${v}`);
   }

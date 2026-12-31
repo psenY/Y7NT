@@ -1000,6 +1000,15 @@ describe("cli/plugin-audit", () => {
       mk("dup-dir-2", { manifest_version: 4, slug: "same-slug", name: "Dup 2", version: "1.0.0" });
       mk("bad-slug-dir", { manifest_version: 3, slug: "../bad", name: "Bad", version: "0.0.1" });
 
+      // 6. Native Y7NT Manifest vNext plugin (manifestVersion: 2)
+      mk("native-vnext", {
+        manifestVersion: 2,
+        id: "native-vnext",
+        name: "Native vNext",
+        version: "0.1.0",
+        category: "privacy",
+      }, { "index.mjs": "export function activate() {}\n" });
+
       const out = [];
       const err = [];
       const io = { stdout: (l) => out.push(l), stderr: (l) => err.push(l) };
@@ -1009,8 +1018,10 @@ describe("cli/plugin-audit", () => {
       assert.equal(err.length, 0);
       const report = JSON.parse(out.join("\n"));
       assert.equal(report.readOnly, true);
-      assert.equal(report.summary.totalPlugins, 8);
+      assert.equal(report.summary.totalPlugins, 9);
       assert.equal(report.summary.disabled, 1);
+      assert.equal(report.summary.validManifestVNext, 1);
+      assert.equal(report.summary.validManifestV4, 7);
       assert.equal(report.summary.nativeAddonPlugins, 1);
       assert.equal(report.summary.wasmPlugins, 1);
       assert.deepEqual(report.summary.duplicateSlugs, ["same-slug"]);
@@ -1018,7 +1029,14 @@ describe("cli/plugin-audit", () => {
 
       const clean = report.plugins.find((p) => p.dirName === "clean-v4");
       assert.equal(clean.status, "ok");
+      assert.equal(clean.pluginFormat, "v4");
       assert.equal(clean.manifestValid, true);
+
+      const vnext = report.plugins.find((p) => p.dirName === "native-vnext");
+      assert.equal(vnext.status, "ok");
+      assert.equal(vnext.pluginFormat, "vnext");
+      assert.equal(vnext.manifestValid, true);
+      assert.equal(vnext.slug, "native-vnext");
 
       const risky = report.plugins.find((p) => p.dirName === "risky-plugin");
       assert.equal(risky.risks.sendSync, 1);
@@ -1044,13 +1062,17 @@ describe("cli/plugin-audit", () => {
       assert.equal(await runCli(["plugin", "audit", "--profile", profileDir], io), 0);
       const table = out.join("\n");
       assert.ok(table.includes("Y7NT Plugin Audit (read-only)"));
+      assert.ok(table.includes("1 vNext, 7 valid v4"));
+      assert.ok(table.includes("native-vnext"));
       assert.ok(table.includes("risky-plugin"));
       assert.ok(table.includes("same-slug"));
       assert.ok(table.includes("Cycles"));
 
       // Direct API matches
       const direct = auditPlugins({ profile: profileDir });
-      assert.equal(direct.summary.totalPlugins, 8);
+      assert.equal(direct.summary.totalPlugins, 9);
+      assert.equal(direct.summary.validManifestVNext, 1);
+      assert.equal(direct.summary.validManifestV4, 7);
     } finally {
       rmSync(profileDir, { recursive: true, force: true });
     }

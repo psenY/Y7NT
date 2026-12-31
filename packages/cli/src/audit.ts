@@ -33,6 +33,8 @@ export interface AuditFinding {
   count?: number;
 }
 
+export type AuditPluginFormat = "vnext" | "v4" | "unknown";
+
 export interface PluginAuditEntry {
   dirName: string;
   dir: string;
@@ -40,6 +42,7 @@ export interface PluginAuditEntry {
   name: string;
   version: string;
   type: string;
+  pluginFormat: AuditPluginFormat;
   manifestVersion: number | null;
   manifestValid: boolean;
   disabled: boolean;
@@ -62,6 +65,7 @@ export interface PluginAuditSummary {
   totalPlugins: number;
   enabled: number;
   disabled: number;
+  validManifestVNext: number;
   validManifestV4: number;
   pluginsWithErrors: number;
   pluginsWithWarnings: number;
@@ -324,6 +328,7 @@ function auditSinglePlugin(
   let name = dirName;
   let version = "0.0.0";
   let type = "unknown";
+  let pluginFormat: AuditPluginFormat = "unknown";
   let manifestVersion: number | null = null;
   let manifestValid = false;
   let dependencies: string[] = [];
@@ -346,12 +351,22 @@ function auditSinglePlugin(
         });
       } else {
         const raw = parsed as Record<string, unknown>;
-        manifestVersion =
-          typeof raw.manifestVersion === "number"
-            ? raw.manifestVersion
-            : typeof raw.manifest_version === "number"
-              ? raw.manifest_version
-              : null;
+        const isVNextManifest = raw.manifestVersion === 2;
+        const isV4Manifest = raw.manifest_version === 4;
+        if (isVNextManifest) {
+          pluginFormat = "vnext";
+          manifestVersion = 2;
+        } else if (isV4Manifest) {
+          pluginFormat = "v4";
+          manifestVersion = 4;
+        } else {
+          manifestVersion =
+            typeof raw.manifestVersion === "number"
+              ? raw.manifestVersion
+              : typeof raw.manifest_version === "number"
+                ? raw.manifest_version
+                : null;
+        }
 
         if (manifestVersion === 2 && typeof raw.id === "string" && raw.id.trim()) {
           slug = raw.id.trim();
@@ -404,7 +419,7 @@ function auditSinglePlugin(
           type = raw.type.trim();
         }
 
-        if (manifestVersion === 4 || manifestVersion === 2) {
+        if (pluginFormat === "vnext" || pluginFormat === "v4") {
           manifestValid =
             isSafePluginSlug(slug) &&
             typeof raw.name === "string" &&
@@ -517,6 +532,7 @@ function auditSinglePlugin(
     name,
     version,
     type,
+    pluginFormat,
     manifestVersion,
     manifestValid,
     disabled,
@@ -563,6 +579,7 @@ export function auditPlugins(options: {
               name: entryName,
               version: "0.0.0",
               type: "unknown",
+              pluginFormat: "unknown",
               manifestVersion: null,
               manifestValid: false,
               disabled: disabledSet.has(entryName),
@@ -668,7 +685,8 @@ export function auditPlugins(options: {
     totalPlugins: plugins.length,
     enabled: plugins.filter((p) => !p.disabled).length,
     disabled: plugins.filter((p) => p.disabled).length,
-    validManifestV4: plugins.filter((p) => p.manifestValid).length,
+    validManifestVNext: plugins.filter((p) => p.manifestValid && p.pluginFormat === "vnext").length,
+    validManifestV4: plugins.filter((p) => p.manifestValid && p.pluginFormat === "v4").length,
     pluginsWithErrors: plugins.filter((p) => p.status === "error").length,
     pluginsWithWarnings: plugins.filter((p) => p.status === "warn").length,
     nativeAddonPlugins: plugins.filter((p) => p.nativeAddons.length > 0).length,
@@ -693,7 +711,7 @@ export function formatPluginAuditReport(report: PluginAuditReport): string {
     "==========================================",
     `Profile : ${report.profile}`,
     `Plugins : ${report.pluginsDir}`,
-    `Summary : ${s.enabled} enabled, ${s.disabled} disabled, ${s.validManifestV4} valid v4, ${s.pluginsWithErrors} error, ${s.pluginsWithWarnings} warn, ${s.nativeAddonPlugins} .node, ${s.wasmPlugins} .wasm`,
+    `Summary : ${s.enabled} enabled, ${s.disabled} disabled, ${s.validManifestVNext} vNext, ${s.validManifestV4} valid v4, ${s.pluginsWithErrors} error, ${s.pluginsWithWarnings} warn, ${s.nativeAddonPlugins} .node, ${s.wasmPlugins} .wasm`,
   ];
   if (s.duplicateSlugs.length > 0) {
     lines.push(`Dupes   : ${s.duplicateSlugs.join(", ")}`);
@@ -712,7 +730,11 @@ export function formatPluginAuditReport(report: PluginAuditReport): string {
   lines.push("------------------------------------------------------------------------------");
   for (const p of report.plugins) {
     const flags: string[] = [];
-    if (!p.manifestValid) flags.push("invalid-v4");
+    if (p.pluginFormat === "vnext") {
+      flags.push(p.manifestValid ? "vNext" : "invalid-vnext");
+    } else if (!p.manifestValid) {
+      flags.push("invalid-v4");
+    }
     if (p.nativeAddons.length > 0) flags.push(`.node(${p.nativeAddons.length})`);
     if (p.wasmModules.length > 0) flags.push(`.wasm(${p.wasmModules.length})`);
     if (p.risks.sendSync > 0) flags.push(`sendSync(${p.risks.sendSync})`);
