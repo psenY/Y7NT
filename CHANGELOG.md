@@ -6,6 +6,18 @@
 
 ## [Unreleased]
 
+## [1.1.2] - 2027-01-01
+
+一致性热修版：消除插件热重载「立即生效」与待重启黄色横幅之间的矛盾提示，补齐商店安装授权布尔值契约，并支持插件移除 `preload` 迁移至零预加载 `ipcChannels` 时平滑热升级。
+
+### Fixed
+- **移除 `preload` 时平滑热重载（`packages/core/src/launcher/hot-reload.ts`）：** 保持 `diffEntryHashes(prev, next).preloadChanged` 纯函数语义不变；在 `onAfterSwap` 与 `reloadPlugin` 中仅当 `diff.preloadChanged && nextHashes.preload !== undefined`（新增或修改 `preload`）时返回 `preload_changed` 要求重启，移除 `preload` 时实时热重载 `main` 与 `renderer`（`restartRequired: false`）。
+- **市场安装显式返回授权布尔值（`packages/core/src/launcher/compat-loader.ts`）：** `y7nt:market:install` 在 `reloadRes` 与 `afterSwapResult` 分支均显式返回布尔值 `requiresApproval`、`pendingApproval` 与 `pendingReapproval`，防止前端回退推断误弹授权窗口。
+- **待重启横幅自动清零与互斥提示（`packages/core/src/electron/settings-ui.ts`）：** 新增 `store.cfgRestart` 与 `syncRestartBanner()`（在 `clrPr` 与 `refreshState` 调用），当无待重启插件且无配置待重启时自动清空 `store.restartMsg`；`installFromMarket` 严格遵循后端授权布尔值并采用互斥的三分支提示（需确认权限 / 需重启附原因 / 热重载立即生效）。
+
+### Verified
+- 新增 `hr-coordinator.test.mjs` 预加载新增/修改/移除回归测试及 `w3-ui.test.mjs` 授权升级、首次安装提示与横幅自动清零回归测试。
+
 ## [1.1.1] - 2027-01-01
 
 紧急修复版：修复真实 QQNT `9.9.33-51728` 使用 `app://./renderer/index.html#/setting` 加载设置页时被宿主 IPC 来源白名单拦截的问题，并强化拒绝日志与设置页错误状态处理。

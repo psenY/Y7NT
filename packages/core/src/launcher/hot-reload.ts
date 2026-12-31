@@ -1159,8 +1159,8 @@ export class HotReloadCoordinator {
             };
           }
 
-          // Preload add/remove/hash change requires restart.
-          if (diff.preloadChanged) {
+          // Preload added or hash changed requires restart; removing preload hot-reloads live.
+          if (diff.preloadChanged && nextHashes.preload !== undefined) {
             this.options.pendingRestartVNextIds?.add(pluginId);
             this.options.persistRuntimeSnapshot?.();
             return {
@@ -1518,8 +1518,8 @@ export class HotReloadCoordinator {
         }
       }
 
-      // Preload added / removed / hash changed -> restart required.
-      if (prevHashes !== undefined && diff.preloadChanged) {
+      // Preload added or hash changed -> restart required; removing preload hot-reloads live.
+      if (prevHashes !== undefined && diff.preloadChanged && nextHashes.preload !== undefined) {
         this.options.vnextById.set(pluginId, { manifest: nextManifest, pluginDir });
         this.entryHashes.set(pluginId, nextHashes);
         this.options.pendingRestartVNextIds?.add(pluginId);
@@ -1558,13 +1558,15 @@ export class HotReloadCoordinator {
       let restoredDependents: string[] = [];
 
       try {
+        const preloadRemoved = diff.preloadChanged && nextHashes.preload === undefined;
         const shouldReloadMain =
           Boolean(nextManifest.entry.main) &&
-          (prevHashes === undefined || diff.mainChanged || !opts?.autoReload);
+          (prevHashes === undefined || diff.mainChanged || preloadRemoved || !opts?.autoReload);
         const shouldReloadRenderer =
           Boolean(nextManifest.entry.renderer) &&
           (prevHashes === undefined ||
             diff.rendererChanged ||
+            preloadRemoved ||
             !this.rendererEntries.has(pluginId));
 
         if (shouldReloadMain && this.options.plugins) {

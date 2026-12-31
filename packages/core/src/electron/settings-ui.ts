@@ -38,7 +38,7 @@ import {
 } from "./settings-ui-styles";
 import { compactSettingsUiSource } from "./settings-ui-compact";
 
-export const Y7NT_UI_VERSION = "1.1.1";
+export const Y7NT_UI_VERSION = "1.1.2";
 
 export const SETTING_ELEMENT_TAGS = [
   "setting-section",
@@ -63,7 +63,7 @@ let _cachedSettingsUiSource: string | null = null;
  * Returns a self-contained ES2020 IIFE script safe for execution in the
  * Electron renderer main world. Registers all 12 `setting-*` custom elements,
  * installs `globalThis.__y7ntRendererRegistry` + the leak-free Vue component
- * hook proxy, and mounts the 3-page Y7NT v1.1.1 Settings UI (`Y7NT 信息`,
+ * hook proxy, and mounts the 3-page Y7NT v1.1.2 Settings UI (`Y7NT 信息`,
  * `插件管理`, and `插件商店`) on both `#/setting` and `/setting/settings/*` routes.
  */
 export function serializeSettingsUiSource(): string {
@@ -888,7 +888,7 @@ export function serializeSettingsUiSource(): string {
   }
 
   // -------------------------------------------------------------------------
-  // 3. Y7NT v1.1.1 Settings UI (3-page: Y7NT 信息 + 插件管理 + 插件商店)
+  // 3. Y7NT v1.1.2 Settings UI (3-page: Y7NT 信息 + 插件管理 + 插件商店)
   // -------------------------------------------------------------------------
 
   var PERM_INFO = {
@@ -1609,6 +1609,7 @@ export function serializeSettingsUiSource(): string {
       plugins: [],
       sInst: new Map(),
       prReasons: new Map(),
+      cfgRestart: false,
       restartMsg: "",
       errorMsg: "",
       mEnt: [],
@@ -1638,7 +1639,15 @@ export function serializeSettingsUiSource(): string {
       if (!ls) store.prReasons.set(slug, [r]);
       else if (ls.indexOf(r) < 0) ls.push(r);
     }
-    function clrPr(slug) { store.prReasons.delete(slug); }
+    function syncRestartBanner() {
+      if (store.prReasons.size > 0 || store.cfgRestart) return;
+      for (var i = 0; i < store.plugins.length; i++) {
+        var p = store.plugins[i];
+        if (p && (p.pendingRestart || p.pendingDelete)) return;
+      }
+      store.restartMsg = "";
+    }
+    function clrPr(slug) { store.prReasons.delete(slug); syncRestartBanner(); }
     function getPr(slug, p) {
       var out = [], push = function (c) { if (c && out.indexOf(c) < 0) out.push(c); };
       var sv = store.prReasons.get(slug);
@@ -1703,6 +1712,7 @@ export function serializeSettingsUiSource(): string {
         }
         store.state = state;
         store.plugins = isA(state.plugins) ? state.plugins.slice() : [];
+        syncRestartBanner();
         if (state.perf) {
           store.perf = state.perf;
           notify();
@@ -1738,6 +1748,7 @@ export function serializeSettingsUiSource(): string {
           return;
         }
         if (restartHint || (res && res.restartRequired)) {
+          store.cfgRestart = true;
           showRestartBanner("策略已保存，重启 QQ 后生效");
           showToast("warn", "策略已保存，重启 QQ 后生效");
         } else {
@@ -1765,6 +1776,7 @@ export function serializeSettingsUiSource(): string {
             showRestartBanner(msg);
             showToast("ok", msg);
           } else {
+            plugin.pendingRestart = false;
             clrPr(plugin.slug);
             showToast("ok", (nextEnabled ? "已启用 " : "已禁用 ") + pn + "，已实时生效");
             void refreshState();
@@ -1795,6 +1807,8 @@ export function serializeSettingsUiSource(): string {
             showRestartBanner(wm);
             showToast("warn", wm, { durationMs: 4500 });
           } else {
+            var rIdx = findPluginIndex(slug);
+            if (rIdx >= 0) store.plugins[rIdx].pendingRestart = false;
             clrPr(slug);
             showToast("ok", "已热重载 " + name + " v" + ver + "（" + ms + "ms）", { durationMs: 3000 });
           }
@@ -1890,8 +1904,6 @@ export function serializeSettingsUiSource(): string {
       return invokeBridge("settings", "grantPermissions", "y7nt:settings:grantPermissions", id, permissions, version).then(function (res) {
         if (res && res.ok) {
           var nr = needR(res);
-          if (nr) addPr(id, res.restartReason || "tier2_first_activation");
-          else clrPr(id);
           var prevSess = store.sInst.get(id);
           store.sInst.set(id, {
             version: version || (prevSess && prevSess.version) || "0.0.0",
@@ -1907,6 +1919,8 @@ export function serializeSettingsUiSource(): string {
               pendingRestart: nr,
             });
           }
+          if (nr) addPr(id, res.restartReason || "tier2_first_activation");
+          else clrPr(id);
           if (nr) {
             showRestartBanner("已授权 " + id + "，重启 QQ 后生效");
             showToast("ok", "已授权 " + id + "，重启 QQ 后生效");
@@ -1929,8 +1943,6 @@ export function serializeSettingsUiSource(): string {
       return invokeBridge("settings", "revokePermissions", "y7nt:settings:revokePermissions", id, permissions).then(function (res) {
         if (res && res.ok) {
           var nr = needR(res);
-          if (nr) addPr(id, res.restartReason || "tier2_first_activation");
-          else clrPr(id);
           store.sInst.delete(id);
           var idx = findPluginIndex(id);
           if (idx >= 0) {
@@ -1941,6 +1953,8 @@ export function serializeSettingsUiSource(): string {
               pendingRestart: nr,
             });
           }
+          if (nr) addPr(id, res.restartReason || "tier2_first_activation");
+          else clrPr(id);
           if (nr) {
             showRestartBanner("已撤销 " + id + " 权限，重启 QQ 后生效");
             showToast("info", "已撤销 " + id + " 权限，重启 QQ 后生效");
@@ -2115,10 +2129,10 @@ export function serializeSettingsUiSource(): string {
           var installedVer = res.version || (entry && entry.version) || "0.0.0";
           var entryTier = entry && (entry.tier === "elevated" || entry.tier === "kernel") ? entry.tier : undefined;
           var reqPerms = res.requiredPermissions || (entry && entry.permissions) || [];
-          var needsApproval = Boolean(res.requiresApproval || (entryTier && reqPerms.length > 0));
+          var hasBackendApproval = typeof res.requiresApproval === "boolean" || typeof res.pendingApproval === "boolean" || typeof res.pendingReapproval === "boolean";
+          var needsApproval = hasBackendApproval ? Boolean(res.requiresApproval || res.pendingApproval || res.pendingReapproval) : Boolean(entryTier && reqPerms.length > 0);
           var nr = needR(res);
-          if (nr) addPr(installedId, res.restartReason || ((entry && entry.source === "community-v4") ? "v4_compat" : "preload_changed"));
-          else clrPr(installedId);
+          var rCode = res.restartReason || ((entry && entry.source === "community-v4") ? "v4_compat" : "preload_changed");
           store.sInst.set(installedId, {
             version: installedVer,
             needsApproval: needsApproval,
@@ -2143,17 +2157,30 @@ export function serializeSettingsUiSource(): string {
           });
           if (wasInstalled) store.plugins[idx] = syncedRecord;
           else store.plugins.push(syncedRecord);
+          if (nr) addPr(installedId, rCode);
+          else clrPr(installedId);
           if (isA(store.mUpd) && store.mUpd.length > 0) {
             store.mUpd = store.mUpd.filter(function (u) {
               return !u || u.id !== installedId || compareSemver(u.latestVersion, installedVer) > 0;
             });
           }
           var mName = (entry && entry.name) || installedId;
-          var msg = nr
-            ? ("已从商店安装 " + mName + "，重启 QQ 后生效")
-            : (wasInstalled ? ("已更新 " + mName + " 至 v" + installedVer + " 并热重载") : ("已安装 " + mName + " v" + installedVer + " 并立即生效"));
-          if (nr) showRestartBanner(msg);
-          if (!silent) showToast("ok", msg, { durationMs: 3500 });
+          var rrMap = {
+            preload_changed: "预加载脚本已变更，重启 QQ 后生效",
+            v4_compat: "LLQQNT v4 插件，重启 QQ 后生效",
+            tier2_first_activation: "首次启用内核权限，重启 QQ 后生效",
+            reload_failed: "热重载回退，重启 QQ 后生效",
+          };
+          var rMsg = (wasInstalled ? "已更新 " : "已从商店安装 ") + mName + "（" + (rrMap[rCode] || "重启 QQ 后生效") + "）";
+          if (needsApproval) {
+            if (nr) showRestartBanner(rMsg);
+            if (!silent) showToast("info", (wasInstalled ? "已更新 " : "已安装 ") + mName + " v" + installedVer + "，请确认权限后生效", { durationMs: 4500 });
+          } else if (nr) {
+            showRestartBanner(rMsg);
+            if (!silent) showToast("warn", rMsg, { durationMs: 4500 });
+          } else {
+            if (!silent) showToast("ok", wasInstalled ? ("已更新 " + mName + " 至 v" + installedVer + " 并热重载") : ("已安装 " + mName + " v" + installedVer + " 并立即生效"), { durationMs: 3500 });
+          }
           notify();
           void refreshState().then(function () {
             if (!silent) {
@@ -2202,8 +2229,8 @@ export function serializeSettingsUiSource(): string {
             showRestartBanner(msg);
             showToast("warn", msg);
           } else {
-            clrPr(slug);
             if (idx >= 0) store.plugins.splice(idx, 1);
+            clrPr(slug);
             showToast("ok", "已删除 " + slug + " 并立即生效");
           }
           void refreshState();

@@ -3141,24 +3141,30 @@ export function installCompatLoaderBridge(
             }
             if (options.onReloadPlugin) {
               const reloadRes = await options.onReloadPlugin(installedId);
+              const pendingApproval = Boolean(reloadRes.pendingApproval);
+              const pendingReapproval = Boolean(reloadRes.pendingReapproval);
               return {
                 ...rec,
                 restartRequired: reloadRes.restartRequired,
                 ...(reloadRes.restartReason ? { restartReason: reloadRes.restartReason } : {}),
-                ...(reloadRes.pendingApproval ? { pendingApproval: true } : {}),
-                ...(reloadRes.pendingReapproval ? { pendingReapproval: true } : {}),
+                pendingApproval,
+                pendingReapproval,
+                requiresApproval: pendingApproval || pendingReapproval,
               };
             }
           }
           if (afterSwapResult) {
+            const pendingApproval = Boolean(afterSwapResult.pendingApproval);
+            const pendingReapproval = Boolean(afterSwapResult.pendingReapproval);
             return {
               ...rec,
               restartRequired: afterSwapResult.restartRequired,
               ...(afterSwapResult.restartReason
                 ? { restartReason: afterSwapResult.restartReason }
                 : {}),
-              ...(afterSwapResult.pendingApproval ? { pendingApproval: true } : {}),
-              ...(afterSwapResult.pendingReapproval ? { pendingReapproval: true } : {}),
+              pendingApproval,
+              pendingReapproval,
+              requiresApproval: pendingApproval || pendingReapproval,
               reloaded: afterSwapResult.reloaded,
             };
           }

@@ -274,12 +274,57 @@ describe("launcher/hot-reload-coordinator", () => {
       assert.equal(preloadRes.restartRequired, true);
       assert.equal(preloadRes.restartReason, "preload_changed");
 
-      // Direct hash diff check
+      // 4. Preload modified -> returns preload_changed
+      writeFileSync(join(pluginDir, "preload.cjs"), "module.exports = { v: 2 };\n", "utf8");
+      const preloadModRes = await coordinator.reloadPlugin("sample-gui");
+      assert.equal(preloadModRes.ok, true);
+      assert.equal(preloadModRes.restartRequired, true);
+      assert.equal(preloadModRes.restartReason, "preload_changed");
+
+      // Direct hash diff check (kept pure)
       const h1 = computePluginEntryHashes(manifest, pluginDir);
       const h2 = computePluginEntryHashes(withPreload, pluginDir);
       const diff = diffEntryHashes(h1, h2);
       assert.equal(diff.preloadChanged, true);
       assert.equal(diff.anyChanged, true);
+      const diffRemoved = diffEntryHashes(h2, h1);
+      assert.equal(diffRemoved.preloadChanged, true);
+
+      // 5. Preload removed (migrating v0.1.0 -> v1.1.0 zero-preload) -> hot-reloads live
+      const zeroPreloadV110 = {
+        ...manifest,
+        version: "1.1.0",
+        entry: { main: "./main.cjs", renderer: "./renderer.mjs" },
+      };
+      writeVNextPlugin(pluginDir, zeroPreloadV110, {
+        "main.cjs": "module.exports = { activate() { return 110; } };\n",
+        "renderer.mjs": "export function activate() { return () => 'v110'; }\n",
+      });
+      const removePreloadRes = await coordinator.reloadPlugin("sample-gui");
+      assert.equal(removePreloadRes.ok, true);
+      assert.equal(removePreloadRes.restartRequired, false);
+      assert.equal(removePreloadRes.restartReason, undefined);
+      assert.equal(removePreloadRes.reloaded, true);
+
+      // 6. onAfterSwap preload removed -> hot-reloads live (restartRequired: false)
+      const swapHooks = coordinator.createSwapHooks("sample-gui");
+      writeVNextPlugin(pluginDir, withPreload, { "preload.cjs": "module.exports = { v: 3 };\n" });
+      await swapHooks.onBeforeSwap(pluginDir, { id: "sample-gui", version: "0.1.0" });
+      const swapAddRes = await swapHooks.onAfterSwap(pluginDir, { id: "sample-gui", version: "0.1.0" });
+      assert.equal(swapAddRes.ok, true);
+      assert.equal(swapAddRes.restartRequired, true);
+      assert.equal(swapAddRes.restartReason, "preload_changed");
+
+      await swapHooks.onBeforeSwap(pluginDir, { id: "sample-gui", version: "1.1.0" });
+      writeVNextPlugin(pluginDir, zeroPreloadV110, {
+        "main.cjs": "module.exports = { activate() { return 111; } };\n",
+        "renderer.mjs": "export function activate() { return () => 'v111'; }\n",
+      });
+      const swapRemoveRes = await swapHooks.onAfterSwap(pluginDir, { id: "sample-gui", version: "1.1.0" });
+      assert.equal(swapRemoveRes.ok, true);
+      assert.equal(swapRemoveRes.restartRequired, false);
+      assert.equal(swapRemoveRes.restartReason, undefined);
+      assert.equal(swapRemoveRes.reloaded, true);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

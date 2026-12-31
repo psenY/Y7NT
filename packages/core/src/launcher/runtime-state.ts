@@ -22,7 +22,7 @@ import type {
 } from "@y7nt/sdk";
 import type { VersionsConfigSnapshot } from "../boot/updater-watch";
 
-export const Y7NT_VERSION = "1.1.1";
+export const Y7NT_VERSION = "1.1.2";
 export const AUTO_BOOT_SYMBOL = Symbol.for("y7nt.launcher.booted");
 export const TESTING_SYMBOL = Symbol.for("y7nt.launcher.testing");
 export const PRELOAD_GUARD_SYMBOL_KEY = "y7nt.preload.bundle.loaded";

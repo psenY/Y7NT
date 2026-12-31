@@ -752,7 +752,7 @@ describe("w3-ui/features-and-a11y", () => {
   it("refreshState handles { ok: false, error: 'forbidden-sender' } without overwriting store.state", async () => {
     const env = createDom();
     const goodState = {
-      y7ntVersion: "1.1.1",
+      y7ntVersion: "1.1.2",
       mode: "gui",
       securityProfile: "safe",
       versions: { electron: "40.0.0", chrome: "132.0.0", node: "22.0.0" },
@@ -787,5 +787,212 @@ describe("w3-ui/features-and-a11y", () => {
     await env.flush();
     const infoText = env.document.querySelector(".y7nt_config_view").textContent;
     assert.ok(infoText.includes("读取状态失败: forbidden-sender"), `expected errorMsg in info view, got: ${infoText}`);
+  });
+
+  it("v1.1.2 consistency: elevated upgrade skips modal, fresh elevated install avoids immediate wording, and clearing last pending restart hides banner", async () => {
+    const env = createDom();
+    const elevatedApproved = {
+      slug: "elev-up",
+      name: "Elev Approved",
+      version: "1.0.0",
+      pluginFormat: "vnext",
+      permissionTier: "elevated",
+      permissionStatus: "approved",
+      requestedPermissions: ["network:external"],
+      pendingRestart: false,
+    };
+    const pendingRestartPlugin = {
+      slug: "pend-one",
+      name: "Pending One",
+      version: "1.0.0",
+      pluginFormat: "vnext",
+      permissionTier: "kernel",
+      permissionStatus: "pending-approval",
+      requestedPermissions: ["native:read"],
+      missingPermissions: ["native:read"],
+      pendingRestart: true,
+      restartReason: "tier2_first_activation",
+    };
+    let livePlugins = [elevatedApproved, pendingRestartPlugin];
+    env.setState({
+      y7ntVersion: "1.1.2",
+      mode: "gui",
+      securityProfile: "safe",
+      versions: { electron: "40.0.0", chrome: "132.0.0", node: "22.0.0" },
+      plugins: livePlugins,
+    });
+    env.setMarketHandler(() => ({
+      ok: true,
+      entries: [
+        {
+          id: "elev-up",
+          name: "Elev Approved",
+          version: "1.1.0",
+          source: "official",
+          tier: "elevated",
+          permissions: ["network:external"],
+        },
+        {
+          id: "elev-new",
+          name: "Elev Fresh",
+          version: "1.0.0",
+          source: "official",
+          tier: "elevated",
+          permissions: ["network:external"],
+        },
+      ],
+    }));
+    const origInvoke = env.sandbox.y7nt.invoke;
+    env.sandbox.y7nt.invoke = async (ch, ...args) => {
+      if (ch === "y7nt:market:install") {
+        if (args[0] === "elev-up") {
+          livePlugins = [{ ...elevatedApproved, version: "1.1.0", pendingRestart: false }, pendingRestartPlugin];
+          env.setState({
+            y7ntVersion: "1.1.2",
+            mode: "gui",
+            securityProfile: "safe",
+            versions: { electron: "40.0.0", chrome: "132.0.0", node: "22.0.0" },
+            plugins: livePlugins,
+          });
+          return {
+            ok: true,
+            id: "elev-up",
+            version: "1.1.0",
+            restartRequired: false,
+            requiresApproval: false,
+            pendingApproval: false,
+            pendingReapproval: false,
+          };
+        }
+        if (args[0] === "elev-new") {
+          return {
+            ok: true,
+            id: "elev-new",
+            version: "1.0.0",
+            restartRequired: false,
+            requiresApproval: true,
+            pendingApproval: true,
+            pendingReapproval: false,
+          };
+        }
+      }
+      if (ch === "y7nt:settings:grantPermissions") {
+        livePlugins = [
+          { ...elevatedApproved, version: "1.1.0", pendingRestart: false },
+          { ...pendingRestartPlugin, permissionStatus: "approved", missingPermissions: [], pendingRestart: false },
+        ];
+        env.setState({
+          y7ntVersion: "1.1.2",
+          mode: "gui",
+          securityProfile: "safe",
+          versions: { electron: "40.0.0", chrome: "132.0.0", node: "22.0.0" },
+          plugins: livePlugins,
+        });
+        return { ok: true, requiresRestart: false };
+      }
+      if (ch === "y7nt:settings:reloadPlugin") {
+        livePlugins = livePlugins.map((p) => (p.slug === args[0] ? { ...p, pendingRestart: false } : p));
+        env.setState({
+          y7ntVersion: "1.1.2",
+          mode: "gui",
+          securityProfile: "safe",
+          versions: { electron: "40.0.0", chrome: "132.0.0", node: "22.0.0" },
+          plugins: livePlugins,
+        });
+        return { ok: true, id: args[0], reloaded: true, restartRequired: false, durationMs: 12 };
+      }
+      return origInvoke(ch, ...args);
+    };
+
+    env.mountDom();
+    env.run();
+    await env.flush();
+
+    // Go to Market and install update for already-approved elevated plugin
+    env.document.querySelector('[data-slug="y7nt-market"]').click();
+    await env.flush();
+    const mv = env.document.querySelector(".y7nt_market_view");
+    const elevUpBtn = mv.querySelector('[data-market-id="elev-up"]').querySelectorAll("button").find((b) => b.textContent.includes("安装") || b.textContent.includes("更新"));
+    assert.ok(elevUpBtn, "expected install/update button for elev-up");
+    elevUpBtn.click();
+    await env.flush();
+
+    // 1. Upgrading already-approved elevated plugin does NOT open approval modal or show restart banner
+    const approvalModal = env.document.querySelector('setting-modal[data-modal="permissions"]');
+    assert.equal(Boolean(approvalModal && approvalModal.getActive()), false, "approval modal must not open on already-approved upgrade");
+    const marketRestartBanner = mv.querySelector('[data-banner="restart"]');
+    assert.equal(Boolean(marketRestartBanner && marketRestartBanner.classList.contains("is-visible")), false, "restart banner must not appear when restartRequired is false");
+
+    // 2. Fresh elevated install shows "请确认权限后生效" (NOT "并立即生效")
+    const elevNewBtn = mv.querySelector('[data-market-id="elev-new"]').querySelectorAll("button").find((b) => b.textContent.includes("安装"));
+    assert.ok(elevNewBtn, "expected install button for elev-new");
+    elevNewBtn.click();
+    await env.flush();
+    const toastAfterNew = env.document.querySelector(".y7nt-toast-stack").textContent;
+    assert.ok(toastAfterNew.includes("请确认权限后生效"), `expected approval prompt toast, got: ${toastAfterNew}`);
+    assert.equal(toastAfterNew.includes("Elev Fresh v1.0.0 并立即生效"), false, "fresh elevated install must not claim immediate activation");
+
+    // Close the permissions modal triggered by elev-new
+    const cancelBtn = approvalModal && approvalModal.querySelectorAll("button").find((b) => b.textContent.includes("取消"));
+    if (cancelBtn) cancelBtn.click();
+    await env.flush();
+
+    // 3a. Trigger stale banner via restart-required reload on approved plugin, then clear via grantPermissions (requiresRestart: false) on last pending plugin
+    env.document.querySelector('[data-slug="y7nt-plugins"]').click();
+    await env.flush();
+    const pv = env.document.querySelector(".y7nt_plugins_view");
+    const pluginsRestartBanner = () => pv.querySelector('[data-banner="restart"]');
+    const prevInvoke = env.sandbox.y7nt.invoke;
+    env.sandbox.y7nt.invoke = async (ch, ...args) => {
+      if (ch === "y7nt:settings:reloadPlugin") {
+        livePlugins = livePlugins.map((p) => (p.slug === args[0] ? { ...p, pendingRestart: true, restartReason: "tier2_first_activation" } : p));
+        env.setState({
+          y7ntVersion: "1.1.2",
+          mode: "gui",
+          securityProfile: "safe",
+          versions: { electron: "40.0.0", chrome: "132.0.0", node: "22.0.0" },
+          plugins: livePlugins,
+        });
+        return { ok: true, id: args[0], reloaded: false, restartRequired: true, restartReason: "tier2_first_activation", durationMs: 5 };
+      }
+      return prevInvoke(ch, ...args);
+    };
+    pv.querySelector('[data-reload-plugin="elev-up"]').click();
+    await env.flush();
+    assert.equal(pluginsRestartBanner().classList.contains("is-visible"), true, "expected restart banner to appear");
+
+    // Clear elev-up via reloadPlugin (restartRequired: false) while pend-one is still pendingRestart -> banner stays visible
+    env.sandbox.y7nt.invoke = prevInvoke;
+    pv.querySelector('[data-reload-plugin="elev-up"]').click();
+    await env.flush();
+    assert.equal(pluginsRestartBanner().classList.contains("is-visible"), true, "restart banner must stay visible while pend-one is still pendingRestart");
+
+    // Approve pend-one (requiresRestart: false) -> LAST pending plugin cleared, banner auto-clears!
+    const approveBtn = pv.querySelectorAll('.y7nt-plugin-card[data-slug="pend-one"] button').find((b) => b.textContent.includes("授权并启用"));
+    assert.ok(approveBtn, "expected 授权并启用 button on pending kernel plugin card");
+    approveBtn.click();
+    await env.flush();
+    const kernelBox = approvalModal.querySelector('[data-confirm-kernel="1"]');
+    kernelBox.checked = true;
+    kernelBox.dispatchEvent({ type: "change" });
+    approvalModal.querySelector('[data-perm-confirm="1"]').click();
+    await env.flush();
+    assert.equal(pluginsRestartBanner().classList.contains("is-visible"), false, "restart banner must auto-clear after grantPermissions clears last pending plugin");
+
+    // Re-show stale banner via preload_changed reload on elev-up, then clear via reloadPlugin (restartRequired: false)
+    env.sandbox.y7nt.invoke = async (ch, ...args) => {
+      if (ch === "y7nt:settings:reloadPlugin") {
+        return { ok: true, id: args[0], reloaded: false, restartRequired: true, restartReason: "preload_changed", durationMs: 5 };
+      }
+      return prevInvoke(ch, ...args);
+    };
+    pv.querySelector('[data-reload-plugin="elev-up"]').click();
+    await env.flush();
+    assert.equal(pluginsRestartBanner().classList.contains("is-visible"), true, "expected restart banner after preload_changed reload");
+
+    env.sandbox.y7nt.invoke = prevInvoke;
+    pv.querySelector('[data-reload-plugin="elev-up"]').click();
+    await env.flush();
+    assert.equal(pluginsRestartBanner().classList.contains("is-visible"), false, "restart banner must auto-clear after reloadPlugin clears last pending plugin");
   });
 });
