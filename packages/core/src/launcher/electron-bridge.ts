@@ -5,6 +5,7 @@
  */
 
 import Module from "node:module";
+import { performance } from "node:perf_hooks";
 import type { SchemeDefinition } from "@y7nt/sdk";
 
 import {
@@ -18,9 +19,12 @@ import {
   type IpcSessionLike,
   type IpcWebContentsLike,
 } from "../electron/index";
+import type { PerfProfiler } from "../runtime/perf-profiler";
 import type { CompatPluginHooks } from "./compat-loader";
 import type { LiveIpcInterceptor } from "./compat-ipc";
 import { formatErrorDetail, type BootLogger } from "./runtime-state";
+
+const SAFE_CSS_BOOST = "/* y7nt safe css boost */\n.vue-component { contain: layout style; }\n";
 
 export interface LauncherProtocolHandleLike extends ElectronProtocolLike {
   handle?(
@@ -175,9 +179,14 @@ export interface InstallElectronBridgeOptions {
   electronCacheKey?: string;
   reqFn?: NodeRequire;
   allowedRoots: readonly string[];
+  virtualAssets?: ReadonlyMap<string, { body: string; contentType: string }>;
+  perfBoost?: boolean;
+  rendererCssBoost?: boolean;
+  perfProfiler?: PerfProfiler;
   createLocalHandler?: (options: {
     allowedRoots: readonly string[];
     platform?: NodeJS.Platform;
+    virtualAssets?: ReadonlyMap<string, { body: string; contentType: string }>;
   }) => (req: Request) => Promise<Response>;
   compatHooks: Map<string, CompatPluginHooks>;
   ipcInterceptor?: LiveIpcInterceptor;
@@ -192,6 +201,10 @@ export function installElectronBridge(options: InstallElectronBridgeOptions): vo
     electronCacheKey,
     reqFn,
     allowedRoots,
+    virtualAssets,
+    perfBoost = true,
+    rendererCssBoost = false,
+    perfProfiler,
     compatHooks,
     ipcInterceptor,
     logBoot,
@@ -199,12 +212,13 @@ export function installElectronBridge(options: InstallElectronBridgeOptions): vo
   } = options;
 
   const localHandler = options.createLocalHandler
-    ? options.createLocalHandler({ allowedRoots, platform: process.platform })
-    : createSafeAssetHandler({ allowedRoots });
-  const y7ntHandler = createSafeAssetHandler({ allowedRoots });
+    ? options.createLocalHandler({ allowedRoots, platform: process.platform, virtualAssets })
+    : createSafeAssetHandler({ allowedRoots, virtualAssets });
+  const y7ntHandler = createSafeAssetHandler({ allowedRoots, virtualAssets });
 
   const protocolHookedSessions = new WeakSet<object>();
   const settingsNotifiedWindows = new WeakSet<object>();
+  const cssBoostedWindows = new WeakSet<object>();
   const hookedWindows = new WeakSet<object>();
 
   let proxiedProtocol: LauncherProtocolHandleLike | undefined;
@@ -288,7 +302,37 @@ export function installElectronBridge(options: InstallElectronBridgeOptions): vo
     if (wc) {
       const cachedWcId = wc.id;
       electronHost.ipc.attachWebContents(wc);
+
+      if (perfBoost) {
+        try {
+          const initialRole = classifyDetailedWindowRole(wc.getURL(), wc.getTitle());
+          if (initialRole !== "main" && initialRole !== "chat") {
+            (wc as { setBackgroundThrottling?: (allowed: boolean) => void })
+              .setBackgroundThrottling?.(true);
+          }
+        } catch {
+          // Safe optional Electron API
+        }
+      }
+
+      const maybeApplyCssBoost = () => {
+        if (!rendererCssBoost || cssBoostedWindows.has(win)) return;
+        try {
+          if (wc.isDestroyed()) return;
+          const role = classifyDetailedWindowRole(wc.getURL(), wc.getTitle());
+          if (role !== "main" && role !== "chat") return;
+          const insertCss = (wc as { insertCSS?: (css: string) => unknown }).insertCSS;
+          if (typeof insertCss === "function") {
+            cssBoostedWindows.add(win);
+            void Promise.resolve(insertCss.call(wc, SAFE_CSS_BOOST)).catch(() => {});
+          }
+        } catch {
+          // Ignore destroyed window race
+        }
+      };
+
       const maybeNotifySettings = () => {
+        maybeApplyCssBoost();
         if (settingsNotifiedWindows.has(win)) return;
         try {
           if (wc.isDestroyed()) return;
@@ -297,6 +341,8 @@ export function installElectronBridge(options: InstallElectronBridgeOptions): vo
           settingsNotifiedWindows.add(win);
           for (const [slug, hooks] of compatHooks) {
             if (typeof hooks.onSettingWindowCreated !== "function") continue;
+            if (perfProfiler?.shouldSkipPlugin(slug)) continue;
+            const t0 = perfProfiler ? performance.now() : 0;
             try {
               void hooks.onSettingWindowCreated(win);
             } catch (err) {
@@ -304,6 +350,14 @@ export function installElectronBridge(options: InstallElectronBridgeOptions): vo
                 "ERROR",
                 `Compat plugin "${slug}" threw in onSettingWindowCreated: ${err instanceof Error ? err.message : String(err)}`,
               );
+            } finally {
+              if (perfProfiler) {
+                perfProfiler.recordPluginTiming(
+                  slug,
+                  performance.now() - t0,
+                  "onSettingWindowCreated",
+                );
+              }
             }
           }
         } catch {
@@ -322,6 +376,8 @@ export function installElectronBridge(options: InstallElectronBridgeOptions): vo
 
     for (const [slug, hooks] of compatHooks) {
       if (typeof hooks.onBrowserWindowCreated !== "function") continue;
+      if (perfProfiler?.shouldSkipPlugin(slug)) continue;
+      const t0 = perfProfiler ? performance.now() : 0;
       try {
         void hooks.onBrowserWindowCreated(win);
       } catch (err) {
@@ -329,6 +385,14 @@ export function installElectronBridge(options: InstallElectronBridgeOptions): vo
           "ERROR",
           `Compat plugin "${slug}" threw in onBrowserWindowCreated: ${err instanceof Error ? err.message : String(err)}`,
         );
+      } finally {
+        if (perfProfiler) {
+          perfProfiler.recordPluginTiming(
+            slug,
+            performance.now() - t0,
+            "onBrowserWindowCreated",
+          );
+        }
       }
     }
   };

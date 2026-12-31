@@ -76,6 +76,15 @@ export {
   type PluginManagerOptions,
 } from "./plugin-manager";
 
+export {
+  createPerfProfiler,
+  type EventLoopLagSnapshot,
+  type PerfProfiler,
+  type PerfProfilerOptions,
+  type PerfSnapshot,
+  type PluginPerfStats,
+} from "./perf-profiler";
+
 export interface RuntimeHostOptions {
   profile?: ResolvedProfile;
   profileOverride?: string;
@@ -84,6 +93,8 @@ export interface RuntimeHostOptions {
   electronVersion?: string;
   platform?: PluginPlatform;
   logCapacity?: number;
+  /** Whether `start()` binds the local HTTP/WS router socket (default: true). */
+  startRouter?: boolean;
   router?: HostRouterOptions;
   watchdog?: WatchdogOptions;
   hmr?: Omit<HmrBridgeOptions, "controller"> | boolean;
@@ -142,7 +153,15 @@ export function createRuntimeHost(options: RuntimeHostOptions = {}): RuntimeHost
     plugins,
     hmr,
     async start() {
-      const routerInfo = await router.listen();
+      const shouldStartRouter = options.startRouter !== false;
+      const routerInfo = shouldStartRouter
+        ? await router.listen()
+        : {
+            host: options.router?.host ?? "127.0.0.1",
+            port: 0,
+            url: "",
+            token: "",
+          };
       const hmrInfo = hmr ? await hmr.start() : undefined;
       return { router: routerInfo, ...(hmrInfo ? { hmr: hmrInfo } : {}) };
     },

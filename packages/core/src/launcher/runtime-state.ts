@@ -13,6 +13,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
+import { appendFile, mkdir, rename, unlink, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import type {
   ManifestVNext,
@@ -20,14 +21,34 @@ import type {
   RuntimeMode,
 } from "@y7nt/sdk";
 
-export const Y7NT_VERSION = "0.5.1";
+export const Y7NT_VERSION = "0.6.0";
 export const AUTO_BOOT_SYMBOL = Symbol.for("y7nt.launcher.booted");
 export const TESTING_SYMBOL = Symbol.for("y7nt.launcher.testing");
 export const PRELOAD_GUARD_SYMBOL_KEY = "y7nt.preload.bundle.loaded";
 export const DEFAULT_QQ_MAIN_ENTRY = "./application.asar/app_launcher/index.js";
 
+export type Y7NTSecurityProfile = "safe" | "bot";
+
+export interface Y7NTUserConfig {
+  securityProfile: Y7NTSecurityProfile;
+  perfBoost: boolean;
+  autoThrottleSlowPlugins: boolean;
+  rendererCssBoost: boolean;
+}
+
+export const DEFAULT_USER_CONFIG: Readonly<Y7NTUserConfig> = Object.freeze({
+  securityProfile: "safe",
+  perfBoost: true,
+  autoThrottleSlowPlugins: true,
+  rendererCssBoost: false,
+});
+
 export type BootLogLevel = "INFO" | "WARN" | "ERROR";
-export type BootLogger = (level: BootLogLevel, message: string) => void;
+export interface BootLogger {
+  (level: BootLogLevel, message: string): void;
+  flushSync?: () => void;
+  dispose?: () => void;
+}
 
 export interface TruthfulNativeFlags {
   /** True once `wrapper.node` has been observed via `process.dlopen` or attach. */
@@ -44,6 +65,9 @@ export interface RuntimeMetadataSnapshot extends TruthfulNativeFlags {
   pid: number;
   startedAt: string;
   mode: RuntimeMode;
+  securityProfile: Y7NTSecurityProfile;
+  preloadBundleBytes?: number;
+  settingsUiLazy?: boolean;
   profile: string;
   router: {
     url: string;
@@ -121,6 +145,117 @@ export function atomicWriteFile(filePath: string, content: string): void {
   }
 }
 
+export async function atomicWriteFileAsync(
+  filePath: string,
+  content: string,
+): Promise<void> {
+  const dir = dirname(filePath);
+  await mkdir(dir, { recursive: true });
+  const tmpPath = join(
+    dir,
+    `.${filePath.split(/[\\/]/).pop() ?? "file"}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`,
+  );
+  try {
+    await writeFile(tmpPath, content, "utf8");
+    await rename(tmpPath, filePath);
+  } catch (err) {
+    try {
+      await unlink(tmpPath);
+    } catch {
+      // Ignore cleanup error
+    }
+    throw err;
+  }
+}
+
+function normalizeSecurityProfileValue(raw: unknown): Y7NTSecurityProfile | undefined {
+  if (typeof raw !== "string") return undefined;
+  const lowered = raw.trim().toLowerCase();
+  if (lowered === "safe" || lowered === "bot") return lowered;
+  return undefined;
+}
+
+export function sanitizeUserConfigPatch(raw: unknown): Partial<Y7NTUserConfig> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const src = raw as Record<string, unknown>;
+  const patch: Partial<Y7NTUserConfig> = {};
+  const sec = normalizeSecurityProfileValue(src.securityProfile);
+  if (sec) patch.securityProfile = sec;
+  if (typeof src.perfBoost === "boolean") patch.perfBoost = src.perfBoost;
+  if (typeof src.autoThrottleSlowPlugins === "boolean") {
+    patch.autoThrottleSlowPlugins = src.autoThrottleSlowPlugins;
+  }
+  if (typeof src.rendererCssBoost === "boolean") {
+    patch.rendererCssBoost = src.rendererCssBoost;
+  }
+  return patch;
+}
+
+export function resolveSecurityProfile(options: {
+  explicit?: Y7NTSecurityProfile;
+  env?: Readonly<Record<string, string | undefined>>;
+  mode: RuntimeMode;
+  enableMilky?: boolean;
+  dlopenTarget?: unknown;
+  saved?: Y7NTSecurityProfile;
+}): Y7NTSecurityProfile {
+  const explicit = normalizeSecurityProfileValue(options.explicit);
+  if (explicit) return explicit;
+
+  const env = options.env ?? {};
+  const envProfile = normalizeSecurityProfileValue(env.Y7NT_SECURITY_PROFILE);
+  if (envProfile) return envProfile;
+
+  if (
+    options.mode === "headless" ||
+    options.enableMilky === true ||
+    options.dlopenTarget !== undefined ||
+    env.Y7NT_ENABLE_NATIVE === "1" ||
+    env.Y7NT_ENABLE_MILKY === "1" ||
+    env.Y7NT_DAEMON === "1"
+  ) {
+    return "bot";
+  }
+
+  const saved = normalizeSecurityProfileValue(options.saved);
+  if (saved) return saved;
+
+  return "safe";
+}
+
+export function loadUserConfig(
+  configPath: string,
+  envOverrides?: Readonly<Record<string, string | undefined>>,
+): Y7NTUserConfig {
+  const raw = readJsonFile<unknown>(configPath, {});
+  const sanitized = sanitizeUserConfigPatch(raw);
+  const envProfile = normalizeSecurityProfileValue(envOverrides?.Y7NT_SECURITY_PROFILE);
+  return {
+    securityProfile: envProfile ?? sanitized.securityProfile ?? DEFAULT_USER_CONFIG.securityProfile,
+    perfBoost: sanitized.perfBoost ?? DEFAULT_USER_CONFIG.perfBoost,
+    autoThrottleSlowPlugins:
+      sanitized.autoThrottleSlowPlugins ?? DEFAULT_USER_CONFIG.autoThrottleSlowPlugins,
+    rendererCssBoost: sanitized.rendererCssBoost ?? DEFAULT_USER_CONFIG.rendererCssBoost,
+  };
+}
+
+export function saveUserConfig(
+  configPath: string,
+  patch: unknown,
+): Y7NTUserConfig {
+  const existing = loadUserConfig(configPath);
+  const cleanPatch = sanitizeUserConfigPatch(patch);
+  const next: Y7NTUserConfig = {
+    securityProfile: cleanPatch.securityProfile ?? existing.securityProfile,
+    perfBoost: cleanPatch.perfBoost ?? existing.perfBoost,
+    autoThrottleSlowPlugins:
+      cleanPatch.autoThrottleSlowPlugins ?? existing.autoThrottleSlowPlugins,
+    rendererCssBoost: cleanPatch.rendererCssBoost ?? existing.rendererCssBoost,
+  };
+  atomicWriteFile(configPath, JSON.stringify(next, null, 2));
+  return next;
+}
+
 export function formatErrorDetail(err: unknown): string {
   if (err instanceof Error) {
     return err.stack ? err.stack : `${err.name}: ${err.message}`;
@@ -137,16 +272,102 @@ export function createBootLogger(
   logPath: string,
   getSecret: () => string | undefined,
 ): BootLogger {
-  return (level: BootLogLevel, message: string): void => {
-    try {
-      mkdirSync(dirname(logPath), { recursive: true });
-      const safe = redactSecrets(message, getSecret());
-      const line = `${new Date().toISOString()} [${level}] ${safe}\n`;
-      appendFileSync(logPath, line, "utf8");
-    } catch {
-      // Never crash host boot due to log I/O failure.
+  const buffer: string[] = [];
+  let flushTimer: ReturnType<typeof setTimeout> | undefined;
+  let flushInFlight: Promise<void> | undefined;
+  let dirEnsured = false;
+  let disposed = false;
+
+  const drainBuffer = (): string => {
+    if (buffer.length === 0) return "";
+    const chunk = buffer.join("");
+    buffer.length = 0;
+    return chunk;
+  };
+
+  const clearTimer = (): void => {
+    if (flushTimer !== undefined) {
+      clearTimeout(flushTimer);
+      flushTimer = undefined;
     }
   };
+
+  const flushAsync = (): void => {
+    clearTimer();
+    if (flushInFlight || buffer.length === 0) return;
+    const chunk = drainBuffer();
+    if (!chunk) return;
+    flushInFlight = (async () => {
+      try {
+        if (!dirEnsured) {
+          await mkdir(dirname(logPath), { recursive: true });
+          dirEnsured = true;
+        }
+        await appendFile(logPath, chunk, "utf8");
+      } catch {
+        // Never crash host boot due to log I/O failure.
+      } finally {
+        flushInFlight = undefined;
+        if (buffer.length > 0 && !disposed) {
+          scheduleFlush();
+        }
+      }
+    })();
+  };
+
+  const scheduleFlush = (): void => {
+    if (flushTimer !== undefined || disposed) return;
+    flushTimer = setTimeout(() => {
+      flushTimer = undefined;
+      flushAsync();
+    }, 50);
+    flushTimer.unref?.();
+  };
+
+  const flushSync = (): void => {
+    clearTimer();
+    const chunk = drainBuffer();
+    if (!chunk) return;
+    try {
+      if (!dirEnsured) {
+        mkdirSync(dirname(logPath), { recursive: true });
+        dirEnsured = true;
+      }
+      appendFileSync(logPath, chunk, "utf8");
+    } catch {
+      // Never crash host exit due to log I/O failure.
+    }
+  };
+
+  const onBeforeExit = () => flushSync();
+  const onExit = () => flushSync();
+  if (typeof process.once === "function") {
+    process.once("beforeExit", onBeforeExit);
+    process.once("exit", onExit);
+  }
+
+  const logger: BootLogger = (level: BootLogLevel, message: string): void => {
+    try {
+      const safe = redactSecrets(message, getSecret());
+      buffer.push(`${new Date().toISOString()} [${level}] ${safe}\n`);
+      scheduleFlush();
+    } catch {
+      // Never crash host boot due to log formatting failure.
+    }
+  };
+
+  logger.flushSync = flushSync;
+  logger.dispose = () => {
+    if (disposed) return;
+    disposed = true;
+    flushSync();
+    if (typeof process.removeListener === "function") {
+      process.removeListener("beforeExit", onBeforeExit);
+      process.removeListener("exit", onExit);
+    }
+  };
+
+  return logger;
 }
 
 export function readJsonFile<T>(filePath: string, fallback: T): T {

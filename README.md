@@ -4,11 +4,14 @@
 
 Y7NT replaces brittle monkey-patching and competing plugin loaders with a single, zero-runtime-dependency host architecture that runs **GUI desktop extensions**, **legacy LiteLoaderQQNT manifest v4 plugins**, and **protocol-native Bots (Milky v1.3.0 and custom SDK plugins)** side by side without clobbering preloads, leaking IPC listeners, or racing native `wrapper.node` singletons.
 
-> **Status:** `v0.5.0` — Live Electron 40+ QQNT host with real `wrapper.node` N-API-safe hooking, `raw-protocol` helpers, `y7nt migrate`, experimental `y7nt launch --zero-disk`, and split-process Named-Pipe/UDS daemon (`@y7nt/daemon`, `Y7NT_DAEMON=1`).
+> **Status:** `v0.6.0` — Default strict **`safe` security profile** (zero `wrapper.node` hook, zero local TCP port, zero protocol touch on GUI profiles), zero-allocation IPC fast path (`0.74 ms / 10k`), lazy `12.5 KB` preload bundle (`y7nt://internal/settings-ui.js`), live Event-Loop & per-plugin profiler, persistent `y7nt-config.json`, and opt-in `bot` mode with `wrapper.node` Shadow-Target Proxy, Milky v1.3.0, and split-process daemon (`@y7nt/daemon`).
 
 ---
 
 ## Why Y7NT?
+
+- **Safe-by-Default GUI Mode (`v0.6.0`):** GUI profiles default to `securityProfile: "safe"` — `process.dlopen`/`wrapper.node` is untouched, zero TCP ports open on `127.0.0.1`, and no permanent wildcard IPC observer is installed. Bot features are strictly opt-in (`securityProfile: "bot"`, `headless` mode, `enableMilky: true`, or `Y7NT_SECURITY_PROFILE=bot`).
+- **Low-Overhead IPC & Lazy Preload (`v0.6.0`):** Zero-allocation unmatched IPC fast path (`0.74 ms / 10k`), O(1) indexed `compat-ipc` dispatch (`11.70 ms / 10k` across 50 plugins), lazy `y7nt://internal/settings-ui.js` (**12.5 KB** preload bundle vs 98.6 KB inline), buffered async boot logging, cached async plugin configs, and live per-plugin slow-call auto-throttling (`perf_hooks`). See [docs/security-and-performance.md](docs/security-and-performance.md).
 
 - **Electron 40+ Native:** Built around `registerPreloadScript` / `getPreloadScripts` arbitration, merged pre-ready `registerSchemesAsPrivileged`, and sandbox-safe generated preloads with **zero synchronous XHR** and **zero `sendSync`**.
 - **Direct NTQQ Kernel Access + Multicast Hub:** Pure-JS `process.dlopen` interception for `wrapper.node` with a ref-counted `NodeIKernel*Listener` multicast hub, zero-copy `Buffer` / `Uint8Array` passthrough, duplicate-init guards, and `AsyncLocalStorage` origin tagging to eliminate self-echo loops.
@@ -81,6 +84,7 @@ See [SECURITY.md](SECURITY.md) for reporting guidelines.
 
 ## Documentation
 
+- [Security Profiles & Performance Architecture (v0.6.0)](docs/security-and-performance.md)
 - [Architecture Overview](docs/architecture.md)
 - [Plugin Development Guide](docs/plugin-development.md)
 - [Bot SDK & Milky v1.3.0 Reference](docs/bot-sdk.md)

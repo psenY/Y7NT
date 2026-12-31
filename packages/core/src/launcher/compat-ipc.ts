@@ -9,6 +9,11 @@
 import type { EffectDisposer, IpcPacket } from "@y7nt/sdk";
 import type { ExtendedIpcBus } from "../electron/ipc-bus";
 
+export interface LiveIpcPerfHooks {
+  onCallbackTiming?: (pluginId: string, durationMs: number, channel: string) => void;
+  shouldSkipPlugin?: (pluginId: string) => boolean;
+}
+
 export interface LiveIpcInterceptorOptions {
   webContentsId?: number;
   priority?: number;
@@ -130,15 +135,52 @@ function interpretLegacyDecision(
 export function createLiveIpcInterceptor(
   ipcBus: ExtendedIpcBus,
   onError?: (err: unknown, context: string) => void,
+  perfHooks?: LiveIpcPerfHooks,
 ): LiveIpcInterceptor {
+  type Direction = "down" | "up";
+  type Mode = "transform" | "observe";
+  type MatchKind = "channel" | "cmdName" | "any";
+
   interface ListenerEntry {
     id: number;
-    channel: string;
+    direction: Direction;
+    mode: Mode;
+    matchKind: MatchKind;
+    filter: string | undefined;
+    channelLabel: string;
+    fns: LiveIpcCallback[];
     webContentsId?: number;
+    priority: number;
+    pluginId: string;
     timer?: ReturnType<typeof setTimeout>;
     disposed: boolean;
-    busDisposer: EffectDisposer;
   }
+
+  interface DirectionBucket {
+    channelMap: Map<string, ListenerEntry[]>;
+    cmdMap: Map<string, ListenerEntry[]>;
+    anyList: ListenerEntry[];
+    count: number;
+    busDisposer?: EffectDisposer;
+  }
+
+  const createBucket = (): DirectionBucket => ({
+    channelMap: new Map(),
+    cmdMap: new Map(),
+    anyList: [],
+    count: 0,
+  });
+
+  const buckets: Record<Mode, Record<Direction, DirectionBucket>> = {
+    transform: {
+      down: createBucket(),
+      up: createBucket(),
+    },
+    observe: {
+      down: createBucket(),
+      up: createBucket(),
+    },
+  };
 
   let nextId = 1;
   const entries = new Map<number, ListenerEntry>();
@@ -153,6 +195,9 @@ export function createLiveIpcInterceptor(
       droppedCount: number;
     }
   >();
+
+  const onCallbackTiming = perfHooks?.onCallbackTiming;
+  const shouldSkipPlugin = perfHooks?.shouldSkipPlugin;
 
   const ensureState = (wcId: number) => {
     let st = windowStates.get(wcId);
@@ -170,6 +215,255 @@ export function createLiveIpcInterceptor(
     return st;
   };
 
+  const sortEntries = (list: ListenerEntry[]): ListenerEntry[] =>
+    list.slice().sort((a, b) => b.priority - a.priority || a.id - b.id);
+
+  /**
+   * Collects matching listener entries with zero allocations for 0-match and
+   * single-bucket fast paths, preserving `(priority desc, registration asc)` order.
+   */
+  const collectMatched = (
+    bucket: DirectionBucket,
+    packet: Readonly<IpcPacket>,
+  ): readonly ListenerEntry[] | undefined => {
+    const chList =
+      bucket.channelMap.size > 0 ? bucket.channelMap.get(packet.channel) : undefined;
+    let cmdList: ListenerEntry[] | undefined;
+    if (bucket.cmdMap.size > 0) {
+      const cmdName = extractCmdName(packet.args);
+      if (cmdName) {
+        cmdList = bucket.cmdMap.get(cmdName);
+      }
+    }
+    const anyList = bucket.anyList;
+    const hasCh = chList !== undefined && chList.length > 0;
+    const hasCmd = cmdList !== undefined && cmdList.length > 0;
+    const hasAny = anyList.length > 0;
+
+    if (!hasCh && !hasCmd && !hasAny) {
+      return undefined;
+    }
+    if (hasCh && !hasCmd && !hasAny) return chList;
+    if (!hasCh && hasCmd && !hasAny) return cmdList;
+    if (!hasCh && !hasCmd && hasAny) return anyList;
+
+    const merged: ListenerEntry[] = [];
+    if (chList && chList.length > 0) {
+      for (let i = 0; i < chList.length; i++) merged.push(chList[i]!);
+    }
+    if (cmdList && cmdList.length > 0) {
+      for (let i = 0; i < cmdList.length; i++) merged.push(cmdList[i]!);
+    }
+    if (anyList.length > 0) {
+      for (let i = 0; i < anyList.length; i++) merged.push(anyList[i]!);
+    }
+    merged.sort((a, b) => b.priority - a.priority || a.id - b.id);
+    return merged;
+  };
+
+  const dispatchTransform = (
+    direction: Direction,
+    bucket: DirectionBucket,
+    packet: IpcPacket,
+  ):
+    | { action: "pass" }
+    | { action: "drop"; reason: string }
+    | { action: "replace"; args: unknown[] } => {
+    const matched = collectMatched(bucket, packet);
+    if (!matched) {
+      return { action: "pass" };
+    }
+
+    const st =
+      packet.webContentsId !== undefined
+        ? windowStates.get(packet.webContentsId)
+        : undefined;
+    let countedWindow = false;
+    let fakeEvent: { sender: { id: number } | undefined } | undefined;
+    let workingArgs = packet.args;
+    let replaced = false;
+    const errPrefix = direction === "down" ? "send" : "receive";
+
+    for (let i = 0; i < matched.length; i++) {
+      const entry = matched[i]!;
+      if (entry.disposed) continue;
+      if (
+        entry.webContentsId !== undefined &&
+        packet.webContentsId !== entry.webContentsId
+      ) {
+        continue;
+      }
+      if (shouldSkipPlugin && shouldSkipPlugin(entry.pluginId)) {
+        continue;
+      }
+      if (st && !countedWindow) {
+        countedWindow = true;
+        if (direction === "down") st.sendCount += 1;
+        else st.receiveCount += 1;
+      }
+      if (direction === "up" && !fakeEvent) {
+        fakeEvent = {
+          sender:
+            packet.webContentsId !== undefined
+              ? { id: packet.webContentsId }
+              : undefined,
+        };
+      }
+      const fns = entry.fns;
+      for (let j = 0; j < fns.length; j++) {
+        const fn = fns[j]!;
+        const t0 = onCallbackTiming ? performance.now() : 0;
+        try {
+          const decision =
+            direction === "down"
+              ? fn(packet.channel, ...workingArgs)
+              : fn(fakeEvent, false, packet.channel, workingArgs);
+          const interpreted = interpretLegacyDecision(decision);
+          if (interpreted.action === "drop") {
+            if (st) st.droppedCount += 1;
+            return interpreted;
+          }
+          if (interpreted.action === "replace") {
+            workingArgs = interpreted.args;
+            replaced = true;
+          }
+        } catch (err) {
+          onError?.(err, `IpcInterceptor.${errPrefix}:${entry.channelLabel}`);
+        } finally {
+          if (onCallbackTiming) {
+            onCallbackTiming(entry.pluginId, performance.now() - t0, packet.channel);
+          }
+        }
+      }
+    }
+    return replaced ? { action: "replace", args: workingArgs } : { action: "pass" };
+  };
+
+  const dispatchObserve = (
+    direction: Direction,
+    bucket: DirectionBucket,
+    packet: Readonly<IpcPacket>,
+  ): void => {
+    const matched = collectMatched(bucket, packet);
+    if (!matched) {
+      return;
+    }
+
+    let fakeEvent: { sender: { id: number } | undefined } | undefined;
+    const errPrefix = direction === "down" ? "onSend" : "onReceive";
+
+    for (let i = 0; i < matched.length; i++) {
+      const entry = matched[i]!;
+      if (entry.disposed) continue;
+      if (
+        entry.webContentsId !== undefined &&
+        packet.webContentsId !== entry.webContentsId
+      ) {
+        continue;
+      }
+      if (shouldSkipPlugin && shouldSkipPlugin(entry.pluginId)) {
+        continue;
+      }
+      if (direction === "up" && !fakeEvent) {
+        fakeEvent = {
+          sender:
+            packet.webContentsId !== undefined
+              ? { id: packet.webContentsId }
+              : undefined,
+        };
+      }
+      const fns = entry.fns;
+      for (let j = 0; j < fns.length; j++) {
+        const fn = fns[j]!;
+        const t0 = onCallbackTiming ? performance.now() : 0;
+        try {
+          if (direction === "down") {
+            fn(packet.channel, ...packet.args);
+          } else {
+            fn(fakeEvent, false, packet.channel, packet.args);
+          }
+        } catch (err) {
+          onError?.(err, `IpcInterceptor.${errPrefix}:${entry.channelLabel}`);
+        } finally {
+          if (onCallbackTiming) {
+            onCallbackTiming(entry.pluginId, performance.now() - t0, packet.channel);
+          }
+        }
+      }
+    }
+  };
+
+  const ensureBusHook = (mode: Mode, direction: Direction, bucket: DirectionBucket): void => {
+    if (bucket.busDisposer) return;
+    if (mode === "transform") {
+      bucket.busDisposer = ipcBus.transform(
+        "*",
+        (packet: IpcPacket) => dispatchTransform(direction, bucket, packet),
+        { direction, pluginId: "compat-ipc" },
+      );
+    } else {
+      const observeOpts: ShallowObserveOptions = {
+        direction,
+        pluginId: "compat-ipc",
+        snapshotMode: "shallow",
+      };
+      bucket.busDisposer = ipcBus.observe(
+        "*",
+        (packet: Readonly<IpcPacket>) => dispatchObserve(direction, bucket, packet),
+        observeOpts as Parameters<ExtendedIpcBus["observe"]>[2],
+      );
+    }
+  };
+
+  const maybeDetachBusHook = (bucket: DirectionBucket): void => {
+    if (bucket.count > 0 || !bucket.busDisposer) return;
+    const disposer = bucket.busDisposer;
+    bucket.busDisposer = undefined;
+    void disposer();
+  };
+
+  // Copy-on-write index mutations so iterating buckets during dispatch is safe
+  // against listeners that unregister themselves inside callbacks.
+  const insertIntoBucket = (bucket: DirectionBucket, rec: ListenerEntry): void => {
+    if (rec.matchKind === "channel" && rec.filter !== undefined) {
+      const existing = bucket.channelMap.get(rec.filter);
+      bucket.channelMap.set(
+        rec.filter,
+        existing ? sortEntries([...existing, rec]) : [rec],
+      );
+    } else if (rec.matchKind === "cmdName" && rec.filter !== undefined) {
+      const existing = bucket.cmdMap.get(rec.filter);
+      bucket.cmdMap.set(
+        rec.filter,
+        existing ? sortEntries([...existing, rec]) : [rec],
+      );
+    } else {
+      bucket.anyList = sortEntries([...bucket.anyList, rec]);
+    }
+    bucket.count += 1;
+  };
+
+  const removeFromBucket = (bucket: DirectionBucket, rec: ListenerEntry): void => {
+    if (rec.matchKind === "channel" && rec.filter !== undefined) {
+      const existing = bucket.channelMap.get(rec.filter);
+      if (existing) {
+        const next = existing.filter((e) => e !== rec);
+        if (next.length === 0) bucket.channelMap.delete(rec.filter);
+        else bucket.channelMap.set(rec.filter, next);
+      }
+    } else if (rec.matchKind === "cmdName" && rec.filter !== undefined) {
+      const existing = bucket.cmdMap.get(rec.filter);
+      if (existing) {
+        const next = existing.filter((e) => e !== rec);
+        if (next.length === 0) bucket.cmdMap.delete(rec.filter);
+        else bucket.cmdMap.set(rec.filter, next);
+      }
+    } else {
+      bucket.anyList = bucket.anyList.filter((e) => e !== rec);
+    }
+    bucket.count = Math.max(0, bucket.count - 1);
+  };
+
   const disposeEntry = (id: number): void => {
     const rec = entries.get(id);
     if (!rec || rec.disposed) return;
@@ -179,38 +473,9 @@ export function createLiveIpcInterceptor(
       clearTimeout(rec.timer);
       rec.timer = undefined;
     }
-    void rec.busDisposer();
-  };
-
-  const track = (
-    channel: string,
-    busDisposer: EffectDisposer,
-    opts?: LiveIpcInterceptorOptions,
-  ): (() => void) => {
-    const id = nextId++;
-    const rec: ListenerEntry = {
-      id,
-      channel,
-      webContentsId: opts?.webContentsId,
-      disposed: false,
-      busDisposer,
-    };
-    if (
-      typeof opts?.timeoutMs === "number" &&
-      opts.timeoutMs > 0 &&
-      Number.isFinite(opts.timeoutMs)
-    ) {
-      rec.timer = setTimeout(() => {
-        if (rec.disposed) return;
-        disposeEntry(id);
-        opts.onTimeout?.();
-      }, opts.timeoutMs);
-      if (typeof rec.timer.unref === "function") {
-        rec.timer.unref();
-      }
-    }
-    entries.set(id, rec);
-    return () => disposeEntry(id);
+    const bucket = buckets[rec.mode][rec.direction];
+    removeFromBucket(bucket, rec);
+    maybeDetachBusHook(bucket);
   };
 
   const splitOverload = (
@@ -236,132 +501,48 @@ export function createLiveIpcInterceptor(
     };
   };
 
-  const registerTransform = (
-    direction: "down" | "up",
+  const registerEntry = (
+    mode: Mode,
+    direction: Direction,
     filter: string | undefined,
-    matchKind: "channel" | "cmdName" | "any",
+    matchKind: MatchKind,
     fns: LiveIpcCallback[],
     opts?: LiveIpcInterceptorOptions,
   ): (() => void) => {
     if (fns.length === 0) return () => {};
-    const busChannel = matchKind === "channel" && filter ? filter : "*";
-    const disposer = ipcBus.transform(
-      busChannel,
-      (packet: IpcPacket) => {
-        if (
-          opts?.webContentsId !== undefined &&
-          packet.webContentsId !== opts.webContentsId
-        ) {
-          return { action: "pass" };
-        }
-        if (matchKind === "cmdName" && filter) {
-          if (!matchesCmdName(filter, extractCmdName(packet.args))) {
-            return { action: "pass" };
-          }
-        }
-        const st =
-          packet.webContentsId !== undefined
-            ? windowStates.get(packet.webContentsId)
-            : undefined;
-        if (st) {
-          if (direction === "down") st.sendCount += 1;
-          else st.receiveCount += 1;
-        }
-
-        const fakeEvent =
-          direction === "up"
-            ? {
-                sender:
-                  packet.webContentsId !== undefined
-                    ? { id: packet.webContentsId }
-                    : undefined,
-              }
-            : undefined;
-        let workingArgs = packet.args;
-        let replaced = false;
-        for (const fn of fns) {
-          try {
-            const decision =
-              direction === "down"
-                ? fn(packet.channel, ...workingArgs)
-                : fn(fakeEvent, false, packet.channel, workingArgs);
-            const interpreted = interpretLegacyDecision(decision);
-            if (interpreted.action === "drop") {
-              if (st) st.droppedCount += 1;
-              return interpreted;
-            }
-            if (interpreted.action === "replace") {
-              workingArgs = interpreted.args;
-              replaced = true;
-            }
-          } catch (err) {
-            onError?.(
-              err,
-              `IpcInterceptor.${direction === "down" ? "send" : "receive"}:${filter ?? "*"}`,
-            );
-          }
-        }
-        return replaced ? { action: "replace", args: workingArgs } : { action: "pass" };
-      },
-      { direction, priority: opts?.priority, pluginId: opts?.pluginId },
-    );
-    return track(filter ?? "*", disposer, opts);
-  };
-
-  const registerObserver = (
-    direction: "down" | "up",
-    filter: string | undefined,
-    matchKind: "cmdName" | "any",
-    fns: LiveIpcCallback[],
-    opts?: LiveIpcInterceptorOptions,
-  ): (() => void) => {
-    if (fns.length === 0) return () => {};
-    const observeOpts: ShallowObserveOptions = {
+    const id = nextId++;
+    const rec: ListenerEntry = {
+      id,
       direction,
-      pluginId: opts?.pluginId,
-      snapshotMode: "shallow",
+      mode,
+      matchKind,
+      filter,
+      channelLabel: filter ?? "*",
+      fns,
+      webContentsId: opts?.webContentsId,
+      priority: opts?.priority ?? 0,
+      pluginId: opts?.pluginId ?? "compat-ipc",
+      disposed: false,
     };
-    const disposer = ipcBus.observe(
-      "*",
-      (packet: Readonly<IpcPacket>) => {
-        if (
-          opts?.webContentsId !== undefined &&
-          packet.webContentsId !== opts.webContentsId
-        ) {
-          return;
-        }
-        if (matchKind === "cmdName" && filter) {
-          if (!matchesCmdName(filter, extractCmdName(packet.args))) {
-            return;
-          }
-        }
-        const fakeEvent =
-          direction === "up"
-            ? {
-                sender:
-                  packet.webContentsId !== undefined
-                    ? { id: packet.webContentsId }
-                    : undefined,
-              }
-            : undefined;
-        for (const fn of fns) {
-          try {
-            if (direction === "down") {
-              fn(packet.channel, ...packet.args);
-            } else {
-              fn(fakeEvent, false, packet.channel, packet.args);
-            }
-          } catch (err) {
-            onError?.(
-              err,
-              `IpcInterceptor.${direction === "down" ? "onSend" : "onReceive"}:${filter ?? "*"}`,
-            );
-          }
-        }
-      },
-      observeOpts as Parameters<ExtendedIpcBus["observe"]>[2],
-    );
-    return track(filter ?? "*", disposer, opts);
+    if (
+      typeof opts?.timeoutMs === "number" &&
+      opts.timeoutMs > 0 &&
+      Number.isFinite(opts.timeoutMs)
+    ) {
+      rec.timer = setTimeout(() => {
+        if (rec.disposed) return;
+        disposeEntry(id);
+        opts.onTimeout?.();
+      }, opts.timeoutMs);
+      if (typeof rec.timer.unref === "function") {
+        rec.timer.unref();
+      }
+    }
+    entries.set(id, rec);
+    const bucket = buckets[mode][direction];
+    insertIntoBucket(bucket, rec);
+    ensureBusHook(mode, direction, bucket);
+    return () => disposeEntry(id);
   };
 
   return {
@@ -371,7 +552,7 @@ export function createLiveIpcInterceptor(
         callbacksOrOptions,
         options,
       );
-      return registerTransform("down", filter, filter ? "channel" : "any", fns, opts);
+      return registerEntry("transform", "down", filter, filter ? "channel" : "any", fns, opts);
     },
     interceptIpcReceive(channelOrCallback, callbacksOrOptions, options) {
       const { filter, fns, opts } = splitOverload(
@@ -379,13 +560,13 @@ export function createLiveIpcInterceptor(
         callbacksOrOptions,
         options,
       );
-      return registerTransform("up", filter, filter ? "channel" : "any", fns, opts);
+      return registerEntry("transform", "up", filter, filter ? "channel" : "any", fns, opts);
     },
     interceptIpcSendEvents(cmdName, callbacks, options) {
-      return registerTransform("down", cmdName, "cmdName", toCallbackArray(callbacks), options);
+      return registerEntry("transform", "down", cmdName, "cmdName", toCallbackArray(callbacks), options);
     },
     interceptIpcReceiveEvents(cmdName, callbacks, options) {
-      return registerTransform("up", cmdName, "cmdName", toCallbackArray(callbacks), options);
+      return registerEntry("transform", "up", cmdName, "cmdName", toCallbackArray(callbacks), options);
     },
     onIpcSendEvents(cmdNameOrCallback, callbacksOrOptions, options) {
       const { filter, fns, opts } = splitOverload(
@@ -393,7 +574,7 @@ export function createLiveIpcInterceptor(
         callbacksOrOptions,
         options,
       );
-      return registerObserver("down", filter, filter ? "cmdName" : "any", fns, opts);
+      return registerEntry("observe", "down", filter, filter ? "cmdName" : "any", fns, opts);
     },
     onIpcReceiveEvents(cmdNameOrCallback, callbacksOrOptions, options) {
       const { filter, fns, opts } = splitOverload(
@@ -401,7 +582,7 @@ export function createLiveIpcInterceptor(
         callbacksOrOptions,
         options,
       );
-      return registerObserver("up", filter, filter ? "cmdName" : "any", fns, opts);
+      return registerEntry("observe", "up", filter, filter ? "cmdName" : "any", fns, opts);
     },
     interceptWindowSession(webContentsId) {
       const st = ensureState(webContentsId);
@@ -429,7 +610,7 @@ export function createLiveIpcInterceptor(
         ) {
           continue;
         }
-        if (filter?.channel !== undefined && rec.channel !== filter.channel) {
+        if (filter?.channel !== undefined && rec.channelLabel !== filter.channel) {
           continue;
         }
         count += 1;

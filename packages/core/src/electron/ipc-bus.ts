@@ -12,7 +12,6 @@
  */
 
 import { AsyncLocalStorage } from "node:async_hooks";
-import { randomUUID } from "node:crypto";
 import type {
   EffectDisposer,
   IpcBus,
@@ -88,6 +87,12 @@ export interface IpcBusOptions {
   maxReentryDepth?: number;
   /** Default snapshot mode for `observe()` taps when not specified per observer. */
   snapshotMode?: IpcSnapshotMode;
+  /**
+   * Whether unmodified pass-through packets (no replace/drop/error/reentry) are
+   * recorded in the in-memory audit ring buffer. Defaults to `true` for backward
+   * compatibility; pass `false` in production for zero-allocation fast-path dispatch.
+   */
+  auditPassThrough?: boolean;
 }
 
 export interface ExtendedIpcBus extends IpcBus {
@@ -101,6 +106,8 @@ export interface ExtendedIpcBus extends IpcBus {
   attachWebContents(wc: IpcWebContentsLike): boolean;
   /** Hooks `session.emit('-ipc-message', ...)` with array-listener support (WeakSet guarded). */
   attachSession(session: IpcSessionLike): boolean;
+  /** Returns `true` if at least one observer or transform matches `(channel, direction)`. */
+  hasMatchedListeners(channel: string, direction: IpcDirection): boolean;
   /** Runs `fn` inside a propagated `correlationId` context. */
   withCorrelationId<T>(correlationId: string, fn: () => T): T;
   /** Returns the current `AsyncLocalStorage` context frame if inside a dispatch. */
@@ -218,6 +225,22 @@ interface ParsedIpcEmitArgs {
 }
 
 /**
+ * Zero-allocation peek of the IPC channel name from `emit` arguments.
+ */
+function peekIpcChannel(rawArgs: unknown[]): string | undefined {
+  if (rawArgs.length < 2) {
+    return undefined;
+  }
+  if (typeof rawArgs[1] === "boolean" && typeof rawArgs[2] === "string") {
+    return rawArgs[2];
+  }
+  if (typeof rawArgs[1] === "string") {
+    return rawArgs[1];
+  }
+  return undefined;
+}
+
+/**
  * Parses both legacy and Electron 40 dual IPC emit argument layouts:
  * - Electron 40 internal: `(event, internal, channel, argsArray)`
  * - Standard/legacy: `(event, channel, ...payload)`
@@ -322,18 +345,90 @@ export function createIpcBus(options?: IpcBusOptions): ExtendedIpcBus {
   const transformTimeoutMs = options?.transformTimeoutMs ?? 2000;
   const maxAuditEntries = options?.maxAuditEntries ?? 500;
   const maxReentryDepth = options?.maxReentryDepth ?? 8;
+  const auditPassThrough = options?.auditPassThrough ?? true;
 
   const als = new AsyncLocalStorage<IpcAsyncContext>();
   const observers = new Map<string, Set<ObserverRecord>>();
   const transforms = new Map<string, TransformRecord[]>();
-  const auditLog: IpcAuditRecord[] = [];
+
+  // O(1) circular ring buffer for audit records
+  const auditRing: Array<IpcAuditRecord | undefined> =
+    maxAuditEntries > 0 ? new Array<IpcAuditRecord | undefined>(maxAuditEntries) : [];
+  let auditHead = 0;
+  let auditSize = 0;
+
+  // Fast listener counters for zero-allocation unmatched fast paths
+  let totalObservers = 0;
+  let totalTransforms = 0;
+  let wildcardObsUp = 0;
+  let wildcardObsDown = 0;
+  let wildcardTrUp = 0;
+  let wildcardTrDown = 0;
+
   let nextOrder = 1;
+  let correlationSeq = 0;
+
+  const nextCorrelationId = (): string => `ipc-${++correlationSeq}`;
 
   const pushAudit = (record: IpcAuditRecord): void => {
-    auditLog.push(record);
-    if (auditLog.length > maxAuditEntries) {
-      auditLog.splice(0, auditLog.length - maxAuditEntries);
+    if (maxAuditEntries <= 0) return;
+    auditRing[auditHead] = record;
+    auditHead = (auditHead + 1) % maxAuditEntries;
+    if (auditSize < maxAuditEntries) {
+      auditSize += 1;
     }
+  };
+
+  const buildAuditRecord = (
+    correlationId: string,
+    packet: IpcPacket<unknown>,
+    outcome: "pass" | "replace" | "drop",
+    transformedBy?: string[],
+    observerErrors?: Array<{ pluginId?: string; message: string }>,
+    transformErrors?: Array<{ pluginId?: string; message: string }>,
+    blockedBy?: string,
+    dropReason?: string,
+    reentryGuarded?: boolean,
+  ): IpcAuditRecord => {
+    const rec: IpcAuditRecord = {
+      correlationId,
+      channel: packet.channel,
+      family: classifyIpcChannel(packet.channel),
+      direction: packet.direction,
+      webContentsId: packet.webContentsId,
+      timestamp: packet.timestamp,
+      outcome,
+      transformedBy: transformedBy ?? [],
+      observerErrors: observerErrors ?? [],
+      transformErrors: transformErrors ?? [],
+    };
+    if (blockedBy !== undefined) rec.blockedBy = blockedBy;
+    if (dropReason !== undefined) rec.dropReason = dropReason;
+    if (reentryGuarded) rec.reentryGuarded = true;
+    return rec;
+  };
+
+  const hasMatchedListeners = (channel: string, direction: IpcDirection): boolean => {
+    if (totalObservers === 0 && totalTransforms === 0) return false;
+    if (direction === "down") {
+      if (wildcardObsDown > 0 || wildcardTrDown > 0) return true;
+    } else if (wildcardObsUp > 0 || wildcardTrUp > 0) {
+      return true;
+    }
+    const obsSet = observers.get(channel);
+    if (obsSet && obsSet.size > 0) {
+      for (const rec of obsSet) {
+        if (!rec.direction || rec.direction === direction) return true;
+      }
+    }
+    const trList = transforms.get(channel);
+    if (trList && trList.length > 0) {
+      for (let i = 0; i < trList.length; i++) {
+        const dir = trList[i]!.direction;
+        if (!dir || dir === direction) return true;
+      }
+    }
+    return false;
   };
 
   const observe: ExtendedIpcBus["observe"] = (channel, handler, opts) => {
@@ -346,17 +441,32 @@ export function createIpcBus(options?: IpcBusOptions): ExtendedIpcBus {
       opts?.snapshotMode ??
       options?.snapshotMode ??
       (channel === "*" ? "shallow" : "deep-clone");
+    const direction = opts?.direction;
     const record: ObserverRecord = {
       handler: handler as IpcObserveHandler,
-      direction: opts?.direction,
+      direction,
       pluginId: opts?.pluginId,
       snapshotMode,
     };
     set.add(record);
+    totalObservers += 1;
+    if (channel === "*") {
+      if (!direction || direction === "up") wildcardObsUp += 1;
+      if (!direction || direction === "down") wildcardObsDown += 1;
+    }
+    let disposed = false;
     return () => {
-      set?.delete(record);
-      if (set && set.size === 0) {
-        observers.delete(channel);
+      if (disposed) return;
+      disposed = true;
+      if (set!.delete(record)) {
+        totalObservers -= 1;
+        if (channel === "*") {
+          if (!direction || direction === "up") wildcardObsUp -= 1;
+          if (!direction || direction === "down") wildcardObsDown -= 1;
+        }
+        if (set!.size === 0) {
+          observers.delete(channel);
+        }
       }
     };
   };
@@ -367,80 +477,122 @@ export function createIpcBus(options?: IpcBusOptions): ExtendedIpcBus {
       list = [];
       transforms.set(channel, list);
     }
+    const direction = opts?.direction;
     const record: TransformRecord = {
       handler: handler as IpcTransformHandler,
-      direction: opts?.direction,
+      direction,
       priority: opts?.priority ?? 0,
       order: nextOrder++,
       pluginId: opts?.pluginId,
     };
     list.push(record);
     list.sort((a, b) => b.priority - a.priority || a.order - b.order);
+    totalTransforms += 1;
+    if (channel === "*") {
+      if (!direction || direction === "up") wildcardTrUp += 1;
+      if (!direction || direction === "down") wildcardTrDown += 1;
+    }
+    let disposed = false;
     return () => {
+      if (disposed) return;
+      disposed = true;
       const cur = transforms.get(channel);
       if (!cur) return;
       const idx = cur.indexOf(record);
-      if (idx >= 0) cur.splice(idx, 1);
-      if (cur.length === 0) {
-        transforms.delete(channel);
+      if (idx >= 0) {
+        cur.splice(idx, 1);
+        totalTransforms -= 1;
+        if (channel === "*") {
+          if (!direction || direction === "up") wildcardTrUp -= 1;
+          if (!direction || direction === "down") wildcardTrDown -= 1;
+        }
+        if (cur.length === 0) {
+          transforms.delete(channel);
+        }
       }
     };
   };
 
-  const collectObservers = (packet: IpcPacket<unknown>): ObserverRecord[] => {
-    const out: ObserverRecord[] = [];
-    for (const key of [packet.channel, "*"]) {
-      const set = observers.get(key);
-      if (!set) continue;
-      for (const rec of set) {
+  const collectObservers = (packet: IpcPacket<unknown>): ObserverRecord[] | undefined => {
+    if (totalObservers === 0) return undefined;
+    const channelSet = observers.get(packet.channel);
+    const wildcardSet = observers.get("*");
+    if (!channelSet && !wildcardSet) return undefined;
+    let out: ObserverRecord[] | undefined;
+    if (channelSet) {
+      for (const rec of channelSet) {
         if (rec.direction && rec.direction !== packet.direction) continue;
+        if (!out) out = [];
+        out.push(rec);
+      }
+    }
+    if (wildcardSet) {
+      for (const rec of wildcardSet) {
+        if (rec.direction && rec.direction !== packet.direction) continue;
+        if (!out) out = [];
         out.push(rec);
       }
     }
     return out;
   };
 
-  const collectTransforms = (packet: IpcPacket<unknown>): TransformRecord[] => {
-    const out: TransformRecord[] = [];
-    for (const key of [packet.channel, "*"]) {
-      const list = transforms.get(key);
-      if (!list) continue;
-      for (const rec of list) {
+  const collectTransforms = (packet: IpcPacket<unknown>): TransformRecord[] | undefined => {
+    if (totalTransforms === 0) return undefined;
+    const channelList = transforms.get(packet.channel);
+    const wildcardList = transforms.get("*");
+    if (!channelList && !wildcardList) return undefined;
+    let out: TransformRecord[] | undefined;
+    if (channelList) {
+      for (let i = 0; i < channelList.length; i++) {
+        const rec = channelList[i]!;
         if (rec.direction && rec.direction !== packet.direction) continue;
+        if (!out) out = [];
         out.push(rec);
       }
     }
-    out.sort((a, b) => b.priority - a.priority || a.order - b.order);
+    if (wildcardList) {
+      for (let i = 0; i < wildcardList.length; i++) {
+        const rec = wildcardList[i]!;
+        if (rec.direction && rec.direction !== packet.direction) continue;
+        if (!out) out = [];
+        out.push(rec);
+      }
+    }
+    if (out && out.length > 1) {
+      out.sort((a, b) => b.priority - a.priority || a.order - b.order);
+    }
     return out;
   };
 
   const runSyncSnapshot = (packet: IpcPacket<unknown>): IpcTransformResult<unknown> => {
     const parentCtx = als.getStore();
-    const correlationId = parentCtx?.correlationId ?? randomUUID();
+    if (!auditPassThrough && !parentCtx && !hasMatchedListeners(packet.channel, packet.direction)) {
+      return { action: "pass" };
+    }
+    const correlationId = parentCtx?.correlationId ?? nextCorrelationId();
     const key = `${packet.direction}:${packet.channel}`;
-    const audit: IpcAuditRecord = {
-      correlationId,
-      channel: packet.channel,
-      family: classifyIpcChannel(packet.channel),
-      direction: packet.direction,
-      webContentsId: packet.webContentsId,
-      timestamp: packet.timestamp,
-      outcome: "pass",
-      transformedBy: [],
-      observerErrors: [],
-      transformErrors: [],
-    };
 
     if (
       parentCtx &&
       (parentCtx.activeKeys.has(key) || parentCtx.depth >= maxReentryDepth)
     ) {
-      audit.reentryGuarded = true;
-      pushAudit(audit);
+      pushAudit(
+        buildAuditRecord(
+          correlationId,
+          packet,
+          "pass",
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          true,
+        ),
+      );
       return { action: "pass" };
     }
 
-    const activeKeys = new Set(parentCtx?.activeKeys ?? []);
+    const activeKeys = parentCtx ? new Set(parentCtx.activeKeys) : new Set<string>();
     activeKeys.add(key);
     const nextCtx: IpcAsyncContext = {
       correlationId,
@@ -450,95 +602,159 @@ export function createIpcBus(options?: IpcBusOptions): ExtendedIpcBus {
     };
 
     return als.run(nextCtx, () => {
+      let audit: IpcAuditRecord | undefined = auditPassThrough
+        ? buildAuditRecord(correlationId, packet, "pass")
+        : undefined;
+      let transformedBy: string[] | undefined = audit?.transformedBy;
+      let observerErrors: Array<{ pluginId?: string; message: string }> | undefined =
+        audit?.observerErrors;
+      let transformErrors: Array<{ pluginId?: string; message: string }> | undefined =
+        audit?.transformErrors;
+
       // 1. Read-only observers (fire-and-forget isolated if async, caught if sync)
       const matchedObservers = collectObservers(packet);
-      let cachedShallowSnapshot: Readonly<IpcPacket<unknown>> | undefined;
-      for (const obs of matchedObservers) {
-        let snapshot: Readonly<IpcPacket<unknown>>;
-        if (obs.snapshotMode === "shallow") {
-          if (!cachedShallowSnapshot) {
-            cachedShallowSnapshot = Object.freeze({
+      if (matchedObservers) {
+        let cachedShallowSnapshot: Readonly<IpcPacket<unknown>> | undefined;
+        for (let i = 0; i < matchedObservers.length; i++) {
+          const obs = matchedObservers[i]!;
+          let snapshot: Readonly<IpcPacket<unknown>>;
+          if (obs.snapshotMode === "shallow") {
+            if (!cachedShallowSnapshot) {
+              cachedShallowSnapshot = Object.freeze({
+                ...packet,
+                args: Object.freeze(packet.args.slice()) as unknown[],
+              });
+            }
+            snapshot = cachedShallowSnapshot;
+          } else {
+            snapshot = Object.freeze({
               ...packet,
-              args: Object.freeze(packet.args.slice()) as unknown[],
+              args: cloneAndFreeze(packet.args),
             });
           }
-          snapshot = cachedShallowSnapshot;
-        } else {
-          snapshot = Object.freeze({
-            ...packet,
-            args: cloneAndFreeze(packet.args),
-          });
-        }
-        try {
-          const maybePromise = obs.handler(snapshot);
-          if (maybePromise && typeof (maybePromise as Promise<void>).then === "function") {
-            void runWithTimeout(() => maybePromise, observeTimeoutMs, `observe:${packet.channel}`).catch(
-              (err: unknown) => {
-                const msg = err instanceof Error ? err.message : String(err);
-                audit.observerErrors.push({ pluginId: obs.pluginId, message: msg });
-                logger?.warn?.("Async IPC observer error", {
-                  channel: packet.channel,
-                  pluginId: obs.pluginId,
-                  error: msg,
-                });
-              },
-            );
+          try {
+            const maybePromise = obs.handler(snapshot);
+            if (maybePromise && typeof (maybePromise as Promise<void>).then === "function") {
+              void runWithTimeout(() => maybePromise, observeTimeoutMs, `observe:${packet.channel}`).catch(
+                (err: unknown) => {
+                  const msg = err instanceof Error ? err.message : String(err);
+                  if (audit) {
+                    audit.observerErrors.push({ pluginId: obs.pluginId, message: msg });
+                  } else {
+                    audit = buildAuditRecord(
+                      correlationId,
+                      packet,
+                      "pass",
+                      transformedBy,
+                      [{ pluginId: obs.pluginId, message: msg }],
+                      transformErrors,
+                    );
+                    pushAudit(audit);
+                  }
+                  logger?.warn?.("Async IPC observer error", {
+                    channel: packet.channel,
+                    pluginId: obs.pluginId,
+                    error: msg,
+                  });
+                },
+              );
+            }
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            if (!observerErrors) observerErrors = [];
+            observerErrors.push({ pluginId: obs.pluginId, message: msg });
+            logger?.warn?.("Sync IPC observer error", {
+              channel: packet.channel,
+              pluginId: obs.pluginId,
+              error: msg,
+            });
           }
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          audit.observerErrors.push({ pluginId: obs.pluginId, message: msg });
-          logger?.warn?.("Sync IPC observer error", {
-            channel: packet.channel,
-            pluginId: obs.pluginId,
-            error: msg,
-          });
         }
       }
 
       // 2. Sync transform chain (for synchronous Electron send/emit hooks)
-      let currentArgs = [...packet.args];
+      let currentArgs = packet.args;
       let replaced = false;
       const matchedTransforms = collectTransforms(packet);
-      for (const tr of matchedTransforms) {
-        try {
-          const raw = tr.handler({
-            ...packet,
-            args: [...currentArgs],
-          });
-          if (raw && typeof (raw as Promise<unknown>).then === "function") {
-            // Cannot await inside synchronous Electron send/emit; ignore async result safely.
-            logger?.warn?.("Async transform ignored in synchronous IPC hook", {
+      if (matchedTransforms) {
+        const singleTransform = matchedTransforms.length === 1;
+        for (let i = 0; i < matchedTransforms.length; i++) {
+          const tr = matchedTransforms[i]!;
+          try {
+            const trPacket =
+              singleTransform && !replaced
+                ? packet
+                : { ...packet, args: [...currentArgs] };
+            const raw = tr.handler(trPacket);
+            if (raw && typeof (raw as Promise<unknown>).then === "function") {
+              // Cannot await inside synchronous Electron send/emit; ignore async result safely.
+              logger?.warn?.("Async transform ignored in synchronous IPC hook", {
+                channel: packet.channel,
+                pluginId: tr.pluginId,
+              });
+              continue;
+            }
+            const res = normalizeTransformResult(raw);
+            if (res.action === "drop") {
+              if (!audit) {
+                audit = buildAuditRecord(
+                  correlationId,
+                  packet,
+                  "drop",
+                  transformedBy,
+                  observerErrors,
+                  transformErrors,
+                  tr.pluginId ?? "anonymous",
+                  res.reason,
+                );
+              } else {
+                audit.outcome = "drop";
+                audit.blockedBy = tr.pluginId ?? "anonymous";
+                audit.dropReason = res.reason;
+              }
+              pushAudit(audit);
+              return res;
+            }
+            if (res.action === "replace") {
+              currentArgs = singleTransform ? res.args : [...res.args];
+              replaced = true;
+              if (!transformedBy) transformedBy = [];
+              transformedBy.push(tr.pluginId ?? "anonymous");
+            }
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            if (!transformErrors) transformErrors = [];
+            transformErrors.push({ pluginId: tr.pluginId, message: msg });
+            logger?.warn?.("Sync IPC transform error", {
               channel: packet.channel,
               pluginId: tr.pluginId,
+              error: msg,
             });
-            continue;
           }
-          const res = normalizeTransformResult(raw);
-          if (res.action === "drop") {
-            audit.outcome = "drop";
-            audit.blockedBy = tr.pluginId ?? "anonymous";
-            audit.dropReason = res.reason;
-            pushAudit(audit);
-            return res;
-          }
-          if (res.action === "replace") {
-            currentArgs = [...res.args];
-            replaced = true;
-            audit.transformedBy.push(tr.pluginId ?? "anonymous");
-          }
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          audit.transformErrors.push({ pluginId: tr.pluginId, message: msg });
-          logger?.warn?.("Sync IPC transform error", {
-            channel: packet.channel,
-            pluginId: tr.pluginId,
-            error: msg,
-          });
         }
       }
 
-      audit.outcome = replaced ? "replace" : "pass";
-      pushAudit(audit);
+      const outcome = replaced ? "replace" : "pass";
+      if (
+        audit ||
+        replaced ||
+        (observerErrors && observerErrors.length > 0) ||
+        (transformErrors && transformErrors.length > 0)
+      ) {
+        if (!audit) {
+          audit = buildAuditRecord(
+            correlationId,
+            packet,
+            outcome,
+            transformedBy,
+            observerErrors,
+            transformErrors,
+          );
+        } else {
+          audit.outcome = outcome;
+        }
+        pushAudit(audit);
+      }
       return replaced ? { action: "replace", args: currentArgs } : { action: "pass" };
     });
   };
@@ -547,31 +763,33 @@ export function createIpcBus(options?: IpcBusOptions): ExtendedIpcBus {
     packet: IpcPacket<TPayload>,
   ): Promise<IpcTransformResult<TPayload>> => {
     const parentCtx = als.getStore();
-    const correlationId = parentCtx?.correlationId ?? randomUUID();
+    if (!auditPassThrough && !parentCtx && !hasMatchedListeners(packet.channel, packet.direction)) {
+      return { action: "pass" };
+    }
+    const correlationId = parentCtx?.correlationId ?? nextCorrelationId();
     const key = `${packet.direction}:${packet.channel}`;
-    const audit: IpcAuditRecord = {
-      correlationId,
-      channel: packet.channel,
-      family: classifyIpcChannel(packet.channel),
-      direction: packet.direction,
-      webContentsId: packet.webContentsId,
-      timestamp: packet.timestamp,
-      outcome: "pass",
-      transformedBy: [],
-      observerErrors: [],
-      transformErrors: [],
-    };
 
     if (
       parentCtx &&
       (parentCtx.activeKeys.has(key) || parentCtx.depth >= maxReentryDepth)
     ) {
-      audit.reentryGuarded = true;
-      pushAudit(audit);
+      pushAudit(
+        buildAuditRecord(
+          correlationId,
+          packet as IpcPacket<unknown>,
+          "pass",
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          true,
+        ),
+      );
       return { action: "pass" };
     }
 
-    const activeKeys = new Set(parentCtx?.activeKeys ?? []);
+    const activeKeys = parentCtx ? new Set(parentCtx.activeKeys) : new Set<string>();
     activeKeys.add(key);
     const nextCtx: IpcAsyncContext = {
       correlationId,
@@ -581,83 +799,133 @@ export function createIpcBus(options?: IpcBusOptions): ExtendedIpcBus {
     };
 
     return await als.run(nextCtx, async () => {
+      let audit: IpcAuditRecord | undefined = auditPassThrough
+        ? buildAuditRecord(correlationId, packet as IpcPacket<unknown>, "pass")
+        : undefined;
+      let transformedBy: string[] | undefined = audit?.transformedBy;
+      let observerErrors: Array<{ pluginId?: string; message: string }> | undefined =
+        audit?.observerErrors;
+      let transformErrors: Array<{ pluginId?: string; message: string }> | undefined =
+        audit?.transformErrors;
+
       // 1. Read-only observers (isolated with shallow/deep-clone snapshot, try/catch, and timeout)
       const matchedObservers = collectObservers(packet as IpcPacket<unknown>);
-      let cachedShallowSnapshot: Readonly<IpcPacket<unknown>> | undefined;
-      for (const obs of matchedObservers) {
-        let snapshot: Readonly<IpcPacket<unknown>>;
-        if (obs.snapshotMode === "shallow") {
-          if (!cachedShallowSnapshot) {
-            cachedShallowSnapshot = Object.freeze({
+      if (matchedObservers) {
+        let cachedShallowSnapshot: Readonly<IpcPacket<unknown>> | undefined;
+        for (let i = 0; i < matchedObservers.length; i++) {
+          const obs = matchedObservers[i]!;
+          let snapshot: Readonly<IpcPacket<unknown>>;
+          if (obs.snapshotMode === "shallow") {
+            if (!cachedShallowSnapshot) {
+              cachedShallowSnapshot = Object.freeze({
+                ...packet,
+                args: Object.freeze(packet.args.slice()) as TPayload[],
+              }) as Readonly<IpcPacket<unknown>>;
+            }
+            snapshot = cachedShallowSnapshot;
+          } else {
+            snapshot = Object.freeze({
               ...packet,
-              args: Object.freeze(packet.args.slice()) as TPayload[],
+              args: cloneAndFreeze(packet.args),
             }) as Readonly<IpcPacket<unknown>>;
           }
-          snapshot = cachedShallowSnapshot;
-        } else {
-          snapshot = Object.freeze({
-            ...packet,
-            args: cloneAndFreeze(packet.args),
-          }) as Readonly<IpcPacket<unknown>>;
-        }
-        try {
-          await runWithTimeout(
-            () => obs.handler(snapshot),
-            observeTimeoutMs,
-            `observe:${packet.channel}`,
-          );
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          audit.observerErrors.push({ pluginId: obs.pluginId, message: msg });
-          logger?.warn?.("IPC observer error", {
-            channel: packet.channel,
-            pluginId: obs.pluginId,
-            error: msg,
-          });
+          try {
+            await runWithTimeout(
+              () => obs.handler(snapshot),
+              observeTimeoutMs,
+              `observe:${packet.channel}`,
+            );
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            if (!observerErrors) observerErrors = [];
+            observerErrors.push({ pluginId: obs.pluginId, message: msg });
+            logger?.warn?.("IPC observer error", {
+              channel: packet.channel,
+              pluginId: obs.pluginId,
+              error: msg,
+            });
+          }
         }
       }
 
       // 2. Priority-ordered transform chain
-      let currentArgs: unknown[] = [...packet.args];
+      let currentArgs: unknown[] = packet.args;
       let replaced = false;
       const matchedTransforms = collectTransforms(packet as IpcPacket<unknown>);
-      for (const tr of matchedTransforms) {
-        try {
-          const raw = await runWithTimeout(
-            () =>
-              tr.handler({
-                ...packet,
-                args: [...currentArgs],
-              }),
-            transformTimeoutMs,
-            `transform:${packet.channel}`,
-          );
-          const res = normalizeTransformResult<TPayload>(raw);
-          if (res.action === "drop") {
-            audit.outcome = "drop";
-            audit.blockedBy = tr.pluginId ?? "anonymous";
-            audit.dropReason = res.reason;
-            pushAudit(audit);
-            return res;
+      if (matchedTransforms) {
+        for (let i = 0; i < matchedTransforms.length; i++) {
+          const tr = matchedTransforms[i]!;
+          try {
+            const raw = await runWithTimeout(
+              () =>
+                tr.handler({
+                  ...packet,
+                  args: [...currentArgs],
+                }),
+              transformTimeoutMs,
+              `transform:${packet.channel}`,
+            );
+            const res = normalizeTransformResult<TPayload>(raw);
+            if (res.action === "drop") {
+              if (!audit) {
+                audit = buildAuditRecord(
+                  correlationId,
+                  packet as IpcPacket<unknown>,
+                  "drop",
+                  transformedBy,
+                  observerErrors,
+                  transformErrors,
+                  tr.pluginId ?? "anonymous",
+                  res.reason,
+                );
+              } else {
+                audit.outcome = "drop";
+                audit.blockedBy = tr.pluginId ?? "anonymous";
+                audit.dropReason = res.reason;
+              }
+              pushAudit(audit);
+              return res;
+            }
+            if (res.action === "replace") {
+              currentArgs = [...res.args];
+              replaced = true;
+              if (!transformedBy) transformedBy = [];
+              transformedBy.push(tr.pluginId ?? "anonymous");
+            }
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            if (!transformErrors) transformErrors = [];
+            transformErrors.push({ pluginId: tr.pluginId, message: msg });
+            logger?.warn?.("IPC transform error", {
+              channel: packet.channel,
+              pluginId: tr.pluginId,
+              error: msg,
+            });
           }
-          if (res.action === "replace") {
-            currentArgs = [...res.args];
-            replaced = true;
-            audit.transformedBy.push(tr.pluginId ?? "anonymous");
-          }
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          audit.transformErrors.push({ pluginId: tr.pluginId, message: msg });
-          logger?.warn?.("IPC transform error", {
-            channel: packet.channel,
-            pluginId: tr.pluginId,
-            error: msg,
-          });
         }
       }
 
-      audit.outcome = replaced ? "replace" : "pass";
-      pushAudit(audit);
+      const outcome = replaced ? "replace" : "pass";
+      if (
+        audit ||
+        replaced ||
+        (observerErrors && observerErrors.length > 0) ||
+        (transformErrors && transformErrors.length > 0)
+      ) {
+        if (!audit) {
+          audit = buildAuditRecord(
+            correlationId,
+            packet as IpcPacket<unknown>,
+            outcome,
+            transformedBy,
+            observerErrors,
+            transformErrors,
+          );
+        } else {
+          audit.outcome = outcome;
+        }
+        pushAudit(audit);
+      }
       return replaced
         ? { action: "replace", args: currentArgs as TPayload[] }
         : { action: "pass" };
@@ -671,9 +939,18 @@ export function createIpcBus(options?: IpcBusOptions): ExtendedIpcBus {
 
     const originalSend = wc.send.bind(wc);
     wc.send = (channel: string, ...args: unknown[]) => {
+      if (!auditPassThrough && totalObservers === 0 && totalTransforms === 0) {
+        originalSend(channel, ...args);
+        return;
+      }
+      const direction = inferIpcDirection(channel, "down");
+      if (!auditPassThrough && !hasMatchedListeners(channel, direction)) {
+        originalSend(channel, ...args);
+        return;
+      }
       const res = runSyncSnapshot({
         channel,
-        direction: inferIpcDirection(channel, "down"),
+        direction,
         args,
         webContentsId: wc.id,
         origin: "webContents.send",
@@ -689,28 +966,40 @@ export function createIpcBus(options?: IpcBusOptions): ExtendedIpcBus {
     if (typeof wc.emit === "function") {
       const originalEmit = wc.emit.bind(wc);
       wc.emit = (event: string, ...rawArgs: unknown[]) => {
-        if (event === "ipc-message" || event === "-ipc-message") {
-          const parsed = parseIpcEmitArgs(rawArgs);
-          if (parsed) {
-            const res = runSyncSnapshot({
-              channel: parsed.channel,
-              direction: inferIpcDirection(parsed.channel, "up"),
-              args: parsed.payloadArgs,
-              webContentsId: parsed.webContentsId ?? wc.id,
-              origin: `webContents.emit:${event}`,
-              timestamp: Date.now(),
-            });
-            if (res.action === "drop") {
-              return false;
-            }
-            const finalRaw =
-              res.action === "replace"
-                ? parsed.rebuildEmitArgs(res.args)
-                : rawArgs;
-            return originalEmit(event, ...finalRaw);
-          }
+        if (event !== "ipc-message" && event !== "-ipc-message") {
+          return originalEmit(event, ...rawArgs);
         }
-        return originalEmit(event, ...rawArgs);
+        if (!auditPassThrough && totalObservers === 0 && totalTransforms === 0) {
+          return originalEmit(event, ...rawArgs);
+        }
+        const peekedChannel = peekIpcChannel(rawArgs);
+        if (!peekedChannel) {
+          return originalEmit(event, ...rawArgs);
+        }
+        const direction = inferIpcDirection(peekedChannel, "up");
+        if (!auditPassThrough && !hasMatchedListeners(peekedChannel, direction)) {
+          return originalEmit(event, ...rawArgs);
+        }
+        const parsed = parseIpcEmitArgs(rawArgs);
+        if (!parsed) {
+          return originalEmit(event, ...rawArgs);
+        }
+        const res = runSyncSnapshot({
+          channel: parsed.channel,
+          direction,
+          args: parsed.payloadArgs,
+          webContentsId: parsed.webContentsId ?? wc.id,
+          origin: `webContents.emit:${event}`,
+          timestamp: Date.now(),
+        });
+        if (res.action === "drop") {
+          return false;
+        }
+        const finalRaw =
+          res.action === "replace"
+            ? parsed.rebuildEmitArgs(res.args)
+            : rawArgs;
+        return originalEmit(event, ...finalRaw);
       };
     }
 
@@ -729,6 +1018,20 @@ export function createIpcBus(options?: IpcBusOptions): ExtendedIpcBus {
         return originalEmit(event, ...rawArgs);
       }
 
+      if (!auditPassThrough && totalObservers === 0 && totalTransforms === 0) {
+        return originalEmit(event, ...rawArgs);
+      }
+
+      const peekedChannel = peekIpcChannel(rawArgs);
+      if (!peekedChannel) {
+        return originalEmit(event, ...rawArgs);
+      }
+
+      const direction = inferIpcDirection(peekedChannel, "up");
+      if (!auditPassThrough && !hasMatchedListeners(peekedChannel, direction)) {
+        return originalEmit(event, ...rawArgs);
+      }
+
       const parsed = parseIpcEmitArgs(rawArgs);
       if (!parsed) {
         return originalEmit(event, ...rawArgs);
@@ -736,7 +1039,7 @@ export function createIpcBus(options?: IpcBusOptions): ExtendedIpcBus {
 
       const res = runSyncSnapshot({
         channel: parsed.channel,
-        direction: inferIpcDirection(parsed.channel, "up"),
+        direction,
         args: parsed.payloadArgs,
         webContentsId: parsed.webContentsId,
         origin: "session.emit:-ipc-message",
@@ -769,33 +1072,57 @@ export function createIpcBus(options?: IpcBusOptions): ExtendedIpcBus {
     return true;
   };
 
+  const getAuditLog = (limit = 100): IpcAuditRecord[] => {
+    if (auditSize === 0 || limit <= 0 || maxAuditEntries <= 0) {
+      return [];
+    }
+    const count = Math.min(limit, auditSize);
+    const out: IpcAuditRecord[] = new Array<IpcAuditRecord>(count);
+    const start = (auditHead - count + maxAuditEntries) % maxAuditEntries;
+    for (let i = 0; i < count; i++) {
+      out[i] = { ...auditRing[(start + i) % maxAuditEntries]! };
+    }
+    return out;
+  };
+
+  const clearAuditLog = (): void => {
+    auditRing.fill(undefined);
+    auditHead = 0;
+    auditSize = 0;
+  };
+
   return {
     observe,
     transform,
     emit,
     attachWebContents,
     attachSession,
+    hasMatchedListeners,
     withCorrelationId: <T>(correlationId: string, fn: () => T): T => {
       const parent = als.getStore();
       return als.run(
         {
           correlationId,
           depth: parent?.depth ?? 0,
-          activeKeys: new Set(parent?.activeKeys ?? []),
+          activeKeys: parent ? new Set(parent.activeKeys) : new Set<string>(),
           origin: parent?.origin,
         },
         fn,
       );
     },
     getCurrentContext: () => als.getStore(),
-    getAuditLog: (limit = 100) => auditLog.slice(-limit).map((r) => ({ ...r })),
-    clearAuditLog: () => {
-      auditLog.length = 0;
-    },
+    getAuditLog,
+    clearAuditLog,
     dispose: () => {
       observers.clear();
       transforms.clear();
-      auditLog.length = 0;
+      totalObservers = 0;
+      totalTransforms = 0;
+      wildcardObsUp = 0;
+      wildcardObsDown = 0;
+      wildcardTrUp = 0;
+      wildcardTrDown = 0;
+      clearAuditLog();
     },
   };
 }

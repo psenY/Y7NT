@@ -3,8 +3,8 @@
  * `@y7nt/cli` dispatcher (`y7nt init|doctor|link|unlink|migrate|launch|help`).
  */
 
-import { realpathSync } from "node:fs";
-import { resolve } from "node:path";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { join, resolve } from "node:path";
 import {
   formatDaemonStatus,
   getDaemonStatus,
@@ -203,10 +203,108 @@ export async function runCli(
             ? (flags.get("qq-dir") as string)
             : positionals[0];
         const report = runDoctor({ qqDir });
+
+        // Read-only enrichment: security profile, preload bundle size, lazy settings UI.
+        const cfgPath = join(report.profile.configs, "y7nt-config.json");
+        const rtPath = join(report.profile.configs, "y7nt-runtime.json");
+        const bundlePath = join(report.profile.root, ".cache", "y7nt-preload-bundle.js");
+        const settingsUiPath = join(report.profile.root, ".cache", "y7nt-settings-ui.js");
+
+        let savedProfile: string | undefined;
+        let runtimeMode: string | undefined;
+        let runtimeProfile: string | undefined;
+        let runtimeBundleBytes: number | undefined;
+        let runtimeLazy: boolean | undefined;
+
+        try {
+          if (existsSync(cfgPath)) {
+            const parsed = JSON.parse(readFileSync(cfgPath, "utf8")) as {
+              securityProfile?: unknown;
+            };
+            if (parsed.securityProfile === "safe" || parsed.securityProfile === "bot") {
+              savedProfile = parsed.securityProfile;
+            }
+          }
+        } catch {
+          // Ignore unreadable config
+        }
+
+        try {
+          if (existsSync(rtPath)) {
+            const parsed = JSON.parse(readFileSync(rtPath, "utf8")) as {
+              securityProfile?: unknown;
+              mode?: unknown;
+              preloadBundleBytes?: unknown;
+              settingsUiLazy?: unknown;
+            };
+            if (parsed.securityProfile === "safe" || parsed.securityProfile === "bot") {
+              runtimeProfile = parsed.securityProfile;
+            }
+            if (typeof parsed.mode === "string") runtimeMode = parsed.mode;
+            if (typeof parsed.preloadBundleBytes === "number") {
+              runtimeBundleBytes = parsed.preloadBundleBytes;
+            }
+            if (typeof parsed.settingsUiLazy === "boolean") {
+              runtimeLazy = parsed.settingsUiLazy;
+            }
+          }
+        } catch {
+          // Ignore unreadable runtime snapshot
+        }
+
+        const securityProfile = runtimeProfile ?? savedProfile ?? "safe";
+        let preloadBundleBytes = runtimeBundleBytes;
+        try {
+          if (existsSync(bundlePath)) {
+            preloadBundleBytes = statSync(bundlePath).size;
+          }
+        } catch {
+          // Ignore stat error
+        }
+        const settingsUiLazy = runtimeLazy ?? existsSync(settingsUiPath);
+        let settingsUiBytes: number | undefined;
+        try {
+          if (existsSync(settingsUiPath)) {
+            settingsUiBytes = statSync(settingsUiPath).size;
+          }
+        } catch {
+          // Ignore stat error
+        }
+
+        const extraWarnings = [...report.warnings];
+        if (securityProfile === "bot" && (runtimeMode ?? "gui") === "gui") {
+          extraWarnings.push(
+            "Security profile is set to 'bot' on a GUI profile (wrapper.node hook and local HTTP/WS port are active). Switch to 'safe' in Y7NT Settings or y7nt-config.json for lowest risk.",
+          );
+        }
+
+        const enriched = {
+          ...report,
+          securityProfile,
+          preloadBundleBytes: preloadBundleBytes ?? null,
+          settingsUiLazy,
+          settingsUiBytes: settingsUiBytes ?? null,
+          warnings: extraWarnings,
+        };
+
         if (flags.get("json")) {
-          io.stdout(JSON.stringify(report, null, 2));
+          io.stdout(JSON.stringify(enriched, null, 2));
         } else {
-          io.stdout(formatDoctorReport(report));
+          const baseText = formatDoctorReport({ ...report, warnings: [] });
+          const lines = [
+            baseText,
+            `Security Prof: ${securityProfile}${securityProfile === "safe" ? " (zero wrapper.node hook, zero local TCP port)" : " (native hook + local Bearer router enabled)"}`,
+            `Preload Size : ${preloadBundleBytes !== undefined ? `${(preloadBundleBytes / 1024).toFixed(1)} KB (${preloadBundleBytes} B)` : "not generated yet"}`,
+            `Settings UI  : ${settingsUiLazy ? `lazy (y7nt://internal/settings-ui.js${settingsUiBytes !== undefined ? `, ${(settingsUiBytes / 1024).toFixed(1)} KB` : ""})` : "inline / not generated"}`,
+          ];
+          if (extraWarnings.length > 0) {
+            lines.push("");
+            lines.push("Warnings:");
+            for (const w of extraWarnings) {
+              lines.push(`  - ${w}`);
+            }
+          }
+          io.stdout(lines.join("\n"));
         }
         return report.ok ? 0 : 1;
       }

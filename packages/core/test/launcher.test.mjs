@@ -623,13 +623,13 @@ describe("launcher/full-live-boot", () => {
       assert.ok(runtimeJson.loadedCompatPlugins.includes("lite-tools"));
       assert.ok(runtimeJson.skippedPlugins.includes("ipc_interceptor"));
 
-      // Boot log MUST NEVER contain the Bearer token
-      const bootLog = readFileSync(handle.bootLogPath, "utf8");
-      assert.equal(bootLog.includes(readyState.router.token), false, "boot log must NEVER leak Bearer token");
-
       // Clean dispose tears down router + hooks
       const origLoadBeforeDispose = Module._load;
       await handle.dispose();
+
+      // Boot log (flushed on dispose) MUST NEVER contain the Bearer token
+      const bootLog = readFileSync(handle.bootLogPath, "utf8");
+      assert.equal(bootLog.includes(readyState.router.token), false, "boot log must NEVER leak Bearer token");
       assert.notEqual(Module._load, origLoadBeforeDispose, "Module._load restored on dispose");
       assert.equal(fakeProcess.dlopen, origDlopen, "dlopen restored on dispose");
       assert.equal(fakeCache.electron.exports, origElectronExports, "electron cache restored");
@@ -960,7 +960,7 @@ describe("launcher/settings-ipc-and-bundle", () => {
       const state = await getState({});
       const stateJson = JSON.stringify(state);
       assert.equal(stateJson.includes(readyState.router.token), false, "getState must NEVER leak raw Bearer token");
-      assert.equal(state.y7ntVersion, "0.5.1");
+      assert.equal(state.y7ntVersion, "0.6.0");
       assert.equal(state.wrapperLoaded, false);
       assert.equal(state.engineAttached, false);
       assert.equal(state.sessionAttached, false);
@@ -1124,7 +1124,7 @@ describe("launcher/v02-truthful-flags-and-vue-gating", () => {
       const bundleCode = readFileSync(handle.bundlePath, "utf8");
       assert.ok(bundleCode.includes("__y7ntBootMeta"));
       assert.ok(bundleCode.includes('"installVueHelper":false'));
-      assert.ok(bundleCode.includes('"version":"0.5.1"'));
+      assert.ok(bundleCode.includes('"version":"0.6.0"'));
       assert.equal(bundleCode.includes("__y7ntVueMountRegistry"), false);
     } finally {
       await handle.dispose();
@@ -1328,13 +1328,6 @@ describe("launcher/v02-truthful-flags-and-vue-gating", () => {
       const mod = {};
       fakeProcess.dlopen(mod, "C:\\QQ\\resources\\app\\wrapper.node");
 
-      // Boot log must contain safe descriptor diagnostics (w=0,c=0) and zero secrets.
-      const bootLog = readFileSync(handle.bootLogPath, "utf8");
-      assert.equal(bootLog.includes("canAssignExports=true"), true);
-      assert.equal(bootLog.includes("NodeIQQNTWrapperEngine(w=0,c=0)"), true);
-      assert.equal(bootLog.includes("getNTWrapperSession(w=0,c=0)"), true);
-      assert.equal(bootLog.includes(readyState.router.token), false);
-
       // Before emitLogin: wrapperLoaded is true, engine/session not yet attached.
       assert.equal(handle.wrapperLoaded(), true);
       assert.equal(handle.engineAttached(), false);
@@ -1367,6 +1360,179 @@ describe("launcher/v02-truthful-flags-and-vue-gating", () => {
       assert.equal(seenLogins.length, 2);
       assert.equal(seenLogins[1].uid, "u_obj_user");
       assert.equal(seenLogins[1].uin, "666777888");
+
+      // Flush buffered async boot log via dispose and verify safe descriptor diagnostics & zero secrets.
+      await handle.dispose();
+      const bootLog = readFileSync(handle.bootLogPath, "utf8");
+      assert.equal(bootLog.includes("canAssignExports=true"), true);
+      assert.equal(bootLog.includes("NodeIQQNTWrapperEngine(w=0,c=0)"), true);
+      assert.equal(bootLog.includes("getNTWrapperSession(w=0,c=0)"), true);
+      assert.equal(bootLog.includes(readyState.router.token), false);
+    } finally {
+      await handle.dispose();
+      rmSync(profileDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("launcher/v06-safe-mode-and-perf", () => {
+  it("defaults GUI boot to strict safe mode (no dlopen patch, port 0, no Milky, lazy <15KB bundle, virtual settings-ui.js, updateConfig & perf metrics, async boot log flush)", async () => {
+    const profileDir = makeTempDir("y7nt-v06-safe-");
+    const mock = createMockElectron();
+    const fakeCache = { electron: { exports: mock.electronModule } };
+    const fakeRequire = (id) => (id === "electron" ? fakeCache.electron.exports : require(id));
+    fakeRequire.resolve = (id) => (id === "electron" ? "electron" : require.resolve(id));
+    fakeRequire.cache = fakeCache;
+
+    const origProcessDlopen = process.dlopen;
+    const handle = startLiveLauncher({
+      process: {
+        execPath: "C:\\Program Files\\Tencent\\QQNT\\QQ.exe",
+        argv: ["QQ.exe"],
+        processType: "browser",
+      },
+      profileOverride: profileDir,
+      resourcesPath: profileDir,
+      chainToQQ: false,
+      requireFn: fakeRequire,
+    });
+
+    try {
+      const readyState = await handle.ready;
+      assert.equal(handle.activated, true);
+      assert.equal(handle.securityProfile, "safe");
+      assert.equal(process.dlopen, origProcessDlopen, "safe mode MUST NOT patch process.dlopen");
+      assert.equal(handle.wrapperLoaded(), false);
+      assert.equal(handle.engineAttached(), false);
+      assert.equal(handle.sessionAttached(), false);
+      assert.equal(handle.wrapperHooked(), false);
+      assert.equal(readyState.router.port, 0, "safe mode MUST NOT open a TCP listener");
+      assert.equal(readyState.router.url, "");
+      assert.equal(readyState.milkyLoaded, false, "safe mode MUST NOT mount bot-milky");
+
+      // Zero wildcard "*" IPC observer registered in safe mode
+      assert.equal(handle.host.electron.ipc.hasMatchedListeners("RM_IPCFROM_MAIN2", "down"), false);
+
+      // Lazy preload bundle is < 15 KB and settings UI is separated on disk & served virtually
+      const bundleBuf = readFileSync(handle.bundlePath);
+      assert.ok(bundleBuf.byteLength < 15 * 1024, `expected lazy bundle < 15 KB, got ${bundleBuf.byteLength} B`);
+      assert.equal(handle.preloadBundleBytes, bundleBuf.byteLength);
+      assert.equal(existsSync(handle.settingsUiPath), true);
+      const settingsUiOnDisk = readFileSync(handle.settingsUiPath, "utf8");
+      assert.ok(settingsUiOnDisk.length > 20_000);
+
+      // Runtime metadata records securityProfile & bundle telemetry
+      const rtJson = JSON.parse(readFileSync(readyState.runtimePath, "utf8"));
+      assert.equal(rtJson.securityProfile, "safe");
+      assert.equal(rtJson.preloadBundleBytes, bundleBuf.byteLength);
+      assert.equal(rtJson.settingsUiLazy, true);
+      assert.equal(rtJson.router.port, 0);
+
+      // Virtual asset handler serves y7nt://internal/settings-ui.js
+      const el = fakeRequire("electron");
+      const win = new el.BrowserWindow({ url: "app://./renderer/index.html#/main" });
+      const y7ntHandler = mock.sharedSession.protocol.registeredSchemes.get("y7nt");
+      assert.equal(typeof y7ntHandler, "function");
+      const assetRes = await y7ntHandler({ url: "y7nt://internal/settings-ui.js" });
+      assert.equal(assetRes.status, 200);
+      assert.ok(String(assetRes.headers.get("content-type")).includes("javascript"));
+      const servedBody = await assetRes.text();
+      assert.equal(servedBody, settingsUiOnDisk);
+      win.close();
+
+      // y7nt:settings:getState includes securityProfile, config, perf, and zero raw token
+      const getState = mock.ipcHandlers.get("y7nt:settings:getState");
+      const state = await getState({});
+      assert.equal(state.y7ntVersion, "0.6.0");
+      assert.equal(state.securityProfile, "safe");
+      assert.equal(state.hasRouterToken, false);
+      assert.deepEqual(state.config, {
+        securityProfile: "safe",
+        perfBoost: true,
+        autoThrottleSlowPlugins: true,
+        rendererCssBoost: false,
+      });
+      assert.equal(state.perf.preloadBundleBytes, bundleBuf.byteLength);
+      assert.equal(state.perf.settingsUiLazy, true);
+      assert.equal(typeof state.perf.eventLoopLag.p50, "number");
+      assert.equal(typeof state.perf.eventLoopLag.p95, "number");
+      assert.equal(typeof state.perf.eventLoopLag.max, "number");
+
+      // Record 5 consecutive slow calls on profiler -> trips throttled
+      for (let i = 0; i < 5; i++) {
+        handle.perfProfiler.recordPluginTiming("slow-demo", 40, "ipc");
+      }
+      assert.equal(handle.perfProfiler.shouldSkipPlugin("slow-demo"), true);
+
+      const getPerf = mock.ipcHandlers.get("y7nt:settings:getPerfMetrics");
+      const metrics = await getPerf({});
+      const demoRow = metrics.plugins.find((p) => p.slug === "slow-demo");
+      assert.ok(demoRow);
+      assert.equal(demoRow.calls, 5);
+      assert.equal(demoRow.throttled, true);
+      assert.equal(demoRow.status, "已熔断");
+
+      // updateConfig toggles autoThrottleSlowPlugins without restartRequired & clears throttle
+      const updateConfig = mock.ipcHandlers.get("y7nt:settings:updateConfig");
+      const res1 = await updateConfig({}, { autoThrottleSlowPlugins: false, rendererCssBoost: true, bogus: 123 });
+      assert.equal(res1.ok, true);
+      assert.equal(res1.restartRequired, false);
+      assert.equal(handle.perfProfiler.shouldSkipPlugin("slow-demo"), false);
+      assert.deepEqual(res1.config, {
+        securityProfile: "safe",
+        perfBoost: true,
+        autoThrottleSlowPlugins: false,
+        rendererCssBoost: true,
+      });
+      const persisted = JSON.parse(readFileSync(join(profileDir, "configs", "y7nt-config.json"), "utf8"));
+      assert.deepEqual(persisted, res1.config);
+
+      // Switching securityProfile requires restart
+      const res2 = await updateConfig({}, { securityProfile: "bot" });
+      assert.equal(res2.ok, true);
+      assert.equal(res2.restartRequired, true);
+      assert.equal(res2.config.securityProfile, "bot");
+
+      // Buffered async boot logger flushes cleanly on dispose()
+      await handle.dispose();
+      assert.equal(existsSync(handle.bootLogPath), true);
+      const bootLog = readFileSync(handle.bootLogPath, "utf8");
+      assert.ok(bootLog.includes("Security profile: safe (zero wrapper.node hook, zero local TCP port, zero protocol touch)"));
+      assert.ok(bootLog.includes("Y7NT live launcher disposed cleanly"));
+    } finally {
+      await handle.dispose();
+      rmSync(profileDir, { recursive: true, force: true });
+    }
+  });
+
+  it("honors explicit securityProfile: 'bot' (hooks wrapper.node, starts router, mounts Milky)", async () => {
+    const profileDir = makeTempDir("y7nt-v06-bot-");
+    const mock = createMockElectron();
+    const fakeCache = { electron: { exports: mock.electronModule } };
+    const fakeRequire = (id) => (id === "electron" ? fakeCache.electron.exports : require(id));
+    fakeRequire.resolve = (id) => (id === "electron" ? "electron" : require.resolve(id));
+    fakeRequire.cache = fakeCache;
+
+    const handle = startLiveLauncher({
+      process: {
+        execPath: "C:\\Program Files\\Tencent\\QQNT\\QQ.exe",
+        argv: ["QQ.exe"],
+        processType: "browser",
+      },
+      profileOverride: profileDir,
+      resourcesPath: profileDir,
+      securityProfile: "bot",
+      chainToQQ: false,
+      requireFn: fakeRequire,
+      dlopenTarget: { dlopen() {} },
+    });
+
+    try {
+      const readyState = await handle.ready;
+      assert.equal(handle.securityProfile, "bot");
+      assert.ok(readyState.router.port > 0, "bot mode must start local HTTP/WS router");
+      assert.equal(readyState.milkyLoaded, true, "bot mode must mount @y7nt/bot-milky");
+      assert.equal(handle.host.electron.ipc.hasMatchedListeners("RM_IPCFROM_MAIN2", "down"), true);
     } finally {
       await handle.dispose();
       rmSync(profileDir, { recursive: true, force: true });

@@ -8,15 +8,117 @@
  * Clean-room MIT implementation.
  */
 
-import { readFile } from "node:fs/promises";
+import { createReadStream, existsSync, realpathSync } from "node:fs";
+import { readFile, stat } from "node:fs/promises";
 import { extname, isAbsolute, normalize, relative, resolve, win32, posix } from "node:path";
+import { Readable } from "node:stream";
 import { fileURLToPath, pathToFileURL } from "node:url";
+
+export const LOCAL_PROTOCOL_REALPATH_CACHE_MAX_ENTRIES = 512;
+export const LOCAL_PROTOCOL_REALPATH_CACHE_TTL_MS = 30_000;
+const STREAM_THRESHOLD_BYTES = 256 * 1024;
+
+export interface LocalVirtualAssetEntry {
+  body: string;
+  contentType: string;
+}
+
+export interface LocalProtocolCacheStats {
+  size: number;
+  maxEntries: number;
+  ttlMs: number;
+  hits: number;
+  misses: number;
+  evictions: number;
+}
+
+interface RealpathCacheEntry {
+  realPath: string;
+  expiresAt: number;
+}
+
+const realpathCache = new Map<string, RealpathCacheEntry>();
+let cacheHits = 0;
+let cacheMisses = 0;
+let cacheEvictions = 0;
+
+function getCachedRealpath(
+  key: string,
+  now: number,
+  ttlMs: number,
+  maxEntries: number,
+): string | undefined {
+  const existing = realpathCache.get(key);
+  if (existing) {
+    if (existing.expiresAt > now) {
+      realpathCache.delete(key);
+      realpathCache.set(key, existing);
+      cacheHits += 1;
+      return existing.realPath;
+    }
+    realpathCache.delete(key);
+  }
+  cacheMisses += 1;
+  if (!existsSync(key)) return undefined;
+  let real: string;
+  try {
+    real = realpathSync(key);
+  } catch {
+    return undefined;
+  }
+  if (realpathCache.size >= maxEntries) {
+    const oldestKey = realpathCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      realpathCache.delete(oldestKey);
+      cacheEvictions += 1;
+    }
+  }
+  realpathCache.set(key, { realPath: real, expiresAt: now + ttlMs });
+  return real;
+}
+
+function evictCachedRealpath(filePath: string): void {
+  realpathCache.delete(resolve(filePath));
+  for (const [key, entry] of realpathCache.entries()) {
+    if (entry.realPath === filePath) {
+      realpathCache.delete(key);
+    }
+  }
+}
+
+export function clearLocalProtocolCache(): void {
+  realpathCache.clear();
+  cacheHits = 0;
+  cacheMisses = 0;
+  cacheEvictions = 0;
+}
+
+export function getLocalProtocolCacheStats(): LocalProtocolCacheStats {
+  return {
+    size: realpathCache.size,
+    maxEntries: LOCAL_PROTOCOL_REALPATH_CACHE_MAX_ENTRIES,
+    ttlMs: LOCAL_PROTOCOL_REALPATH_CACHE_TTL_MS,
+    hits: cacheHits,
+    misses: cacheMisses,
+    evictions: cacheEvictions,
+  };
+}
 
 export interface LocalProtocolOptions {
   /** One or more allowed root directories that resolved paths must stay inside. */
   allowedRoots: readonly string[];
   /** Override platform path rules (default: `process.platform`). */
   platform?: NodeJS.Platform;
+  /**
+   * Optional in-memory virtual assets served directly without disk reads.
+   * Lookup order: exact full URL -> `<host><pathname>` -> `/<host><pathname>`
+   * -> `<pathname>` -> stripped `<pathname>`.
+   */
+  virtualAssets?: ReadonlyMap<string, LocalVirtualAssetEntry>;
+  /** Override bounded LRU realpath cache TTL (default: 30_000 ms). */
+  cacheTtlMs?: number;
+  /** Override bounded LRU realpath cache max entries (default: 512). */
+  cacheMaxEntries?: number;
 }
 
 export class LocalProtocolError extends Error {
@@ -184,6 +286,31 @@ export function resolveLocalProtocolUrl(
     );
   }
 
+  // Canonicalize via bounded LRU realpath cache when targeting the real host filesystem
+  // to block symlink escapes without repeating sync realpath syscalls on every asset load.
+  if (platform === process.platform) {
+    const now = Date.now();
+    const ttlMs = options.cacheTtlMs ?? LOCAL_PROTOCOL_REALPATH_CACHE_TTL_MS;
+    const maxEntries = options.cacheMaxEntries ?? LOCAL_PROTOCOL_REALPATH_CACHE_MAX_ENTRIES;
+    const realCandidate = getCachedRealpath(candidate, now, ttlMs, maxEntries);
+    if (realCandidate) {
+      const realPermitted = allowed.some((root) => {
+        const realRoot = getCachedRealpath(resolve(root), now, ttlMs, maxEntries);
+        return realRoot ? isWithinRoot(realCandidate, realRoot, platform) : false;
+      });
+      if (!realPermitted) {
+        throw new LocalProtocolError(
+          "FORBIDDEN",
+          `Symlink escapes allowed roots: ${realCandidate}`,
+          403,
+        );
+      }
+      void isAbsolute;
+      void relative;
+      return realCandidate;
+    }
+  }
+
   // Keep lint-unused imports satisfied cleanly for cross-platform builds
   void isAbsolute;
   void relative;
@@ -191,11 +318,122 @@ export function resolveLocalProtocolUrl(
   return candidate;
 }
 
+function lookupVirtualAsset(
+  virtualAssets: ReadonlyMap<string, LocalVirtualAssetEntry>,
+  requestUrl: string,
+  parsed: URL,
+  decodedPathname: string,
+): LocalVirtualAssetEntry | undefined {
+  const hostAndPath = parsed.host ? `${parsed.host}${decodedPathname}` : "";
+  const candidates = [
+    requestUrl,
+    parsed.href,
+    hostAndPath,
+    hostAndPath ? `/${hostAndPath}` : "",
+    decodedPathname,
+    decodedPathname.replace(/^\/+/, ""),
+  ];
+  for (const key of candidates) {
+    if (!key) continue;
+    const hit = virtualAssets.get(key);
+    if (hit) return hit;
+  }
+  return undefined;
+}
+
+function hasRawTraversal(decodedPath: string): boolean {
+  const segments = decodedPath.split(/[\\/]+/).filter(Boolean);
+  let depth = 0;
+  for (const seg of segments) {
+    if (seg === ".") continue;
+    if (seg === "..") {
+      depth -= 1;
+      if (depth < 0) return true;
+      continue;
+    }
+    depth += 1;
+  }
+  return false;
+}
+
 /**
  * Creates a Fetch-compatible `local:///` protocol handler (`(req: Request) => Promise<Response>`).
  */
 export function createLocalProtocolHandler(options: LocalProtocolOptions) {
   return async (request: Request): Promise<Response> => {
+    if (options.virtualAssets && options.virtualAssets.size > 0) {
+      const rawAfterScheme = request.url.replace(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//, "");
+      const rawNoQueryHash = rawAfterScheme.split(/[?#]/)[0] ?? "";
+      const rawSlashIdx = rawNoQueryHash.indexOf("/");
+      const rawPathPart = rawSlashIdx >= 0 ? rawNoQueryHash.slice(rawSlashIdx) : "";
+      let decodedRawPath = rawPathPart;
+      try {
+        decodedRawPath = decodePercentOnceSafe(rawPathPart);
+      } catch (err) {
+        return new Response(
+          err instanceof Error ? err.message : "Invalid URL",
+          { status: 400, headers: { "content-type": "text/plain; charset=utf-8" } },
+        );
+      }
+      if (decodedRawPath.includes("\0") || request.url.includes("%00")) {
+        return new Response("Null byte in local:// path", {
+          status: 403,
+          headers: { "content-type": "text/plain; charset=utf-8" },
+        });
+      }
+      if (hasRawTraversal(decodedRawPath)) {
+        return new Response("Path traversal outside allowed roots", {
+          status: 403,
+          headers: { "content-type": "text/plain; charset=utf-8" },
+        });
+      }
+      let parsed: URL;
+      try {
+        parsed = new URL(request.url);
+      } catch {
+        return new Response(`Invalid URL: ${request.url}`, {
+          status: 400,
+          headers: { "content-type": "text/plain; charset=utf-8" },
+        });
+      }
+      let decodedPathname: string;
+      try {
+        decodedPathname = decodePercentOnceSafe(parsed.pathname);
+      } catch (err) {
+        return new Response(
+          err instanceof Error ? err.message : "Invalid URL",
+          { status: 400, headers: { "content-type": "text/plain; charset=utf-8" } },
+        );
+      }
+      if (decodedPathname.includes("\0") || request.url.includes("%00")) {
+        return new Response("Null byte in local:// path", {
+          status: 403,
+          headers: { "content-type": "text/plain; charset=utf-8" },
+        });
+      }
+      if (hasRawTraversal(decodedPathname)) {
+        return new Response("Path traversal outside allowed roots", {
+          status: 403,
+          headers: { "content-type": "text/plain; charset=utf-8" },
+        });
+      }
+      const virtualAsset = lookupVirtualAsset(
+        options.virtualAssets,
+        request.url,
+        parsed,
+        decodedPathname,
+      );
+      if (virtualAsset) {
+        return new Response(virtualAsset.body, {
+          status: 200,
+          headers: {
+            "content-type": virtualAsset.contentType,
+            "content-length": String(Buffer.byteLength(virtualAsset.body, "utf8")),
+          },
+        });
+      }
+    }
+
     let filePath: string;
     try {
       filePath = resolveLocalProtocolUrl(request.url, options);
@@ -210,6 +448,21 @@ export function createLocalProtocolHandler(options: LocalProtocolOptions) {
     }
 
     try {
+      const fileStat = await stat(filePath);
+      if (
+        fileStat.size > STREAM_THRESHOLD_BYTES &&
+        typeof Readable.toWeb === "function"
+      ) {
+        const nodeStream = createReadStream(filePath);
+        const webStream = Readable.toWeb(nodeStream) as unknown as BodyInit;
+        return new Response(webStream, {
+          status: 200,
+          headers: {
+            "content-type": getMimeType(filePath),
+            "content-length": String(fileStat.size),
+          },
+        });
+      }
       const bytes = await readFile(filePath);
       return new Response(bytes, {
         status: 200,
@@ -221,6 +474,7 @@ export function createLocalProtocolHandler(options: LocalProtocolOptions) {
     } catch (err) {
       const code = (err as NodeJS.ErrnoException | undefined)?.code;
       if (code === "ENOENT" || code === "ENOTDIR") {
+        evictCachedRealpath(filePath);
         return new Response("Not Found", {
           status: 404,
           headers: { "content-type": "text/plain; charset=utf-8" },

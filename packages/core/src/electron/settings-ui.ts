@@ -13,7 +13,7 @@
  *   - scoped, self-disconnecting `MutationObserver`
  */
 
-export const Y7NT_UI_VERSION = "0.5.1";
+export const Y7NT_UI_VERSION = "0.6.0";
 
 export const SETTING_ELEMENT_TAGS = [
   "setting-section",
@@ -611,7 +611,14 @@ export function serializeSettingsUiSource(): string {
   // 2. Renderer Hook Registry + Leak-Free Vue Component Proxy
   // -------------------------------------------------------------------------
 
+  var SHIELD_SVG = '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">' +
+    '<path d="M8 1.5l5 2v4.1c0 3.1-2.1 5.7-5 6.9-2.9-1.2-5-3.8-5-6.9V3.5l5-2z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>' +
+    '<path d="M5.7 8.1l1.6 1.6 3.2-3.4" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>' +
+    '</svg>';
+
   var registryEntries = new Map();
+  var vueMountListeners = new Set();
+  var vueUnmountListeners = new Set();
   var mountedTabs = {
     settingTab: null,
     navBar: null,
@@ -623,6 +630,39 @@ export function serializeSettingsUiSource(): string {
   };
   var settingsObserver = null;
   var routeWatchersInstalled = false;
+
+  function isLightweightWindow() {
+    var loc = __root.location || {};
+    var hash = typeof loc.hash === "string" ? loc.hash : "";
+    var pathname = typeof loc.pathname === "string" ? loc.pathname : "";
+    var combined = (hash + " " + pathname).trim();
+    if (!combined) return false;
+    if (
+      combined.indexOf("/main") >= 0 ||
+      combined.indexOf("/chat") >= 0 ||
+      combined.indexOf("/setting") >= 0 ||
+      combined.indexOf("/login") >= 0
+    ) {
+      return false;
+    }
+    var re = /(?:^|[#\\/?&=_-])(tray|popup|tooltip|notification|splash|blank)(?:$|[#\\/?&=_-])/i;
+    return re.test(hash) || re.test(pathname);
+  }
+
+  function hasVueListeners() {
+    if (vueMountListeners.size > 0 || vueUnmountListeners.size > 0) return true;
+    var found = false;
+    registryEntries.forEach(function (entry) {
+      if (found || !entry || !entry.module) return;
+      if (
+        typeof entry.module.onVueComponentMount === "function" ||
+        typeof entry.module.onVueComponentUnmount === "function"
+      ) {
+        found = true;
+      }
+    });
+    return found;
+  }
 
   function safeFindHostElement(node) {
     var HtmlCtor = typeof __root.HTMLElement === "function" ? __root.HTMLElement : null;
@@ -669,6 +709,15 @@ export function serializeSettingsUiSource(): string {
         }
       }
     });
+    vueMountListeners.forEach(function (fn) {
+      try {
+        fn(component);
+      } catch (err) {
+        if (typeof console !== "undefined" && console.error) {
+          console.error("[Y7NT renderer] vueMount listener failed:", err);
+        }
+      }
+    });
   }
 
   function dispatchVueUnmount(component) {
@@ -681,6 +730,15 @@ export function serializeSettingsUiSource(): string {
           if (typeof console !== "undefined" && console.error) {
             console.error("[Y7NT renderer] onVueComponentUnmount failed:", entry.slug, err);
           }
+        }
+      }
+    });
+    vueUnmountListeners.forEach(function (fn) {
+      try {
+        fn(component);
+      } catch (err) {
+        if (typeof console !== "undefined" && console.error) {
+          console.error("[Y7NT renderer] vueUnmount listener failed:", err);
         }
       }
     });
@@ -755,20 +813,24 @@ export function serializeSettingsUiSource(): string {
 
   function installVueProxyHook() {
     var hookGuard = Symbol.for("y7nt.vue.proxy.hooked");
-    if (__root[hookGuard]) return;
-    if (typeof __root.Proxy !== "function") return;
+    if (__root[hookGuard]) return false;
+    if (isSettingsRoute() || isLightweightWindow()) return false;
+    if (!hasVueListeners()) return false;
+    if (typeof __root.Proxy !== "function") return false;
     var NativeProxy = __root.Proxy;
     var wrappedProxy = new NativeProxy(NativeProxy, {
       construct: function (target, argArray, newTarget) {
-        var first = argArray && argArray[0];
-        var comp = first && first._;
-        if (comp && typeof comp.uid === "number" && comp.uid >= 0) {
-          if (comp.vnode && comp.vnode.el) {
-            var hostEl = recordVueComponent(comp);
-            watchVueUnmount(comp, { el: hostEl });
-            dispatchVueMount(comp);
-          } else {
-            watchVueMount(comp);
+        if (hasVueListeners()) {
+          var first = argArray && argArray[0];
+          var comp = first && first._;
+          if (comp && typeof comp.uid === "number" && comp.uid >= 0) {
+            if (comp.vnode && comp.vnode.el) {
+              var hostEl = recordVueComponent(comp);
+              watchVueUnmount(comp, { el: hostEl });
+              dispatchVueMount(comp);
+            } else {
+              watchVueMount(comp);
+            }
           }
         }
         return Reflect.construct(target, argArray, newTarget);
@@ -781,11 +843,17 @@ export function serializeSettingsUiSource(): string {
         enumerable: false,
         configurable: true,
       });
-    } catch (_e) {}
+      return true;
+    } catch (_e) {
+      return false;
+    }
   }
 
-  if (Boolean(__root.__y7ntBootMeta && __root.__y7ntBootMeta.installVueHelper)) {
-    installVueProxyHook();
+  function maybeInstallVueProxyHook() {
+    if (!Boolean(__root.__y7ntBootMeta && __root.__y7ntBootMeta.installVueHelper)) {
+      return false;
+    }
+    return installVueProxyHook();
   }
 
   // -------------------------------------------------------------------------
@@ -816,6 +884,17 @@ export function serializeSettingsUiSource(): string {
       ".y7nt-badge-warn { background: rgba(240,160,32,0.18); color: #c77c02; }",
       ".y7nt-badge-brand { background: rgba(0,153,255,0.14); color: var(--brand_standard, #0088ee); }",
       ".y7nt-badge-danger { background: rgba(208,48,80,0.14); color: #d03050; }",
+      ".y7nt-badge-shield svg { width: 12px; height: 12px; display: block; }",
+      ".y7nt-perf-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; padding: 12px 16px; }",
+      ".y7nt-perf-tile { padding: 10px 12px; border-radius: 8px; background: rgba(127,127,127,0.06); border: 1px solid var(--border_secondary, rgba(127,127,127,0.14)); }",
+      ".y7nt-perf-label { font-size: 11px; color: var(--text_secondary, rgba(127,127,127,0.8)); margin-bottom: 4px; }",
+      ".y7nt-perf-value { font-size: 13px; font-weight: 600; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: var(--text_primary, inherit); }",
+      ".y7nt-perf-table-wrap { padding: 0 16px 14px; overflow-x: auto; }",
+      ".y7nt-perf-table { width: 100%; border-collapse: collapse; font-size: 12px; }",
+      ".y7nt-perf-table th, .y7nt-perf-table td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border_secondary, rgba(127,127,127,0.14)); }",
+      ".y7nt-perf-table th { font-size: 11px; font-weight: 600; color: var(--text_secondary, rgba(127,127,127,0.82)); }",
+      ".y7nt-perf-table td.num, .y7nt-perf-table th.num { text-align: right; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }",
+      ".y7nt-policy-text { display: flex; flex-direction: column; gap: 2px; }",
       ".y7nt-banner { display: none; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 14px; border-radius: 8px; background: rgba(240,160,32,0.14); border: 1px solid rgba(240,160,32,0.38); color: var(--text_primary, inherit); font-size: 12px; }",
       ".y7nt-banner.is-visible { display: flex; }",
       ".y7nt-banner-info { background: rgba(0,153,255,0.12); border-color: rgba(0,153,255,0.32); }",
@@ -887,9 +966,12 @@ export function serializeSettingsUiSource(): string {
     heroLeft.appendChild(heroText);
     var heroPills = el("div", "y7nt-pill-row");
     var versionPill = el("span", "y7nt-badge y7nt-badge-brand", "v" + Y7NT_VERSION);
+    var securityPill = el("span", "y7nt-badge");
+    securityPill.style.display = "none";
     var wrapperPill = el("span", "y7nt-badge", "wrapper: ...");
     var milkyPill = el("span", "y7nt-badge", "Milky: ...");
     heroPills.appendChild(versionPill);
+    heroPills.appendChild(securityPill);
     heroPills.appendChild(wrapperPill);
     heroPills.appendChild(milkyPill);
     hero.appendChild(heroLeft);
@@ -976,6 +1058,146 @@ export function serializeSettingsUiSource(): string {
     statusPanel.appendChild(statusList);
     statusSection.appendChild(statusPanel);
     root.appendChild(statusSection);
+
+    // Section 1.5: Performance & Security Policy
+    var policySection = el("setting-section");
+    policySection.setAttribute("data-title", "性能与安全策略");
+    var policyPanel = el("setting-panel");
+    var policyList = el("setting-list");
+    policyList.setAttribute("data-direction", "column");
+
+    function applyConfigPatch(patch, switchEl, prevActive, restartHint) {
+      var api = __root.y7nt && __root.y7nt.settings;
+      if (!api || typeof api.updateConfig !== "function") {
+        safeToggleAttr(switchEl, "is-active", prevActive);
+        showNotice("当前环境不支持在线修改配置（updateConfig 不可用）");
+        return;
+      }
+      Promise.resolve(api.updateConfig(patch)).then(function (res) {
+        if (res && res.ok === false) {
+          safeToggleAttr(switchEl, "is-active", prevActive);
+          showNotice("保存失败: " + (res.error || "未知错误"));
+          return;
+        }
+        if (restartHint || (res && res.restartRequired)) {
+          showRestartBanner("策略已保存，重启 QQ 后生效");
+        } else {
+          showNotice("策略已保存并生效");
+        }
+        void refreshState();
+      }).catch(function (err) {
+        safeToggleAttr(switchEl, "is-active", prevActive);
+        showNotice("保存失败: " + (err && err.message ? err.message : String(err)));
+      });
+    }
+
+    function makePolicySwitchRow(title, desc, key, buildPatch, restartHint, defaultVal) {
+      var item = el("setting-item");
+      item.setAttribute("data-direction", "row");
+      var info = el("div", "y7nt-policy-text");
+      info.appendChild(el("setting-text", "", title));
+      if (desc) {
+        var sub = el("setting-text", "", desc);
+        sub.setAttribute("data-type", "secondary");
+        info.appendChild(sub);
+      }
+      var sw = el("setting-switch");
+      sw.setAttribute("data-config-key", key);
+      safeToggleAttr(sw, "is-active", Boolean(defaultVal));
+      sw.addEventListener("click", function () {
+        var prev = sw.hasAttribute("is-active");
+        var next = !prev;
+        safeToggleAttr(sw, "is-active", next);
+        applyConfigPatch(buildPatch(next), sw, prev, restartHint);
+      });
+      item.appendChild(info);
+      item.appendChild(sw);
+      policyList.appendChild(item);
+      return sw;
+    }
+
+    var safeModeSw = makePolicySwitchRow(
+      "安全模式（零内核触碰 / 零端口 / 最低风控面）",
+      "关闭 wrapper.node 挂钩与本地 Bot HTTP 端口；切换后需重启 QQ 生效",
+      "securityProfile",
+      function (next) { return { securityProfile: next ? "safe" : "bot" }; },
+      true,
+      true,
+    );
+    var perfBoostSw = makePolicySwitchRow(
+      "性能加速（轻量窗口跳过注入 / 分帧加载 / 后台节流）",
+      "在托盘/浮窗/提示窗跳过重型脚本，并将渲染插件按每帧 4 个分片懒加载",
+      "perfBoost",
+      function (next) { return { perfBoost: Boolean(next) }; },
+      true,
+      true,
+    );
+    var autoThrottleSw = makePolicySwitchRow(
+      "慢插件自动熔断保护（连续阻塞 >25ms 自动隔离）",
+      "监控插件 IPC/Hook 阻塞时长，连续超过阈值时自动隔离避免主线程卡顿",
+      "autoThrottleSlowPlugins",
+      function (next) { return { autoThrottleSlowPlugins: Boolean(next) }; },
+      false,
+      true,
+    );
+    var cssBoostSw = makePolicySwitchRow(
+      "本地渲染轻量 CSS 优化（contain / content-visibility，纯本地零协议触碰）",
+      "默认关闭；开启后仅向本地渲染层应用 CSS 布局隔离优化，不触碰任何协议",
+      "rendererCssBoost",
+      function (next) { return { rendererCssBoost: Boolean(next) }; },
+      false,
+      false,
+    );
+
+    policyPanel.appendChild(policyList);
+    policySection.appendChild(policyPanel);
+    root.appendChild(policySection);
+
+    // Section 1.8: Live Performance Monitor
+    var perfSection = el("setting-section");
+    perfSection.setAttribute("data-title", "实时性能监控");
+    var perfPanel = el("setting-panel");
+    var perfGrid = el("div", "y7nt-perf-grid");
+
+    var lagTile = el("div", "y7nt-perf-tile");
+    lagTile.appendChild(el("div", "y7nt-perf-label", "Event-Loop Lag (p50 / p95 / max)"));
+    var lagVal = el("div", "y7nt-perf-value", "暂无采样数据");
+    lagTile.appendChild(lagVal);
+
+    var preloadTile = el("div", "y7nt-perf-tile");
+    preloadTile.appendChild(el("div", "y7nt-perf-label", "Preload Bundle Size"));
+    var preloadVal = el("div", "y7nt-perf-value", "暂无采样数据");
+    preloadTile.appendChild(preloadVal);
+
+    var lazyTile = el("div", "y7nt-perf-tile");
+    lazyTile.appendChild(el("div", "y7nt-perf-label", "Settings UI Lazy"));
+    var lazyVal = el("div", "y7nt-perf-value", (__bootMeta && __bootMeta.settingsUiLazy) ? "已启用（按需加载）" : "内联模式");
+    lazyTile.appendChild(lazyVal);
+
+    perfGrid.appendChild(lagTile);
+    perfGrid.appendChild(preloadTile);
+    perfGrid.appendChild(lazyTile);
+    perfPanel.appendChild(perfGrid);
+
+    var perfTableWrap = el("div", "y7nt-perf-table-wrap");
+    var perfTable = el("table", "y7nt-perf-table");
+    var perfThead = el("thead");
+    var perfHeadRow = el("tr");
+    perfHeadRow.appendChild(el("th", "", "插件"));
+    perfHeadRow.appendChild(el("th", "num", "调用"));
+    perfHeadRow.appendChild(el("th", "num", "平均 ms"));
+    perfHeadRow.appendChild(el("th", "num", "峰值 ms"));
+    perfHeadRow.appendChild(el("th", "", "状态"));
+    perfThead.appendChild(perfHeadRow);
+    perfTable.appendChild(perfThead);
+    var perfTbody = el("tbody");
+    perfTable.appendChild(perfTbody);
+    perfTableWrap.appendChild(perfTable);
+    var perfEmpty = el("div", "y7nt-empty", "暂无采样数据");
+    perfPanel.appendChild(perfTableWrap);
+    perfPanel.appendChild(perfEmpty);
+    perfSection.appendChild(perfPanel);
+    root.appendChild(perfSection);
 
     // Section 2: Plugin Manager
     var pluginSection = el("setting-section");
@@ -1193,6 +1415,92 @@ export function serializeSettingsUiSource(): string {
       }
     }
 
+    function formatMs(num) {
+      return typeof num === "number" && Number.isFinite(num) ? num.toFixed(1) : "—";
+    }
+
+    function renderPerf(perf) {
+      perfTbody.textContent = "";
+      if (!perf || typeof perf !== "object") {
+        lagVal.textContent = "暂无采样数据";
+        preloadVal.textContent = "暂无采样数据";
+        lazyVal.textContent = (__bootMeta && __bootMeta.settingsUiLazy) ? "已启用（按需加载）" : "内联模式";
+        perfTableWrap.style.display = "none";
+        perfEmpty.style.display = "block";
+        perfEmpty.textContent = "暂无采样数据";
+        return;
+      }
+
+      var elLag = perf.eventLoopLag || perf.eventLoop || null;
+      if (elLag && typeof elLag === "object") {
+        var p50 = elLag.p50 !== undefined ? elLag.p50 : elLag.p50Ms;
+        var p95 = elLag.p95 !== undefined ? elLag.p95 : elLag.p95Ms;
+        var max = elLag.max !== undefined ? elLag.max : elLag.maxMs;
+        lagVal.textContent = formatMs(p50) + " / " + formatMs(p95) + " / " + formatMs(max) + " ms";
+      } else {
+        lagVal.textContent = "暂无采样数据";
+      }
+
+      var bundleBytes =
+        typeof perf.preloadBundleBytes === "number" ? perf.preloadBundleBytes
+        : typeof perf.preloadSizeBytes === "number" ? perf.preloadSizeBytes
+        : null;
+      if (typeof perf.preloadBundleKb === "number" && Number.isFinite(perf.preloadBundleKb)) {
+        preloadVal.textContent = perf.preloadBundleKb.toFixed(1) + " KB";
+      } else if (bundleBytes !== null && Number.isFinite(bundleBytes)) {
+        preloadVal.textContent = (bundleBytes / 1024).toFixed(1) + " KB";
+      } else {
+        preloadVal.textContent = "暂无采样数据";
+      }
+
+      var isLazy = perf.settingsUiLazy !== undefined
+        ? Boolean(perf.settingsUiLazy)
+        : Boolean(__bootMeta && __bootMeta.settingsUiLazy);
+      lazyVal.textContent = isLazy ? "已启用（按需加载）" : "内联模式";
+
+      var rawPlugins = Array.isArray(perf.plugins)
+        ? perf.plugins
+        : Array.isArray(perf.pluginTimings)
+          ? perf.pluginTimings
+          : (perf.pluginTimings && typeof perf.pluginTimings === "object")
+            ? Object.keys(perf.pluginTimings).map(function (k) {
+                var rec = perf.pluginTimings[k] || {};
+                return Object.assign({ slug: k }, rec);
+              })
+            : [];
+
+      if (rawPlugins.length === 0) {
+        perfTableWrap.style.display = "none";
+        perfEmpty.style.display = "block";
+        perfEmpty.textContent = "暂无采样数据";
+        return;
+      }
+
+      perfTableWrap.style.display = "block";
+      perfEmpty.style.display = "none";
+      for (var i = 0; i < rawPlugins.length; i++) {
+        var row = rawPlugins[i] || {};
+        var tr = el("tr");
+        tr.appendChild(el("td", "", row.slug || row.name || "unknown"));
+        var calls = typeof row.calls === "number" ? row.calls : (typeof row.count === "number" ? row.count : 0);
+        tr.appendChild(el("td", "num", String(calls)));
+        var avg = row.avgMs !== undefined ? row.avgMs : row.meanMs;
+        var peak = row.maxMs !== undefined ? row.maxMs : row.peakMs;
+        tr.appendChild(el("td", "num", formatMs(avg)));
+        tr.appendChild(el("td", "num", formatMs(peak)));
+        var statusTd = el("td");
+        var statusText = row.throttled || row.isolated ? "已熔断" : (row.status || "正常");
+        var statusBadge = el(
+          "span",
+          "y7nt-badge " + (row.throttled || row.isolated ? "y7nt-badge-danger" : "y7nt-badge-ok"),
+          statusText,
+        );
+        statusTd.appendChild(statusBadge);
+        tr.appendChild(statusTd);
+        perfTbody.appendChild(tr);
+      }
+    }
+
     function refreshState() {
       var api = __root.y7nt && __root.y7nt.settings;
       if (!api || typeof api.getState !== "function") {
@@ -1201,6 +1509,7 @@ export function serializeSettingsUiSource(): string {
       }
       return api.getState().then(function (state) {
         if (!state) return;
+        var cfg = state.config && typeof state.config === "object" ? state.config : {};
         var yv = state.y7ntVersion || Y7NT_VERSION;
         versionPill.textContent = "v" + yv;
         verVal.textContent = "Y7NT v" + yv + (state.mode ? " (" + state.mode + ")" : "");
@@ -1212,20 +1521,70 @@ export function serializeSettingsUiSource(): string {
         profileLink.textContent = state.profile || "";
         profileLink.setAttribute("data-value", "profile");
 
-        wrapperPill.textContent = state.wrapperHooked ? "wrapper: 已挂钩" : "wrapper: 未挂钩";
-        wrapperPill.className = "y7nt-badge " + (state.wrapperHooked ? "y7nt-badge-ok" : "y7nt-badge-warn");
+        var securityProfile = state.securityProfile !== undefined ? state.securityProfile : cfg.securityProfile;
+        var isSafeMode = securityProfile === "safe";
+        if (isSafeMode) {
+          securityPill.style.display = "inline-flex";
+          securityPill.className = "y7nt-badge y7nt-badge-ok y7nt-badge-shield";
+          securityPill.textContent = "";
+          securityPill.innerHTML = SHIELD_SVG;
+          securityPill.appendChild(el("span", "", "安全模式 · 零内核触碰"));
+          wrapperPill.style.display = "none";
+          wrapperPill.textContent = "";
+        } else if (securityProfile === "bot") {
+          securityPill.style.display = "inline-flex";
+          securityPill.className = "y7nt-badge y7nt-badge-brand";
+          securityPill.textContent = "内核/Bot 模式";
+          wrapperPill.style.display = "inline-flex";
+          wrapperPill.textContent = state.wrapperHooked ? "wrapper: 已挂钩" : "wrapper: 未挂钩";
+          wrapperPill.className = "y7nt-badge " + (state.wrapperHooked ? "y7nt-badge-ok" : "y7nt-badge-warn");
+        } else {
+          securityPill.style.display = "none";
+          securityPill.textContent = "";
+          wrapperPill.style.display = "inline-flex";
+          wrapperPill.textContent = state.wrapperHooked ? "wrapper: 已挂钩" : "wrapper: 未挂钩";
+          wrapperPill.className = "y7nt-badge " + (state.wrapperHooked ? "y7nt-badge-ok" : "y7nt-badge-warn");
+        }
 
         var mCount = typeof state.milkyActionsCount === "number" ? state.milkyActionsCount : 0;
         var mVer = state.milkyVersion || "1.3.0";
-        milkyPill.textContent = state.milkyLoaded ? ("Milky v" + mVer + " · " + mCount) : "Milky: 未加载";
-        milkyPill.className = "y7nt-badge " + (state.milkyLoaded ? "y7nt-badge-ok" : "y7nt-badge-warn");
-        milkyVal.textContent = state.milkyLoaded
-          ? ("已加载 · Milky v" + mVer + " · " + mCount + " actions")
-          : "未加载";
+        if (state.milkyLoaded) {
+          milkyPill.textContent = "Milky v" + mVer + " · " + mCount;
+          milkyPill.className = "y7nt-badge y7nt-badge-ok";
+          milkyVal.textContent = "已加载 · Milky v" + mVer + " · " + mCount + " actions";
+        } else if (isSafeMode) {
+          milkyPill.textContent = "Milky: 待机";
+          milkyPill.className = "y7nt-badge";
+          milkyVal.textContent = "安全模式下按需待机（零端口）";
+        } else {
+          milkyPill.textContent = "Milky: 未加载";
+          milkyPill.className = "y7nt-badge y7nt-badge-warn";
+          milkyVal.textContent = "未加载";
+        }
 
-        routerVal.textContent = state.routerUrl || "未启动";
+        var perfBoostVal = state.perfBoost !== undefined ? state.perfBoost : (cfg.perfBoost !== undefined ? cfg.perfBoost : true);
+        var autoThrottleVal = state.autoThrottleSlowPlugins !== undefined ? state.autoThrottleSlowPlugins : (cfg.autoThrottleSlowPlugins !== undefined ? cfg.autoThrottleSlowPlugins : true);
+        var cssBoostVal = state.rendererCssBoost !== undefined ? state.rendererCssBoost : (cfg.rendererCssBoost !== undefined ? cfg.rendererCssBoost : false);
+        safeToggleAttr(safeModeSw, "is-active", isSafeMode);
+        safeToggleAttr(perfBoostSw, "is-active", Boolean(perfBoostVal));
+        safeToggleAttr(autoThrottleSw, "is-active", Boolean(autoThrottleVal));
+        safeToggleAttr(cssBoostSw, "is-active", Boolean(cssBoostVal));
+
+        routerVal.textContent = state.routerUrl || (isSafeMode ? "安全模式（零端口）" : "未启动");
         tokenMask.textContent = state.hasRouterToken ? "Token: ••••••••" : "Token: 无";
         renderPlugins(state.plugins || []);
+
+        if (state.perf) {
+          renderPerf(state.perf);
+        } else {
+          renderPerf(null);
+          var perfApi = __root.y7nt && __root.y7nt.perf;
+          if (perfApi && typeof perfApi.getMetrics === "function") {
+            Promise.resolve(perfApi.getMetrics()).then(function (metrics) {
+              if (metrics) renderPerf(metrics);
+            }).catch(function () {});
+          }
+        }
       }).catch(function (err) {
         showNotice("读取状态失败: " + (err && err.message ? err.message : String(err)));
       });
@@ -1526,10 +1885,23 @@ export function serializeSettingsUiSource(): string {
     register: function (entry) {
       if (!entry || !entry.slug) return;
       registryEntries.set(entry.slug, entry);
+      maybeInstallVueProxyHook();
       // Immediate late-invocation when plugin module finishes importing after DOM mount
       if (mountedTabs.settingTab && mountedTabs.settingTab.getAttribute("data-y7nt-settings-mounted") === "1") {
         invokePluginSettingsTab(entry);
       }
+    },
+    onVueComponentMount: function (fn) {
+      if (typeof fn !== "function") return function () {};
+      vueMountListeners.add(fn);
+      maybeInstallVueProxyHook();
+      return function () { vueMountListeners.delete(fn); };
+    },
+    onVueComponentUnmount: function (fn) {
+      if (typeof fn !== "function") return function () {};
+      vueUnmountListeners.add(fn);
+      maybeInstallVueProxyHook();
+      return function () { vueUnmountListeners.delete(fn); };
     },
     list: function () {
       return Array.from(registryEntries.values());
@@ -1550,6 +1922,8 @@ export function serializeSettingsUiSource(): string {
     },
     dispose: function () {
       disconnectSettingsObserver();
+      vueMountListeners.clear();
+      vueUnmountListeners.clear();
       registryEntries.clear();
     },
   };

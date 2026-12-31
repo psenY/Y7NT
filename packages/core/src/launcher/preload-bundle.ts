@@ -35,7 +35,16 @@ export interface BuildLivePreloadBundleOptions {
   y7ntVersion?: string;
   plugins: BundlePluginEntry[];
   installVueHelper: boolean;
+  /** Optional inline Settings UI source (omitted when `settingsUiUrl` is set). */
   settingsUiSource?: string;
+  /**
+   * Optional lazy ES module URL (e.g. `"y7nt://internal/settings-ui.js"`).
+   * When set, the preload bundle omits the ~55 KB inline Settings UI and emits
+   * a tiny route-gated lazy loader that imports it only on settings routes.
+   */
+  settingsUiUrl?: string;
+  /** Enable lightweight-window skipping & idle micro-batching (default: `true`). */
+  perfBoost?: boolean;
   channelPrefix?: string;
 }
 
@@ -51,8 +60,14 @@ export function buildLivePreloadBundleCode(
   const prefix = options.channelPrefix ?? "y7nt:ll:";
   const y7ntVersion = options.y7ntVersion ?? Y7NT_VERSION;
   const installVueHelper = Boolean(options.installVueHelper);
-  const settingsUiSnippet =
-    options.settingsUiSource !== undefined
+  const perfBoost = options.perfBoost !== false;
+  const settingsUiUrl =
+    typeof options.settingsUiUrl === "string" && options.settingsUiUrl.length > 0
+      ? options.settingsUiUrl
+      : undefined;
+  const settingsUiSnippet = settingsUiUrl
+    ? ""
+    : options.settingsUiSource !== undefined
       ? options.settingsUiSource
       : serializeSettingsUiSource();
 
@@ -60,6 +75,8 @@ export function buildLivePreloadBundleCode(
     version: y7ntVersion,
     mode: options.mode,
     installVueHelper,
+    perfBoost,
+    settingsUiLazy: Boolean(settingsUiUrl),
   };
   const bootMetaCode = `(function(){try{var g=typeof globalThis==="object"&&globalThis!==null?globalThis:window;g.__y7ntBootMeta=Object.freeze(${escapeScriptJson(bootMeta)});}catch(_e){}})();`;
 
@@ -276,6 +293,14 @@ ${p.preloadSource}
       deletePlugin: function (slug, deleteData) {
         return __invoke("y7nt:settings:deletePlugin", slug, Boolean(deleteData));
       },
+      updateConfig: function (patch) {
+        return __invoke("y7nt:settings:updateConfig", patch);
+      },
+    },
+    perf: {
+      getMetrics: function () {
+        return __invoke("y7nt:settings:getPerfMetrics");
+      },
     },
   });
 
@@ -326,7 +351,10 @@ ${preloadEntries}
   var __rendererEntries = ${escapeScriptJson(rendererEntries)};
   var __bootMetaCode = ${escapeScriptJson(bootMetaCode)};
   var __vueHelperCode = ${escapeScriptJson(vueHelperSnippet)};
+  var __settingsUiUrl = ${escapeScriptJson(settingsUiUrl ?? "")};
   var __settingsUiCode = ${escapeScriptJson(settingsUiSnippet)};
+  var __perfBoost = ${escapeScriptJson(perfBoost)};
+  var __settingsUiLoaded = false;
 
   function __runInMainWorld(code) {
     if (__webFrame && typeof __webFrame.executeJavaScript === "function") {
@@ -344,38 +372,112 @@ ${preloadEntries}
     return Promise.resolve(undefined);
   }
 
+  function __loadModuleUrl(url, meta) {
+    if (__webFrame && typeof __webFrame.executeJavaScript === "function") {
+      var __snippet = meta
+        ? "import(" + JSON.stringify(url) + ").then(function(mod){" +
+          "var reg=globalThis.__y7ntRendererRegistry;" +
+          "if(reg&&typeof reg.register==='function'){" +
+          "var m=" + JSON.stringify(meta) + ";m.module=mod;reg.register(m);" +
+          "}" +
+          "}).catch(function(e){console.error('[Y7NT renderer]'," + JSON.stringify(url) + ",e);});"
+        : "import(" + JSON.stringify(url) + ").catch(function(e){console.error('[Y7NT settings-ui]'," + JSON.stringify(url) + ",e);});";
+      void __runInMainWorld(__snippet);
+    } else if (typeof document === "object" && document && document.head && typeof document.createElement === "function") {
+      var __script = document.createElement("script");
+      __script.type = "module";
+      __script.src = url;
+      document.head.appendChild(__script);
+    }
+  }
+
+  function __isSettingsRoute() {
+    var loc = __global.location;
+    if (!loc) return false;
+    var hash = typeof loc.hash === "string" ? loc.hash : "";
+    var pathname = typeof loc.pathname === "string" ? loc.pathname : "";
+    return hash.indexOf("#/setting") >= 0 || pathname.indexOf("/setting") >= 0;
+  }
+
+  function __isLightweightWindow() {
+    if (!__perfBoost) return false;
+    var loc = __global.location;
+    if (!loc) return false;
+    var hash = typeof loc.hash === "string" ? loc.hash : "";
+    var pathname = typeof loc.pathname === "string" ? loc.pathname : "";
+    var combined = (hash + " " + pathname).trim();
+    if (!combined) return false;
+    if (
+      combined.indexOf("/main") >= 0 ||
+      combined.indexOf("/chat") >= 0 ||
+      combined.indexOf("/setting") >= 0 ||
+      combined.indexOf("/login") >= 0
+    ) {
+      return false;
+    }
+    var re = /(?:^|[#\\/?&=_-])(tray|popup|tooltip|notification|splash|blank)(?:$|[#\\/?&=_-])/i;
+    return re.test(hash) || re.test(pathname);
+  }
+
+  function __maybeLoadLazySettingsUi() {
+    if (!__settingsUiUrl || __settingsUiLoaded) return false;
+    if (!__isSettingsRoute()) return false;
+    __settingsUiLoaded = true;
+    __loadModuleUrl(__settingsUiUrl, null);
+    return true;
+  }
+
+  function __scheduleIdle(fn) {
+    if (typeof __global.requestIdleCallback === "function") {
+      __global.requestIdleCallback(fn, { timeout: 120 });
+    } else if (typeof setTimeout === "function") {
+      setTimeout(fn, 0);
+    } else {
+      fn();
+    }
+  }
+
+  function __injectRendererBatch(startIndex) {
+    var batchSize = __perfBoost ? 4 : __rendererEntries.length;
+    var endIndex = Math.min(startIndex + batchSize, __rendererEntries.length);
+    for (var j = startIndex; j < endIndex; j++) {
+      var __entry = __rendererEntries[j];
+      __loadModuleUrl(__entry.rendererUrl, {
+        slug: __entry.slug,
+        name: __entry.name,
+        thumb: __entry.thumb,
+        pluginPath: __entry.pluginPath,
+      });
+    }
+    if (endIndex < __rendererEntries.length) {
+      __scheduleIdle(function () { __injectRendererBatch(endIndex); });
+    }
+  }
+
+  var __skippedLightweight = __isLightweightWindow();
+
   function __injectRenderers() {
     void __runInMainWorld(__bootMetaCode);
+    if (__skippedLightweight) return;
     if (__vueHelperCode) {
       void __runInMainWorld(__vueHelperCode);
     }
-    if (__settingsUiCode) {
+    if (__settingsUiUrl) {
+      if (!__maybeLoadLazySettingsUi() && typeof __global.addEventListener === "function") {
+        var __onRoute = function () {
+          if (__maybeLoadLazySettingsUi() && typeof __global.removeEventListener === "function") {
+            __global.removeEventListener("hashchange", __onRoute);
+            __global.removeEventListener("popstate", __onRoute);
+          }
+        };
+        __global.addEventListener("hashchange", __onRoute);
+        __global.addEventListener("popstate", __onRoute);
+      }
+    } else if (__settingsUiCode) {
       void __runInMainWorld(__settingsUiCode);
     }
-    for (var j = 0; j < __rendererEntries.length; j++) {
-      var __entry = __rendererEntries[j];
-      var __url = __entry.rendererUrl;
-      if (__webFrame && typeof __webFrame.executeJavaScript === "function") {
-        var __metaJson = JSON.stringify({
-          slug: __entry.slug,
-          name: __entry.name,
-          thumb: __entry.thumb,
-          pluginPath: __entry.pluginPath,
-        });
-        var __importSnippet =
-          "import(" + JSON.stringify(__url) + ").then(function(mod){" +
-          "var reg=globalThis.__y7ntRendererRegistry;" +
-          "if(reg&&typeof reg.register==='function'){" +
-          "var meta=" + __metaJson + ";meta.module=mod;reg.register(meta);" +
-          "}" +
-          "}).catch(function(e){console.error('[Y7NT renderer]'," + JSON.stringify(__url) + ",e);});";
-        void __runInMainWorld(__importSnippet);
-      } else if (typeof document === "object" && document && document.head) {
-        var __script = document.createElement("script");
-        __script.type = "module";
-        __script.src = __url;
-        document.head.appendChild(__script);
-      }
+    if (__rendererEntries.length > 0) {
+      __injectRendererBatch(0);
     }
   }
 
@@ -393,6 +495,9 @@ ${preloadEntries}
       rendererUrls: Object.freeze(__rendererUrls.slice()),
       errors: Object.freeze(__preloadErrors),
       vueHelperInstalled: Boolean(__vueHelperCode),
+      settingsUiLazy: Boolean(__settingsUiUrl),
+      perfBoost: __perfBoost,
+      skippedLightweight: __skippedLightweight,
       bootMeta: __bootMeta,
     }),
     enumerable: false,

@@ -17,10 +17,14 @@ import {
   FRAMEWORK_BUNDLE_PRELOAD_ID,
   canAssignExports,
   createDaemonBridge,
+  createPerfProfiler,
   createY7NTHost,
+  resolveProfile,
   serializeSettingsUiSource,
+  shouldActivateHost,
   type DaemonBridge,
   type DlopenBinding,
+  type PerfProfiler,
   type ProcessGuardInput,
   type ProcessGuardResult,
   type ResolvedProfile,
@@ -50,18 +54,23 @@ import {
   TESTING_SYMBOL,
   Y7NT_VERSION,
   atomicWriteFile,
+  atomicWriteFileAsync,
   chainToQQApp,
   createBootLogger,
   createRuntimeStateController,
   formatErrorDetail,
   getDefaultRequire,
   loadSiblingWorkspaceModule,
+  loadUserConfig,
   mountMilkyPlugin,
   parseNumericUin,
   readPackageVersion,
+  resolveSecurityProfile,
   type MilkyMountStatus,
   type NativeFlagSource,
   type RuntimeMetadataSnapshot,
+  type Y7NTSecurityProfile,
+  type Y7NTUserConfig,
 } from "./launcher/runtime-state";
 
 export { Y7NT_VERSION, buildLivePreloadBundleCode };
@@ -89,6 +98,8 @@ export type {
 export type {
   RuntimeMetadataSnapshot,
   TruthfulNativeFlags,
+  Y7NTSecurityProfile,
+  Y7NTUserConfig,
 } from "./launcher/runtime-state";
 
 export interface LiveLauncherOptions {
@@ -96,6 +107,7 @@ export interface LiveLauncherOptions {
   env?: Readonly<Record<string, string | undefined>>;
   profileOverride?: string;
   mode?: RuntimeMode;
+  securityProfile?: Y7NTSecurityProfile;
   resourcesPath?: string;
   qqAppEntryPath?: string;
   chainToQQ?: boolean;
@@ -119,7 +131,10 @@ export interface LiveLauncherHandle {
   readonly activated: boolean;
   readonly guard: ProcessGuardResult;
   readonly profile: ResolvedProfile;
+  readonly securityProfile?: Y7NTSecurityProfile;
   readonly bundlePath?: string;
+  readonly settingsUiPath?: string;
+  readonly preloadBundleBytes?: number;
   readonly bootLogPath?: string;
   readonly runtimePath?: string;
   readonly loadedCompatPlugins: string[];
@@ -131,6 +146,7 @@ export interface LiveLauncherHandle {
   readonly host?: Y7NTHost;
   readonly liteLoader?: Record<string, unknown>;
   readonly ipcInterceptor?: LiveIpcInterceptor;
+  readonly perfProfiler?: PerfProfiler;
   readonly ready: Promise<LiveLauncherReadyState | undefined>;
   emitLogin(uid: string, uin?: string | number): Promise<void>;
   dispose(): Promise<void>;
@@ -193,6 +209,25 @@ export function startLiveLauncher(
     },
   };
 
+  const guardPreview = shouldActivateHost(guardInput);
+  const previewMode: RuntimeMode = options.mode ?? guardPreview.mode;
+  const previewProfile = resolveProfile({ env, overrideRoot: options.profileOverride });
+  const userConfigPath = join(previewProfile.configs, "y7nt-config.json");
+  const savedUserConfig = loadUserConfig(userConfigPath, env);
+  const securityProfile = resolveSecurityProfile({
+    explicit: options.securityProfile,
+    env,
+    mode: previewMode,
+    enableMilky: options.enableMilky,
+    dlopenTarget: options.dlopenTarget,
+    saved: savedUserConfig.securityProfile,
+  });
+  const effectiveUserConfig: Y7NTUserConfig = {
+    ...savedUserConfig,
+    securityProfile,
+  };
+  const isSafeMode = securityProfile === "safe";
+
   const host = createY7NTHost({
     process: guardInput,
     env,
@@ -201,7 +236,11 @@ export function startLiveLauncher(
     installDlopenHook: false,
     autoLoadPlugins: false,
     native: nativeOptions as Y7NTHostOptions["native"],
-    runtime: { router: { host: "127.0.0.1", port: requestedPort } },
+    electron: { ipc: { auditPassThrough: false } },
+    runtime: {
+      startRouter: !isSafeMode,
+      router: { host: "127.0.0.1", port: requestedPort },
+    },
   });
 
   if (!host.activated) {
@@ -239,8 +278,14 @@ export function startLiveLauncher(
 
   logBoot(
     "INFO",
-    `Y7NT live launcher starting (v${Y7NT_VERSION}, mode=${host.mode}, profile=${host.profile.root}, pid=${process.pid})`,
+    `Y7NT live launcher starting (v${Y7NT_VERSION}, mode=${host.mode}, securityProfile=${securityProfile}, profile=${host.profile.root}, pid=${process.pid})`,
   );
+  if (isSafeMode) {
+    logBoot(
+      "INFO",
+      "Security profile: safe (zero wrapper.node hook, zero local TCP port, zero protocol touch)",
+    );
+  }
 
   const milkyStatus: MilkyMountStatus = { loaded: false, version: "1.3.0", actionsCount: 0 };
   const loadedCompatPlugins: string[] = [];
@@ -267,9 +312,20 @@ export function startLiveLauncher(
   }
 
   let bundlePath: string | undefined;
+  let settingsUiPath: string | undefined;
+  let preloadBundleBytes: number | undefined;
+  let settingsUiLazy = false;
+  let settingsUiWritePromise: Promise<void> | undefined;
   let ipcInterceptor: LiveIpcInterceptor | undefined;
   let liteLoaderGlobal: Record<string, unknown> | undefined;
   let daemonBridge: DaemonBridge | undefined;
+
+  const perfProfiler = createPerfProfiler({
+    autoThrottleSlowPlugins: effectiveUserConfig.autoThrottleSlowPlugins,
+  });
+  addCleanup(() => {
+    perfProfiler.dispose();
+  });
 
   const emitLogin = async (uid: string, uinOverride?: string | number): Promise<void> => {
     if (!uid || loginEmittedUids.has(uid)) return;
@@ -377,56 +433,58 @@ export function startLiveLauncher(
   emitLoginRef = emitLogin;
 
   try {
-    if (host.native) {
-      const offEngineInit = host.native.api.onLifecycle(
-        "onWrapperEngineInit",
-        () => {
-          logBoot("INFO", "Layer 1 attached NodeIQQNTWrapperEngine");
-          runtimeState.refresh();
-        },
-      );
-      const offSessionCreated = host.native.api.onLifecycle(
-        "onSessionCreated",
-        () => {
+    if (!isSafeMode) {
+      if (host.native) {
+        const offEngineInit = host.native.api.onLifecycle(
+          "onWrapperEngineInit",
+          () => {
+            logBoot("INFO", "Layer 1 attached NodeIQQNTWrapperEngine");
+            runtimeState.refresh();
+          },
+        );
+        const offSessionCreated = host.native.api.onLifecycle(
+          "onSessionCreated",
+          () => {
+            logBoot(
+              "INFO",
+              `Layer 1 attached NodeIQQNTWrapperSession (services=${host.native?.api.listServices().length ?? 0})`,
+            );
+            runtimeState.refresh();
+          },
+        );
+        addCleanup(() => {
+          void offEngineInit();
+          void offSessionCreated();
+        });
+      }
+
+      const dlopenDisposer = host.native!.installDlopenHook({
+        target: options.dlopenTarget ?? process,
+        onWrapperLoaded: (event) => {
+          runtimeState.markWrapperLoaded();
+          const rawExports = host.native?.relay.activeWrapper ?? event.exports;
+          const flags = [
+            describeNativePropFlags(rawExports, "NodeIQQNTWrapperEngine"),
+            describeNativePropFlags(rawExports, "NodeIQQNTWrapperSession"),
+            describeNativePropFlags(rawExports?.NodeIQQNTWrapperEngine, "get"),
+            describeNativePropFlags(
+              rawExports?.NodeIQQNTWrapperSession,
+              "getNTWrapperSession",
+            ),
+          ].join(", ");
           logBoot(
             "INFO",
-            `Layer 1 attached NodeIQQNTWrapperSession (services=${host.native?.api.listServices().length ?? 0})`,
+            `Layer 1 captured wrapper.node via dlopen (${event.filename}, canAssignExports=${canAssignExports(event.module)}, ${flags})`,
           );
-          runtimeState.refresh();
         },
-      );
+        onError: (err, file) => {
+          logBoot("ERROR", `Layer 1 dlopen listener error (${file}): ${formatErrorDetail(err)}`);
+        },
+      });
       addCleanup(() => {
-        void offEngineInit();
-        void offSessionCreated();
+        void dlopenDisposer();
       });
     }
-
-    const dlopenDisposer = host.native!.installDlopenHook({
-      target: options.dlopenTarget ?? process,
-      onWrapperLoaded: (event) => {
-        runtimeState.markWrapperLoaded();
-        const rawExports = host.native?.relay.activeWrapper ?? event.exports;
-        const flags = [
-          describeNativePropFlags(rawExports, "NodeIQQNTWrapperEngine"),
-          describeNativePropFlags(rawExports, "NodeIQQNTWrapperSession"),
-          describeNativePropFlags(rawExports?.NodeIQQNTWrapperEngine, "get"),
-          describeNativePropFlags(
-            rawExports?.NodeIQQNTWrapperSession,
-            "getNTWrapperSession",
-          ),
-        ].join(", ");
-        logBoot(
-          "INFO",
-          `Layer 1 captured wrapper.node via dlopen (${event.filename}, canAssignExports=${canAssignExports(event.module)}, ${flags})`,
-        );
-      },
-      onError: (err, file) => {
-        logBoot("ERROR", `Layer 1 dlopen listener error (${file}): ${formatErrorDetail(err)}`);
-      },
-    });
-    addCleanup(() => {
-      void dlopenDisposer();
-    });
 
     let compatMod: CompatModuleExports | undefined;
     try {
@@ -470,9 +528,18 @@ export function startLiveLauncher(
     }
 
     if (host.electron) {
-      ipcInterceptor = createLiveIpcInterceptor(host.electron.ipc, (err, ctx) => {
-        logBoot("ERROR", `IpcInterceptor error (${ctx}): ${err instanceof Error ? err.message : String(err)}`);
-      });
+      ipcInterceptor = createLiveIpcInterceptor(
+        host.electron.ipc,
+        (err, ctx) => {
+          logBoot("ERROR", `IpcInterceptor error (${ctx}): ${err instanceof Error ? err.message : String(err)}`);
+        },
+        {
+          onCallbackTiming: (pluginId, durationMs, channel) => {
+            perfProfiler.recordPluginTiming(pluginId, durationMs, channel);
+          },
+          shouldSkipPlugin: (pluginId) => perfProfiler.shouldSkipPlugin(pluginId),
+        },
+      );
       const prevIpcInterceptor = (globalThis as Record<string, unknown>).IpcInterceptor;
       (globalThis as Record<string, unknown>).IpcInterceptor = ipcInterceptor;
       addCleanup(() => {
@@ -482,36 +549,48 @@ export function startLiveLauncher(
         else g.IpcInterceptor = prevIpcInterceptor;
       });
 
-      const observeOpts = {
-        direction: "down" as const,
-        pluginId: "y7nt-host",
-        snapshotMode: "shallow" as const,
-      };
-      const offSessionInit = host.electron.ipc.observe(
-        "*",
-        (packet) => {
-          if (!packet.channel.startsWith("RM_IPCFROM_")) return;
-          if (extractCmdName(packet.args) !== "nodeIKernelSessionListener/onSessionInitComplete") return;
-          for (const arg of packet.args) {
-            if (!arg || typeof arg !== "object") continue;
-            const payload = (arg as { payload?: { uid?: unknown; uin?: unknown } }).payload;
-            if (payload && typeof payload.uid === "string" && payload.uid.length > 0) {
-              void emitLogin(payload.uid, parseNumericUin(payload.uin) || undefined);
-              break;
+      if (!isSafeMode) {
+        const observeOpts = {
+          direction: "down" as const,
+          pluginId: "y7nt-host",
+          snapshotMode: "shallow" as const,
+        };
+        const offSessionInit = host.electron.ipc.observe(
+          "*",
+          (packet) => {
+            if (!packet.channel.startsWith("RM_IPCFROM_")) return;
+            if (extractCmdName(packet.args) !== "nodeIKernelSessionListener/onSessionInitComplete") return;
+            for (const arg of packet.args) {
+              if (!arg || typeof arg !== "object") continue;
+              const payload = (arg as { payload?: { uid?: unknown; uin?: unknown } }).payload;
+              if (payload && typeof payload.uid === "string" && payload.uid.length > 0) {
+                void emitLogin(payload.uid, parseNumericUin(payload.uin) || undefined);
+                break;
+              }
             }
-          }
-        },
-        observeOpts as Parameters<typeof host.electron.ipc.observe>[2],
-      );
-      addCleanup(() => {
-        void offSessionInit();
-      });
+          },
+          observeOpts as Parameters<typeof host.electron.ipc.observe>[2],
+        );
+        addCleanup(() => {
+          void offSessionInit();
+        });
+      }
     }
 
     const compatBridge = installCompatLoaderBridge({
       profile: host.profile,
       bootLogPath,
       llConfigPath: compat.llConfigPath,
+      userConfigPath,
+      initialUserConfig: effectiveUserConfig,
+      onUserConfigUpdated: (nextCfg) => {
+        perfProfiler.setAutoThrottle(nextCfg.autoThrottleSlowPlugins);
+      },
+      getPerfSnapshot: () =>
+        perfProfiler.getSnapshot({
+          preloadBundleBytes,
+          settingsUiLazy,
+        }),
       discoveryPlugins: compat.discovery.plugins,
       liteLoaderData: compat.liteLoaderData,
       mode: host.mode,
@@ -526,16 +605,35 @@ export function startLiveLauncher(
     });
     liteLoaderGlobal = compatBridge.liteLoaderGlobal;
 
+    let virtualAssets: Map<string, { body: string; contentType: string }> | undefined;
     if (host.electron) {
+      const settingsUiSource = serializeSettingsUiSource();
+      settingsUiPath = join(host.profile.root, ".cache", "y7nt-settings-ui.js");
+      settingsUiWritePromise = atomicWriteFileAsync(settingsUiPath, settingsUiSource).catch((err) => {
+        logBoot("WARN", `Failed to write lazy settings UI cache: ${formatErrorDetail(err)}`);
+      });
+      virtualAssets = new Map([
+        [
+          "internal/settings-ui.js",
+          {
+            body: settingsUiSource,
+            contentType: "application/javascript; charset=utf-8",
+          },
+        ],
+      ]);
+
       const bundleCode = buildLivePreloadBundleCode({
         liteLoaderData: compat.liteLoaderData,
         mode: host.mode,
         y7ntVersion: Y7NT_VERSION,
         plugins: compat.bundlePluginEntries,
         installVueHelper: compat.installVueHelper,
-        settingsUiSource: serializeSettingsUiSource(),
+        settingsUiUrl: "y7nt://internal/settings-ui.js",
+        perfBoost: effectiveUserConfig.perfBoost,
       });
       bundlePath = join(host.profile.root, ".cache", "y7nt-preload-bundle.js");
+      preloadBundleBytes = Buffer.byteLength(bundleCode, "utf8");
+      settingsUiLazy = true;
       atomicWriteFile(bundlePath, bundleCode);
       host.electron.preloads.register({
         id: FRAMEWORK_BUNDLE_PRELOAD_ID,
@@ -545,7 +643,7 @@ export function startLiveLauncher(
       });
       logBoot(
         "INFO",
-        `Wrote inline preload bundle (${bundlePath}, plugins=${compat.bundlePluginEntries.length}, vueHelper=${compat.installVueHelper})`,
+        `Wrote lazy preload bundle (${bundlePath}, bytes=${preloadBundleBytes}, plugins=${compat.bundlePluginEntries.length}, vueHelper=${compat.installVueHelper}, perfBoost=${effectiveUserConfig.perfBoost})`,
       );
     }
 
@@ -562,6 +660,10 @@ export function startLiveLauncher(
           host.profile.cache,
           ...(options.extraLocalRoots ?? []),
         ],
+        virtualAssets,
+        perfBoost: effectiveUserConfig.perfBoost,
+        rendererCssBoost: effectiveUserConfig.rendererCssBoost,
+        perfProfiler,
         createLocalHandler: compatMod?.createLocalProtocolHandler,
         compatHooks,
         ipcInterceptor,
@@ -586,16 +688,19 @@ export function startLiveLauncher(
   let disposed = false;
   const ready: Promise<LiveLauncherReadyState | undefined> = (async () => {
     try {
+      if (settingsUiWritePromise) {
+        await settingsUiWritePromise;
+      }
       if (disposed) return undefined;
       const startResult = await host.start();
       if (disposed) {
         await host.dispose();
         return undefined;
       }
-      currentRouterToken = startResult.router?.token;
+      currentRouterToken = startResult.router?.token || undefined;
 
       let daemonModeActive = false;
-      if (env.Y7NT_DAEMON === "1") {
+      if (!isSafeMode && env.Y7NT_DAEMON === "1") {
         const bridge = createDaemonBridge({
           profileRoot: host.profile.root,
           mode: host.mode,
@@ -621,7 +726,7 @@ export function startLiveLauncher(
       }
 
       const milkyLoaded =
-        !daemonModeActive && options.enableMilky !== false && host.runtime
+        !isSafeMode && !daemonModeActive && options.enableMilky !== false && host.runtime
           ? await mountMilkyPlugin({
               runtime: host.runtime,
               router: startResult.router,
@@ -635,6 +740,9 @@ export function startLiveLauncher(
         pid: process.pid,
         startedAt,
         mode: host.mode,
+        securityProfile,
+        preloadBundleBytes,
+        settingsUiLazy,
         profile: host.profile.root,
         router: {
           url: startResult.router?.url ?? "",
@@ -646,7 +754,7 @@ export function startLiveLauncher(
       });
       logBoot(
         "INFO",
-        `Y7NT router ready at ${runtimeSnapshot.router.url} (port=${runtimeSnapshot.router.port}, compat=${loadedCompatPlugins.length}, skipped=${skippedPlugins.length}, wrapperLoaded=${runtimeSnapshot.wrapperLoaded}, engineAttached=${runtimeSnapshot.engineAttached}, sessionAttached=${runtimeSnapshot.sessionAttached}, wrapperHooked=${runtimeSnapshot.wrapperHooked})`,
+        `Y7NT ready (securityProfile=${securityProfile}, routerPort=${runtimeSnapshot.router.port}, compat=${loadedCompatPlugins.length}, skipped=${skippedPlugins.length}, wrapperLoaded=${runtimeSnapshot.wrapperLoaded}, engineAttached=${runtimeSnapshot.engineAttached}, sessionAttached=${runtimeSnapshot.sessionAttached}, wrapperHooked=${runtimeSnapshot.wrapperHooked})`,
       );
 
       return { router: startResult.router, milkyLoaded, runtimePath, runtime: runtimeSnapshot };
@@ -660,7 +768,10 @@ export function startLiveLauncher(
     activated: true,
     guard: host.guard,
     profile: host.profile,
+    securityProfile,
     bundlePath,
+    settingsUiPath,
+    preloadBundleBytes,
     bootLogPath,
     runtimePath,
     loadedCompatPlugins,
@@ -672,6 +783,7 @@ export function startLiveLauncher(
     host,
     liteLoader: liteLoaderGlobal,
     ipcInterceptor,
+    perfProfiler,
     ready,
     emitLogin,
     async dispose() {
@@ -689,6 +801,7 @@ export function startLiveLauncher(
       await host.dispose();
       delete (globalThis as Record<symbol, unknown>)[AUTO_BOOT_SYMBOL];
       logBoot("INFO", "Y7NT live launcher disposed cleanly");
+      logBoot.dispose?.();
     },
   };
 }

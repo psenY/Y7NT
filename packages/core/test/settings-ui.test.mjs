@@ -1,15 +1,29 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createRequire } from "node:module";
+import { pathToFileURL } from "node:url";
 import vm from "node:vm";
 
 const require = createRequire(import.meta.url);
 const electronEntryPath = process.env.Y7NT_ELECTRON_MODULE || "../dist/electron/index.cjs";
+const launcherEntryPath = process.env.Y7NT_LAUNCHER_BUNDLE || "../dist/launcher.cjs";
+const compatBundlePath =
+  process.env.Y7NT_COMPAT_BUNDLE ||
+  new URL("../../compat-liteloader-v4/dist/index.mjs", import.meta.url).href;
 const {
   Y7NT_UI_VERSION,
   SETTING_ELEMENT_TAGS,
   serializeSettingsUiSource,
+  createSafeAssetHandler,
+  resolveSafeAssetPath,
 } = require(electronEntryPath);
+const { buildLivePreloadBundleCode } = require(launcherEntryPath);
+const compat = await import(
+  compatBundlePath.startsWith("file:") ? compatBundlePath : pathToFileURL(compatBundlePath).href
+);
 
 function createMockDomEnv({ hash = "", pathname = "/index.html", bootMeta = undefined } = {}) {
   const registry = new Map();
@@ -729,7 +743,8 @@ describe("settings-ui/injector-and-hooks", () => {
       assert.deepEqual(env.clipboardWrites, ["SECRET_MOCK_TOKEN_123"]);
 
       // Toggle lite-tools switch -> persists + shows restart banner
-      const switches = y7ntView.querySelectorAll("setting-switch");
+      const pluginSection = y7ntView.querySelector('setting-section[data-title="插件管理"]');
+      const switches = pluginSection.querySelectorAll("setting-switch");
       assert.ok(switches.length >= 3, "must render switch for all plugins (enabled + disabled)");
       switches[1].click(); // lite-tools
       await new Promise((r) => setImmediate(r));
@@ -775,8 +790,8 @@ describe("settings-ui/injector-and-hooks", () => {
     });
   }
 
-  it("uses Y7NT_UI_VERSION = 0.5.1 and reads dynamic bootMeta.version", async () => {
-    assert.equal(Y7NT_UI_VERSION, "0.5.1");
+  it("uses Y7NT_UI_VERSION = 0.6.0 and reads dynamic bootMeta.version", async () => {
+    assert.equal(Y7NT_UI_VERSION, "0.6.0");
 
     const env = createMockDomEnv({
       hash: "",
@@ -847,17 +862,162 @@ describe("settings-ui/injector-and-hooks", () => {
     assert.equal(envFalse.sandbox[Symbol.for("y7nt.vue.proxy.hooked")], undefined);
   });
 
-  it("dispatches onVueComponentMount/Unmount via Proxy hook when installVueHelper === true, guards null.parentElement, and splices el.__VUE__", () => {
+  it("renders green 安全模式 · 零内核触碰 badge in safe mode (no wrapper: 未挂钩) and 内核/Bot 模式 + wrapper badge in bot mode", async () => {
+    const safeEnv = createMockDomEnv({ hash: "", pathname: "/setting/settings/common" });
+    safeEnv.sandbox.y7nt.settings.getState = async () => ({
+      y7ntVersion: Y7NT_UI_VERSION,
+      mode: "gui",
+      securityProfile: "safe",
+      versions: { electron: "40.2.0", chrome: "144.0.0", node: "24.0.0" },
+      profile: "C:\\mock\\profile",
+      wrapperHooked: false,
+      milkyLoaded: false,
+      plugins: [],
+    });
+    vm.runInNewContext(serializeSettingsUiSource(), safeEnv.sandbox);
+    const safeDom = safeEnv.buildSettingsDom();
+    safeEnv.sandbox.__y7ntRendererRegistry.mountSettingsNow();
+    await new Promise((r) => setImmediate(r));
+    safeDom.settingTab.querySelector('.y7nt-nav-bar .nav-item[data-slug="y7nt"]').click();
+    const safeView = safeDom.mainContent.querySelector(".y7nt-setting-view");
+    assert.equal(safeView.textContent.includes("安全模式 · 零内核触碰"), true);
+    assert.equal(safeView.textContent.includes("wrapper: 未挂钩"), false);
+    assert.ok(safeView.querySelector(".y7nt-badge-ok.y7nt-badge-shield"));
+
+    const botEnv = createMockDomEnv({ hash: "", pathname: "/setting/settings/common" });
+    botEnv.sandbox.y7nt.settings.getState = async () => ({
+      y7ntVersion: Y7NT_UI_VERSION,
+      mode: "gui",
+      securityProfile: "bot",
+      versions: { electron: "40.2.0", chrome: "144.0.0", node: "24.0.0" },
+      profile: "C:\\mock\\profile",
+      wrapperHooked: false,
+      milkyLoaded: true,
+      milkyVersion: "1.3.0",
+      milkyActionsCount: 42,
+      plugins: [],
+    });
+    vm.runInNewContext(serializeSettingsUiSource(), botEnv.sandbox);
+    const botDom = botEnv.buildSettingsDom();
+    botEnv.sandbox.__y7ntRendererRegistry.mountSettingsNow();
+    await new Promise((r) => setImmediate(r));
+    botDom.settingTab.querySelector('.y7nt-nav-bar .nav-item[data-slug="y7nt"]').click();
+    const botView = botDom.mainContent.querySelector(".y7nt-setting-view");
+    assert.equal(botView.textContent.includes("内核/Bot 模式"), true);
+    assert.equal(botView.textContent.includes("wrapper: 未挂钩"), true);
+  });
+
+  it("renders 性能与安全策略 toggles calling updateConfig and 实时性能监控 card with graceful empty state", async () => {
+    const configPatches = [];
+    const env = createMockDomEnv({
+      hash: "",
+      pathname: "/setting/settings/common",
+      bootMeta: { version: Y7NT_UI_VERSION, installVueHelper: false, settingsUiLazy: true },
+    });
+    env.sandbox.y7nt.settings.updateConfig = async (patch) => {
+      configPatches.push(patch);
+      return { ok: true, restartRequired: true };
+    };
+    env.sandbox.y7nt.settings.getState = async () => ({
+      y7ntVersion: Y7NT_UI_VERSION,
+      mode: "gui",
+      securityProfile: "safe",
+      perfBoost: true,
+      autoThrottleSlowPlugins: true,
+      rendererCssBoost: false,
+      versions: { electron: "40.2.0", chrome: "144.0.0", node: "24.0.0" },
+      profile: "C:\\mock\\profile",
+      wrapperHooked: false,
+      plugins: [],
+      perf: {
+        eventLoopLag: { p50: 1.2, p95: 4.5, max: 18.9 },
+        preloadBundleBytes: 9216,
+        settingsUiLazy: true,
+        plugins: [
+          { slug: "lite-tools", calls: 12, avgMs: 2.3, maxMs: 9.1, throttled: false },
+          { slug: "heavy-plugin", calls: 5, avgMs: 28.4, maxMs: 41.2, throttled: true },
+        ],
+      },
+    });
+    vm.runInNewContext(serializeSettingsUiSource(), env.sandbox);
+    const dom = env.buildSettingsDom();
+    env.sandbox.__y7ntRendererRegistry.mountSettingsNow();
+    await new Promise((r) => setImmediate(r));
+    dom.settingTab.querySelector('.y7nt-nav-bar .nav-item[data-slug="y7nt"]').click();
+    const view = dom.mainContent.querySelector(".y7nt-setting-view");
+
+    // Verify policy card sections and labels
+    assert.ok(view.querySelector('setting-section[data-title="性能与安全策略"]'));
+    assert.ok(view.querySelector('setting-section[data-title="实时性能监控"]'));
+    assert.equal(view.textContent.includes("1.2 / 4.5 / 18.9 ms"), true);
+    assert.equal(view.textContent.includes("9.0 KB"), true);
+    assert.equal(view.textContent.includes("lite-tools"), true);
+    assert.equal(view.textContent.includes("heavy-plugin"), true);
+    assert.equal(view.textContent.includes("已熔断"), true);
+
+    // Toggle all 4 switches and verify updateConfig patches
+    const safeSw = view.querySelector('setting-switch[data-config-key="securityProfile"]');
+    const perfSw = view.querySelector('setting-switch[data-config-key="perfBoost"]');
+    const throttleSw = view.querySelector('setting-switch[data-config-key="autoThrottleSlowPlugins"]');
+    const cssSw = view.querySelector('setting-switch[data-config-key="rendererCssBoost"]');
+    assert.ok(safeSw && perfSw && throttleSw && cssSw);
+    safeSw.click();
+    perfSw.click();
+    throttleSw.click();
+    cssSw.click();
+    await new Promise((r) => setImmediate(r));
+    assert.deepEqual(
+      configPatches.map((p) => ({ ...p })),
+      [
+        { securityProfile: "bot" },
+        { perfBoost: false },
+        { autoThrottleSlowPlugins: false },
+        { rendererCssBoost: true },
+      ],
+    );
+
+    // Empty perf state gracefully shows 暂无采样数据
+    const emptyEnv = createMockDomEnv({ hash: "", pathname: "/setting/settings/common" });
+    emptyEnv.sandbox.y7nt.settings.getState = async () => ({
+      y7ntVersion: Y7NT_UI_VERSION,
+      securityProfile: "safe",
+      versions: { electron: "40.2.0", chrome: "144.0.0", node: "24.0.0" },
+      profile: "C:\\mock\\profile",
+      plugins: [],
+    });
+    vm.runInNewContext(serializeSettingsUiSource(), emptyEnv.sandbox);
+    const emptyDom = emptyEnv.buildSettingsDom();
+    emptyEnv.sandbox.__y7ntRendererRegistry.mountSettingsNow();
+    await new Promise((r) => setImmediate(r));
+    emptyDom.settingTab.querySelector('.y7nt-nav-bar .nav-item[data-slug="y7nt"]').click();
+    const emptyView = emptyDom.mainContent.querySelector(".y7nt-setting-view");
+    assert.equal(emptyView.textContent.includes("暂无采样数据"), true);
+  });
+
+  it("lazily installs Proxy hook ONLY when a plugin registers a vueMount or vueUnmount listener (and skips #/setting & lightweight windows)", () => {
     const env = createMockDomEnv({
       hash: "",
       pathname: "/main",
-      bootMeta: { version: "0.2.0", installVueHelper: true },
+      bootMeta: { version: Y7NT_UI_VERSION, installVueHelper: true },
     });
     const origProxy = env.sandbox.Proxy;
     vm.runInNewContext(serializeSettingsUiSource(), env.sandbox);
-    assert.notEqual(env.sandbox.Proxy, origProxy);
-    assert.equal(env.sandbox[Symbol.for("y7nt.vue.proxy.hooked")], true);
+    // MUST stay unhooked until a plugin actually registers a Vue listener
+    assert.equal(env.sandbox.Proxy, origProxy);
+    assert.equal(env.sandbox[Symbol.for("y7nt.vue.proxy.hooked")], undefined);
 
+    // Registering a plugin WITHOUT Vue hooks must NOT install Proxy hook
+    env.sandbox.__y7ntRendererRegistry.register({
+      slug: "no-vue-plugin",
+      name: "No Vue",
+      thumb: "",
+      pluginPath: "",
+      module: { onSettingWindowCreated() {} },
+    });
+    assert.equal(env.sandbox.Proxy, origProxy);
+    assert.equal(env.sandbox[Symbol.for("y7nt.vue.proxy.hooked")], undefined);
+
+    // Now register a plugin WITH onVueComponentMount/Unmount -> hook installs lazily
     const mounted = [];
     const unmounted = [];
     env.sandbox.__y7ntRendererRegistry.register({
@@ -870,6 +1030,8 @@ describe("settings-ui/injector-and-hooks", () => {
         onVueComponentUnmount: (c) => unmounted.push(c.uid),
       },
     });
+    assert.notEqual(env.sandbox.Proxy, origProxy);
+    assert.equal(env.sandbox[Symbol.for("y7nt.vue.proxy.hooked")], true);
 
     // Normal component mount & unmount splices from el.__VUE__
     const hostEl = env.document.createElement("div");
@@ -888,5 +1050,274 @@ describe("settings-ui/injector-and-hooks", () => {
     const orphanComp = { uid: 8, vnode: { el: orphanNode }, isUnmounted: false };
     assert.doesNotThrow(() => new env.sandbox.Proxy({ _: orphanComp }, {}));
     orphanComp.isUnmounted = true;
+
+    // On #/setting route, Proxy hook must NEVER install even with a Vue listener
+    const settingEnv = createMockDomEnv({
+      hash: "#/setting",
+      pathname: "/index.html",
+      bootMeta: { version: Y7NT_UI_VERSION, installVueHelper: true },
+    });
+    const settingOrigProxy = settingEnv.sandbox.Proxy;
+    vm.runInNewContext(serializeSettingsUiSource(), settingEnv.sandbox);
+    settingEnv.sandbox.__y7ntRendererRegistry.onVueComponentMount(() => {});
+    assert.equal(settingEnv.sandbox.Proxy, settingOrigProxy);
+
+    // On lightweight transient windows (#/tray, #/tooltip), Proxy hook must NEVER install
+    const trayEnv = createMockDomEnv({
+      hash: "#/tray",
+      pathname: "/index.html",
+      bootMeta: { version: Y7NT_UI_VERSION, installVueHelper: true },
+    });
+    const trayOrigProxy = trayEnv.sandbox.Proxy;
+    vm.runInNewContext(serializeSettingsUiSource(), trayEnv.sandbox);
+    trayEnv.sandbox.__y7ntRendererRegistry.onVueComponentUnmount(() => {});
+    assert.equal(trayEnv.sandbox.Proxy, trayOrigProxy);
+  });
+});
+
+describe("preload-bundle/lazy-settings-and-perf-boost", () => {
+  const baseLiteLoaderData = {
+    versions: { qqnt: "9.9.33", electron: "40.2.0", y7nt: Y7NT_UI_VERSION },
+    os: { platform: "win32" },
+    package: {
+      liteloader: { name: "LiteLoaderQQNT", version: "1.0.0" },
+      qqnt: { version: "9.9.33" },
+    },
+    path: { root: "C:\\y7nt", profile: "C:\\profile", data: "C:\\profile\\data", plugins: "C:\\profile\\plugins" },
+    plugins: {},
+  };
+
+  it("emits a tiny (< 15 KB) bundle with NO inlined settings-ui CSS/HTML when settingsUiUrl is provided", () => {
+    const bundle = buildLivePreloadBundleCode({
+      liteLoaderData: baseLiteLoaderData,
+      mode: "gui",
+      y7ntVersion: Y7NT_UI_VERSION,
+      plugins: [],
+      installVueHelper: false,
+      settingsUiUrl: "y7nt://internal/settings-ui.js",
+      perfBoost: true,
+    });
+    const byteSize = Buffer.byteLength(bundle, "utf8");
+    assert.ok(byteSize < 15 * 1024, `Expected lazy preload bundle < 15 KB, got ${byteSize} bytes`);
+    assert.equal(bundle.includes("y7nt-settings-style"), false, "must NOT inline settings-ui CSS");
+    assert.equal(bundle.includes("Y7NT 插件管理与状态"), false, "must NOT inline settings-ui HTML");
+    assert.equal(/XMLHttpRequest/i.test(bundle), false);
+    assert.equal(/\.sendSync\s*\(/.test(bundle), false);
+    assert.equal(/\bsetInterval\s*\(/.test(bundle), false);
+  });
+
+  it("lazy-loads settingsUiUrl only on settings route/hashchange, skips lightweight windows, micro-batches plugins by 4, and exposes updateConfig + getMetrics", async () => {
+    const plugins = Array.from({ length: 6 }, (_, i) => ({
+      slug: `plugin-${i + 1}`,
+      rendererUrl: `local:///plugins/plugin-${i + 1}.js`,
+    }));
+    const bundle = buildLivePreloadBundleCode({
+      liteLoaderData: baseLiteLoaderData,
+      mode: "gui",
+      y7ntVersion: Y7NT_UI_VERSION,
+      plugins,
+      installVueHelper: false,
+      settingsUiUrl: "y7nt://internal/settings-ui.js",
+      perfBoost: true,
+    });
+
+    function runBundleInWindow({ hash, pathname }) {
+      const injected = [];
+      const idleQueue = [];
+      const listeners = new Map();
+      const exposed = {};
+      const invoked = [];
+      const sandbox = {
+        console,
+        Symbol,
+        Object,
+        Array,
+        Set,
+        Map,
+        Promise,
+        Error,
+        JSON,
+        setTimeout: (fn) => { idleQueue.push(fn); return idleQueue.length; },
+        requestIdleCallback: (fn) => { idleQueue.push(fn); return idleQueue.length; },
+        location: { hash, pathname },
+        addEventListener: (type, fn) => {
+          if (!listeners.has(type)) listeners.set(type, []);
+          listeners.get(type).push(fn);
+        },
+        removeEventListener: (type, fn) => {
+          const list = listeners.get(type);
+          if (list) listeners.set(type, list.filter((f) => f !== fn));
+        },
+        require: (id) => {
+          if (id === "electron") {
+            return {
+              contextBridge: { exposeInMainWorld: (k, v) => { exposed[k] = v; } },
+              ipcRenderer: {
+                invoke: async (ch, ...args) => {
+                  invoked.push({ ch, args });
+                  return { ok: true };
+                },
+              },
+            };
+          }
+          throw new Error(`Unexpected require: ${id}`);
+        },
+        document: {
+          readyState: "complete",
+          head: { appendChild: (el) => injected.push(el) },
+          createElement: (tag) => ({ tag }),
+          addEventListener() {},
+        },
+      };
+      sandbox.globalThis = sandbox;
+      sandbox.window = sandbox;
+      vm.runInNewContext(bundle, sandbox);
+      return {
+        sandbox,
+        injected,
+        idleQueue,
+        exposed,
+        invoked,
+        navigate(nextHash) {
+          sandbox.location.hash = nextHash;
+          for (const fn of [...(listeners.get("hashchange") || [])]) fn({});
+        },
+      };
+    }
+
+    // 1. On #/main: does NOT load settings-ui yet; batches first 4 plugins, schedules remaining 2
+    const mainWin = runBundleInWindow({ hash: "#/main", pathname: "/index.html" });
+    assert.equal(
+      mainWin.injected.some((el) => el.src === "y7nt://internal/settings-ui.js"),
+      false,
+    );
+    assert.equal(
+      mainWin.injected.filter((el) => el.type === "module" && el.src.startsWith("local:///")).length,
+      4,
+    );
+    assert.equal(mainWin.idleQueue.length, 1);
+    mainWin.idleQueue.shift()();
+    assert.equal(
+      mainWin.injected.filter((el) => el.type === "module" && el.src.startsWith("local:///")).length,
+      6,
+    );
+
+    // Navigating to #/setting triggers lazy load once
+    mainWin.navigate("#/setting");
+    mainWin.navigate("#/setting/common");
+    assert.equal(
+      mainWin.injected.filter((el) => el.src === "y7nt://internal/settings-ui.js").length,
+      1,
+    );
+
+    // Exposed IPC helpers
+    await mainWin.exposed.y7nt.settings.updateConfig({ perfBoost: false });
+    await mainWin.exposed.y7nt.perf.getMetrics();
+    assert.deepEqual(mainWin.invoked, [
+      { ch: "y7nt:settings:updateConfig", args: [{ perfBoost: false }] },
+      { ch: "y7nt:settings:getPerfMetrics", args: [] },
+    ]);
+
+    // 2. On #/tray lightweight transient window: skips both settings-ui and renderer plugin imports
+    const trayWin = runBundleInWindow({ hash: "#/tray", pathname: "/index.html" });
+    assert.equal(trayWin.sandbox[Symbol.for("y7nt.preload.report")].skippedLightweight, true);
+    assert.equal(trayWin.injected.filter((el) => el.type === "module").length, 0);
+  });
+});
+
+describe("safe-asset-and-local-protocol/virtual-and-lru", () => {
+  it("serves in-memory virtualAssets, caches realpath lookups via bounded LRU, streams large files, and blocks traversal/symlinks", async () => {
+    const root = mkdtempSync(join(tmpdir(), "y7nt-safe-asset-"));
+    const outside = mkdtempSync(join(tmpdir(), "y7nt-safe-outside-"));
+    try {
+      compat.clearLocalProtocolCache();
+
+      const assetFile = join(root, "hello.js");
+      writeFileSync(assetFile, "export const ok = true;", "utf8");
+      const ephemeralFile = join(root, "ephemeral.js");
+      writeFileSync(ephemeralFile, "export const tmp = 1;", "utf8");
+      const largeFile = join(root, "big.bin");
+      const largeContent = Buffer.alloc(300 * 1024, 0x61);
+      writeFileSync(largeFile, largeContent);
+      const secretFile = join(outside, "secret.txt");
+      writeFileSync(secretFile, "top-secret", "utf8");
+
+      const virtualAssets = new Map([
+        ["internal/settings-ui.js", { body: "export const ui = '0.6.0';", contentType: "text/javascript; charset=utf-8" }],
+      ]);
+
+      const safeHandler = createSafeAssetHandler({
+        allowedRoots: [root],
+        virtualAssets,
+      });
+
+      // Virtual asset served from memory without disk read
+      const virtRes = await safeHandler({ url: "y7nt://internal/settings-ui.js" });
+      assert.equal(virtRes.status, 200);
+      assert.equal(await virtRes.text(), "export const ui = '0.6.0';");
+      assert.match(virtRes.headers.get("content-type") ?? "", /javascript/);
+
+      // Traversal rejected even when virtualAssets is configured (including raw .. before URL normalization)
+      const travRes = await safeHandler({ url: "y7nt://assets/../../etc/passwd" });
+      assert.equal(travRes.status, 403);
+
+      // LRU cache avoids repeated disk realpath syscalls and evicts cleanly on ENOENT
+      const firstEph = resolveSafeAssetPath("y7nt://assets/ephemeral.js", [root]);
+      assert.equal(firstEph.ok, true);
+      unlinkSync(ephemeralFile);
+      // Still served from LRU cache within TTL
+      const cachedEph = resolveSafeAssetPath("y7nt://assets/ephemeral.js", [root]);
+      assert.equal(cachedEph.ok, true);
+      // Async handler hits ENOENT, evicts cache entry, and returns 404
+      const ephRes = await safeHandler({ url: "y7nt://assets/ephemeral.js" });
+      assert.equal(ephRes.status, 404);
+      const afterEvict = resolveSafeAssetPath("y7nt://assets/ephemeral.js", [root], { requireExists: true });
+      assert.equal(afterEvict.ok, false);
+      assert.equal(afterEvict.status, 404);
+
+      // Large file (> 256 KB) streams cleanly
+      const bigRes = await safeHandler({ url: "y7nt://assets/big.bin" });
+      assert.equal(bigRes.status, 200);
+      assert.equal(Number(bigRes.headers.get("content-length")), largeContent.byteLength);
+      const bigBuf = Buffer.from(await bigRes.arrayBuffer());
+      assert.equal(bigBuf.byteLength, largeContent.byteLength);
+
+      // Local protocol handler virtual asset + traversal rejection + LRU cache stats
+      const localHandler = compat.createLocalProtocolHandler({
+        allowedRoots: [root],
+        virtualAssets,
+      });
+      const localVirt = await localHandler(new Request("local://internal/settings-ui.js"));
+      assert.equal(localVirt.status, 200);
+      assert.equal(await localVirt.text(), "export const ui = '0.6.0';");
+      const localTrav = await localHandler(new Request("local://internal/../../etc/passwd"));
+      assert.equal(localTrav.status, 403);
+
+      const localUrl = compat.pathToLocalProtocolUrl(assetFile);
+      assert.equal((await localHandler(new Request(localUrl))).status, 200);
+      const localStats1 = compat.getLocalProtocolCacheStats();
+      assert.equal((await localHandler(new Request(localUrl))).status, 200);
+      const localStats2 = compat.getLocalProtocolCacheStats();
+      assert.ok(localStats2.hits > localStats1.hits, "local protocol LRU cache must hit on repeat loads");
+
+      // Symlink escape rejected with 403 when OS permits symlink creation
+      const linkPath = join(root, "escape-link.txt");
+      let symlinkCreated = false;
+      try {
+        symlinkSync(secretFile, linkPath);
+        symlinkCreated = true;
+      } catch {
+        // Windows without Developer Mode may disallow file symlinks
+      }
+      if (symlinkCreated) {
+        const escapeRes = await safeHandler({ url: "y7nt://assets/escape-link.txt" });
+        assert.equal(escapeRes.status, 403);
+        const localEscape = await localHandler(new Request(compat.pathToLocalProtocolUrl(linkPath)));
+        assert.equal(localEscape.status, 403);
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+      rmSync(outside, { recursive: true, force: true });
+    }
   });
 });

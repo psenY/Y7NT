@@ -35,12 +35,18 @@ import type {
 import type { BundlePluginEntry } from "./preload-bundle";
 import {
   atomicWriteFile,
+  atomicWriteFileAsync,
+  DEFAULT_USER_CONFIG,
   formatErrorDetail,
+  loadUserConfig,
   readJsonFile,
+  saveUserConfig,
   Y7NT_VERSION,
   type BootLogger,
   type RuntimeStateController,
+  type Y7NTUserConfig,
 } from "./runtime-state";
+import type { PerfSnapshot } from "../runtime/perf-profiler";
 
 const SAFE_SLUG_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
 const SKIPPED_COMPAT_SLUGS = new Set(["ipc_interceptor", "qwqnt-ipc-interceptor"]);
@@ -102,6 +108,7 @@ export interface CompatModuleExports {
   createLocalProtocolHandler(options: {
     allowedRoots: readonly string[];
     platform?: NodeJS.Platform;
+    virtualAssets?: ReadonlyMap<string, { body: string; contentType: string }>;
   }): (req: Request) => Promise<Response>;
 }
 
@@ -505,6 +512,7 @@ export function discoverCompatPlugins(options: {
 export interface CompatLoaderBridgeOptions {
   profile: {
     root: string;
+    configs?: string;
     plugins: string;
     data: string;
     logs: string;
@@ -512,6 +520,10 @@ export interface CompatLoaderBridgeOptions {
   };
   bootLogPath: string;
   llConfigPath: string;
+  userConfigPath?: string;
+  initialUserConfig?: Y7NTUserConfig;
+  onUserConfigUpdated?: (nextConfig: Y7NTUserConfig) => void;
+  getPerfSnapshot?: () => PerfSnapshot | undefined;
   discoveryPlugins: readonly CompatPluginRecord[];
   liteLoaderData: LiteLoaderDataSnapshot;
   mode: RuntimeMode;
@@ -550,32 +562,126 @@ export function installCompatLoaderBridge(
     addCleanup,
   } = options;
 
-  const getPluginConfig = (slug: string, defaultConfig: unknown = {}) => {
-    const configPath = join(profile.data, slug, "config.json");
-    const defaults =
-      defaultConfig && typeof defaultConfig === "object"
-        ? (defaultConfig as Record<string, unknown>)
-        : {};
-    if (!existsSync(configPath)) {
-      try {
-        atomicWriteFile(configPath, JSON.stringify(defaults, null, 2));
-      } catch {
-        // Ignore config seed failure
-      }
-      return { ...defaults };
-    }
+  const userConfigPath =
+    options.userConfigPath ??
+    join(profile.configs ?? join(profile.root, "configs"), "y7nt-config.json");
+  let currentUserConfig: Y7NTUserConfig = options.initialUserConfig
+    ? { ...options.initialUserConfig }
+    : loadUserConfig(userConfigPath);
+
+  // In-memory plugin config cache with debounced async atomic writes + sync flush on exit.
+  const configCache = new Map<string, Record<string, unknown>>();
+  const dirtyConfigSlugs = new Set<string>();
+  let configFlushTimer: ReturnType<typeof setTimeout> | undefined;
+  let configFlushInFlight: Promise<void> | undefined;
+  let configFlusherDisposed = false;
+
+  const cloneConfigObj = (obj: unknown): Record<string, unknown> => {
+    if (!obj || typeof obj !== "object" || Array.isArray(obj)) return {};
     try {
-      const parsed = JSON.parse(readFileSync(configPath, "utf8"));
-      return Object.assign({}, defaults, parsed);
+      return structuredClone(obj as Record<string, unknown>);
     } catch {
-      return { ...defaults };
+      return { ...(obj as Record<string, unknown>) };
     }
+  };
+
+  const clearConfigFlushTimer = (): void => {
+    if (configFlushTimer !== undefined) {
+      clearTimeout(configFlushTimer);
+      configFlushTimer = undefined;
+    }
+  };
+
+  const flushConfigsAsync = (): void => {
+    clearConfigFlushTimer();
+    if (configFlushInFlight || dirtyConfigSlugs.size === 0) return;
+    const slugs = [...dirtyConfigSlugs];
+    dirtyConfigSlugs.clear();
+    configFlushInFlight = (async () => {
+      for (const slug of slugs) {
+        const data = configCache.get(slug);
+        if (data === undefined) continue;
+        try {
+          const configPath = join(profile.data, slug, "config.json");
+          await atomicWriteFileAsync(configPath, JSON.stringify(data, null, 2));
+        } catch {
+          // Non-fatal config persistence error
+        }
+      }
+      configFlushInFlight = undefined;
+      if (dirtyConfigSlugs.size > 0 && !configFlusherDisposed) {
+        scheduleConfigFlush();
+      }
+    })();
+  };
+
+  const scheduleConfigFlush = (): void => {
+    if (configFlushTimer !== undefined || configFlusherDisposed) return;
+    configFlushTimer = setTimeout(() => {
+      configFlushTimer = undefined;
+      flushConfigsAsync();
+    }, 50);
+    configFlushTimer.unref?.();
+  };
+
+  const flushConfigsSync = (): void => {
+    clearConfigFlushTimer();
+    if (dirtyConfigSlugs.size === 0) return;
+    const slugs = [...dirtyConfigSlugs];
+    dirtyConfigSlugs.clear();
+    for (const slug of slugs) {
+      const data = configCache.get(slug);
+      if (data === undefined) continue;
+      try {
+        const configPath = join(profile.data, slug, "config.json");
+        atomicWriteFile(configPath, JSON.stringify(data, null, 2));
+      } catch {
+        // Non-fatal config persistence error
+      }
+    }
+  };
+
+  const onConfigBeforeExit = () => flushConfigsSync();
+  const onConfigExit = () => flushConfigsSync();
+  if (typeof process.once === "function") {
+    process.once("beforeExit", onConfigBeforeExit);
+    process.once("exit", onConfigExit);
+  }
+  addCleanup(() => {
+    configFlusherDisposed = true;
+    flushConfigsSync();
+    if (typeof process.removeListener === "function") {
+      process.removeListener("beforeExit", onConfigBeforeExit);
+      process.removeListener("exit", onConfigExit);
+    }
+  });
+
+  const getPluginConfig = (slug: string, defaultConfig: unknown = {}) => {
+    const defaults = cloneConfigObj(defaultConfig);
+    if (!configCache.has(slug)) {
+      const configPath = join(profile.data, slug, "config.json");
+      if (!existsSync(configPath)) {
+        configCache.set(slug, cloneConfigObj(defaults));
+        dirtyConfigSlugs.add(slug);
+        scheduleConfigFlush();
+        return defaults;
+      }
+      try {
+        const parsed = JSON.parse(readFileSync(configPath, "utf8"));
+        configCache.set(slug, cloneConfigObj(parsed));
+      } catch {
+        configCache.set(slug, {});
+      }
+    }
+    const cached = cloneConfigObj(configCache.get(slug));
+    return Object.assign({}, defaults, cached);
   };
 
   const setPluginConfig = (slug: string, nextConfig: unknown): boolean => {
     try {
-      const configPath = join(profile.data, slug, "config.json");
-      atomicWriteFile(configPath, JSON.stringify(nextConfig ?? {}, null, 2));
+      configCache.set(slug, cloneConfigObj(nextConfig));
+      dirtyConfigSlugs.add(slug);
+      scheduleConfigFlush();
       return true;
     } catch {
       return false;
@@ -894,9 +1000,16 @@ export function installCompatLoaderBridge(
       const flags = runtimeState.getFlags();
       const snapshot = runtimeState.getSnapshot();
       const milky = getMilkyStatus();
+      const activeConfig = currentUserConfig ?? DEFAULT_USER_CONFIG;
       return {
         y7ntVersion: Y7NT_VERSION,
         mode,
+        securityProfile: activeConfig.securityProfile,
+        perfBoost: activeConfig.perfBoost,
+        autoThrottleSlowPlugins: activeConfig.autoThrottleSlowPlugins,
+        rendererCssBoost: activeConfig.rendererCssBoost,
+        config: { ...activeConfig },
+        perf: options.getPerfSnapshot?.() ?? null,
         versions: {
           y7nt: Y7NT_VERSION,
           qqnt: qqVersion,
@@ -926,6 +1039,23 @@ export function installCompatLoaderBridge(
         enablePlugins: liveEnable,
         plugins,
       };
+    });
+    addHandle("y7nt:settings:updateConfig", (_ev, patch) => {
+      try {
+        const prev = currentUserConfig;
+        const next = saveUserConfig(userConfigPath, patch);
+        currentUserConfig = next;
+        options.onUserConfigUpdated?.(next);
+        const restartRequired =
+          next.securityProfile !== prev.securityProfile ||
+          next.perfBoost !== prev.perfBoost;
+        return { ok: true, config: { ...next }, restartRequired };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    });
+    addHandle("y7nt:settings:getPerfMetrics", () => {
+      return options.getPerfSnapshot?.() ?? null;
     });
     addHandle("y7nt:settings:getRouterToken", () => getRouterToken() ?? "");
     addHandle("y7nt:settings:togglePlugin", (_ev, slug, enabled) => {

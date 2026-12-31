@@ -8,9 +8,10 @@
  * provides traversal-safe `pathToFileURL` asset resolution.
  */
 
-import { existsSync, realpathSync } from "node:fs";
-import { readFile } from "node:fs/promises";
+import { createReadStream, existsSync, realpathSync } from "node:fs";
+import { readFile, stat } from "node:fs/promises";
 import { extname, isAbsolute, resolve as resolvePath, sep } from "node:path";
+import { Readable } from "node:stream";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type {
   EffectDisposer,
@@ -355,19 +356,153 @@ function isWithinRoot(
  * directories. Handles Windows spaces, `#`, `%`, and Unicode via standard URL
  * parsing + `pathToFileURL`, and rejects `..` traversal or symlink escapes.
  */
-export function resolveSafeAssetPath(
-  requestUrl: string,
-  allowedRoots: readonly string[],
-  options?: { caseInsensitive?: boolean; requireExists?: boolean },
-): SafeAssetResolution {
-  if (!allowedRoots || allowedRoots.length === 0) {
-    return { ok: false, status: 403, reason: "No allowed root directories configured" };
-  }
-  const caseInsensitive = options?.caseInsensitive ?? process.platform === "win32";
-  const requireExists = options?.requireExists ?? false;
+export const SAFE_ASSET_REALPATH_CACHE_MAX_ENTRIES = 512;
+export const SAFE_ASSET_REALPATH_CACHE_TTL_MS = 30_000;
+const STREAM_THRESHOLD_BYTES = 256 * 1024;
 
-  // Inspect the raw path before WHATWG URL normalization can collapse leading
-  // `..` segments (e.g. `y7nt://assets/../../etc/passwd` -> `/etc/passwd`).
+interface RealpathCacheEntry {
+  realPath: string;
+  expiresAt: number;
+}
+
+export interface SafeAssetCacheStats {
+  size: number;
+  maxEntries: number;
+  ttlMs: number;
+  hits: number;
+  misses: number;
+  evictions: number;
+}
+
+export interface VirtualAssetEntry {
+  body: string;
+  contentType: string;
+}
+
+const realpathCache = new Map<string, RealpathCacheEntry>();
+let realpathCacheHits = 0;
+let realpathCacheMisses = 0;
+let realpathCacheEvictions = 0;
+
+function getCachedRealpath(
+  key: string,
+  now: number,
+  ttlMs: number,
+  maxEntries: number,
+): string | undefined {
+  const existing = realpathCache.get(key);
+  if (existing) {
+    if (existing.expiresAt > now) {
+      // Promote entry as most-recently-used.
+      realpathCache.delete(key);
+      realpathCache.set(key, existing);
+      realpathCacheHits += 1;
+      return existing.realPath;
+    }
+    realpathCache.delete(key);
+  }
+  realpathCacheMisses += 1;
+  if (!existsSync(key)) {
+    return undefined;
+  }
+  let resolved: string;
+  try {
+    resolved = realpathSync(key);
+  } catch {
+    return undefined;
+  }
+  if (realpathCache.size >= maxEntries) {
+    const oldestKey = realpathCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      realpathCache.delete(oldestKey);
+      realpathCacheEvictions += 1;
+    }
+  }
+  realpathCache.set(key, {
+    realPath: resolved,
+    expiresAt: now + ttlMs,
+  });
+  return resolved;
+}
+
+function evictRealpath(filePath: string): void {
+  realpathCache.delete(resolvePath(filePath));
+  for (const [key, entry] of realpathCache.entries()) {
+    if (entry.realPath === filePath) {
+      realpathCache.delete(key);
+    }
+  }
+}
+
+export function clearSafeAssetCache(): void {
+  realpathCache.clear();
+  realpathCacheHits = 0;
+  realpathCacheMisses = 0;
+  realpathCacheEvictions = 0;
+}
+
+export function getSafeAssetCacheStats(): SafeAssetCacheStats {
+  return {
+    size: realpathCache.size,
+    maxEntries: SAFE_ASSET_REALPATH_CACHE_MAX_ENTRIES,
+    ttlMs: SAFE_ASSET_REALPATH_CACHE_TTL_MS,
+    hits: realpathCacheHits,
+    misses: realpathCacheMisses,
+    evictions: realpathCacheEvictions,
+  };
+}
+
+function hasPathTraversal(decodedPath: string): boolean {
+  const rawSegments = decodedPath.split(/[\\/]+/).filter(Boolean);
+  let segmentDepth = 0;
+  for (const seg of rawSegments) {
+    if (seg === ".") continue;
+    if (seg === "..") {
+      segmentDepth -= 1;
+      if (segmentDepth < 0) {
+        return true;
+      }
+      continue;
+    }
+    segmentDepth += 1;
+  }
+  return false;
+}
+
+/**
+ * Looks up an in-memory virtual asset by safe lookup order:
+ *   1. Exact full URL (`requestUrl` and `parsed.href`)
+ *   2. `<host><decodedPathname>` without scheme (e.g. `internal/settings-ui.js`)
+ *   3. `/<host><decodedPathname>` with leading slash
+ *   4. `<decodedPathname>` (e.g. `/settings-ui.js`)
+ *   5. `<decodedPathname>` with leading slashes stripped
+ */
+function lookupVirtualAsset(
+  virtualAssets: ReadonlyMap<string, VirtualAssetEntry>,
+  requestUrl: string,
+  parsed: URL,
+  decodedPathname: string,
+): VirtualAssetEntry | undefined {
+  const hostAndPath = parsed.host ? `${parsed.host}${decodedPathname}` : "";
+  const candidates = [
+    requestUrl,
+    parsed.href,
+    hostAndPath,
+    hostAndPath ? `/${hostAndPath}` : "",
+    decodedPathname,
+    decodedPathname.replace(/^\/+/, ""),
+  ];
+  for (const key of candidates) {
+    if (!key) continue;
+    const hit = virtualAssets.get(key);
+    if (hit) return hit;
+  }
+  return undefined;
+}
+
+function extractAndValidateRawPath(
+  requestUrl: string,
+): { ok: true } | { ok: false; status: 400 | 403; reason: string } {
   const rawAfterScheme = requestUrl.replace(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//, "");
   const rawNoQueryHash = rawAfterScheme.split(/[?#]/)[0] ?? "";
   const rawSlashIdx = rawNoQueryHash.indexOf("/");
@@ -381,19 +516,36 @@ export function resolveSafeAssetPath(
   if (decodedRawPath.includes("\0")) {
     return { ok: false, status: 400, reason: "Null byte in URL path" };
   }
-  // Track depth across raw segments so any escape above root is rejected with 403.
-  const rawSegments = decodedRawPath.split(/[\\/]+/).filter(Boolean);
-  let segmentDepth = 0;
-  for (const seg of rawSegments) {
-    if (seg === ".") continue;
-    if (seg === "..") {
-      segmentDepth -= 1;
-      if (segmentDepth < 0) {
-        return { ok: false, status: 403, reason: "Path traversal outside allowed roots" };
-      }
-      continue;
-    }
-    segmentDepth += 1;
+  if (hasPathTraversal(decodedRawPath)) {
+    return { ok: false, status: 403, reason: "Path traversal outside allowed roots" };
+  }
+  return { ok: true };
+}
+
+export function resolveSafeAssetPath(
+  requestUrl: string,
+  allowedRoots: readonly string[],
+  options?: {
+    caseInsensitive?: boolean;
+    requireExists?: boolean;
+    cacheTtlMs?: number;
+    cacheMaxEntries?: number;
+  },
+): SafeAssetResolution {
+  if (!allowedRoots || allowedRoots.length === 0) {
+    return { ok: false, status: 403, reason: "No allowed root directories configured" };
+  }
+  const caseInsensitive = options?.caseInsensitive ?? process.platform === "win32";
+  const requireExists = options?.requireExists ?? false;
+  const ttlMs = options?.cacheTtlMs ?? SAFE_ASSET_REALPATH_CACHE_TTL_MS;
+  const maxEntries = options?.cacheMaxEntries ?? SAFE_ASSET_REALPATH_CACHE_MAX_ENTRIES;
+  const now = Date.now();
+
+  // Inspect the raw path before WHATWG URL normalization can collapse leading
+  // `..` segments (e.g. `y7nt://assets/../../etc/passwd` -> `/etc/passwd`).
+  const rawCheck = extractAndValidateRawPath(requestUrl);
+  if (!rawCheck.ok) {
+    return rawCheck;
   }
 
   let parsed: URL;
@@ -469,13 +621,10 @@ export function resolveSafeAssetPath(
       continue;
     }
 
-    if (existsSync(candidate)) {
-      let realCandidate: string;
-      let realRoot: string;
-      try {
-        realCandidate = realpathSync(candidate);
-        realRoot = realpathSync(matchingRoot);
-      } catch {
+    const realCandidate = getCachedRealpath(candidate, now, ttlMs, maxEntries);
+    if (realCandidate) {
+      const realRoot = getCachedRealpath(matchingRoot, now, ttlMs, maxEntries);
+      if (!realRoot) {
         continue;
       }
       if (!isWithinRoot(realCandidate, realRoot, caseInsensitive)) {
@@ -516,21 +665,90 @@ export function resolveSafeAssetPath(
 export interface SafeAssetHandlerOptions {
   allowedRoots: readonly string[];
   caseInsensitive?: boolean;
-  /** Optional Electron `net.fetch` override; falls back to reading bytes from disk. */
+  /** Optional Electron `net.fetch` override; falls back to async `fs/promises` read/stream. */
   fetchFileUrl?: (fileUrl: string) => Response | Promise<Response>;
+  /**
+   * Optional in-memory virtual assets served directly without disk reads.
+   * Lookup order: exact full URL -> `<host>/<pathname>` -> `/<host>/<pathname>`
+   * -> `<pathname>` -> stripped `<pathname>` (e.g. key `"internal/settings-ui.js"`
+   * or `"/internal/settings-ui.js"` matches `"y7nt://internal/settings-ui.js"`).
+   */
+  virtualAssets?: ReadonlyMap<string, VirtualAssetEntry>;
+  /** Override bounded LRU realpath cache TTL (default: 30_000 ms). */
+  cacheTtlMs?: number;
+  /** Override bounded LRU realpath cache max entries (default: 512). */
+  cacheMaxEntries?: number;
 }
 
 /**
  * Builds an Electron 40 `protocol.handle`-compatible asset handler backed by
- * `resolveSafeAssetPath` and `pathToFileURL`.
+ * `resolveSafeAssetPath`, a bounded LRU realpath cache, optional in-memory
+ * virtual assets, and non-blocking `fs/promises` / streaming reads.
  */
 export function createSafeAssetHandler(
   options: SafeAssetHandlerOptions,
 ): (request: { url: string }) => Promise<Response> {
   return async (request) => {
+    if (options.virtualAssets && options.virtualAssets.size > 0) {
+      const rawCheck = extractAndValidateRawPath(request.url);
+      if (!rawCheck.ok) {
+        return new Response(rawCheck.reason, {
+          status: rawCheck.status,
+          headers: { "content-type": "text/plain; charset=utf-8" },
+        });
+      }
+      let parsed: URL | undefined;
+      try {
+        parsed = new URL(request.url);
+      } catch {
+        return new Response(`Invalid URL: ${request.url}`, {
+          status: 400,
+          headers: { "content-type": "text/plain; charset=utf-8" },
+        });
+      }
+      let decodedPathname: string;
+      try {
+        decodedPathname = decodeURIComponent(parsed.pathname);
+      } catch {
+        return new Response("Malformed percent-encoding in URL path", {
+          status: 400,
+          headers: { "content-type": "text/plain; charset=utf-8" },
+        });
+      }
+      if (decodedPathname.includes("\0")) {
+        return new Response("Null byte in URL path", {
+          status: 400,
+          headers: { "content-type": "text/plain; charset=utf-8" },
+        });
+      }
+      if (hasPathTraversal(decodedPathname)) {
+        return new Response("Path traversal outside allowed roots", {
+          status: 403,
+          headers: { "content-type": "text/plain; charset=utf-8" },
+        });
+      }
+      const virtualAsset = lookupVirtualAsset(
+        options.virtualAssets,
+        request.url,
+        parsed,
+        decodedPathname,
+      );
+      if (virtualAsset) {
+        return new Response(virtualAsset.body, {
+          status: 200,
+          headers: {
+            "content-type": virtualAsset.contentType,
+            "content-length": String(Buffer.byteLength(virtualAsset.body, "utf8")),
+          },
+        });
+      }
+    }
+
     const resolution = resolveSafeAssetPath(request.url, options.allowedRoots, {
       caseInsensitive: options.caseInsensitive,
       requireExists: true,
+      cacheTtlMs: options.cacheTtlMs,
+      cacheMaxEntries: options.cacheMaxEntries,
     });
     if (!resolution.ok) {
       return new Response(resolution.reason, {
@@ -541,13 +759,43 @@ export function createSafeAssetHandler(
     if (options.fetchFileUrl) {
       return await options.fetchFileUrl(resolution.fileUrl);
     }
-    const bytes = await readFile(resolution.filePath);
     const mime =
       MIME_BY_EXT[extname(resolution.filePath).toLowerCase()] ??
       "application/octet-stream";
-    return new Response(bytes, {
-      status: 200,
-      headers: { "content-type": mime },
-    });
+    try {
+      const fileStat = await stat(resolution.filePath);
+      if (
+        fileStat.size > STREAM_THRESHOLD_BYTES &&
+        typeof Readable.toWeb === "function"
+      ) {
+        const nodeStream = createReadStream(resolution.filePath);
+        const webStream = Readable.toWeb(nodeStream) as unknown as BodyInit;
+        return new Response(webStream, {
+          status: 200,
+          headers: {
+            "content-type": mime,
+            "content-length": String(fileStat.size),
+          },
+        });
+      }
+      const bytes = await readFile(resolution.filePath);
+      return new Response(bytes, {
+        status: 200,
+        headers: {
+          "content-type": mime,
+          "content-length": String(bytes.byteLength),
+        },
+      });
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (code === "ENOENT" || code === "ENOTDIR") {
+        evictRealpath(resolution.filePath);
+        return new Response("Asset not found", {
+          status: 404,
+          headers: { "content-type": "text/plain; charset=utf-8" },
+        });
+      }
+      throw err;
+    }
   };
 }
