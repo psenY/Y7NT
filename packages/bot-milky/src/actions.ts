@@ -115,6 +115,53 @@ function requireSegments(params: Record<string, unknown>): MilkyMessageSegment[]
   return segs as MilkyMessageSegment[];
 }
 
+function parseSafeUin(value: unknown): number {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+}
+
+function extractWrappedList(
+  raw: unknown,
+  candidateKeys: readonly string[],
+  nestedArrayKey?: string,
+): unknown[] {
+  const flattenIfNested = (items: unknown[]): unknown[] => {
+    if (!nestedArrayKey) {
+      return items;
+    }
+    const out: unknown[] = [];
+    for (const item of items) {
+      if (
+        item &&
+        typeof item === "object" &&
+        Array.isArray((item as Record<string, unknown>)[nestedArrayKey]) &&
+        !("uin" in item) &&
+        !("user_id" in item)
+      ) {
+        out.push(...((item as Record<string, unknown>)[nestedArrayKey] as unknown[]));
+      } else {
+        out.push(item);
+      }
+    }
+    return out;
+  };
+
+  if (Array.isArray(raw)) {
+    return flattenIfNested(raw);
+  }
+  if (!raw || typeof raw !== "object") {
+    return [];
+  }
+  const rec = raw as Record<string, unknown>;
+  for (const key of candidateKeys) {
+    const val = rec[key];
+    if (Array.isArray(val)) {
+      return flattenIfNested(val);
+    }
+  }
+  return [];
+}
+
 function getProtocolPlatform(): MilkyImplInfo["qq_protocol_type"] {
   switch (process.platform) {
     case "win32":
@@ -179,8 +226,9 @@ function buildActionDefinitions(): MilkyActionDefinition[] {
       description: "Returns the currently logged-in QQ account UIN and nickname.",
       handler: (_params, ctx) => {
         const account = requireLoggedIn(ctx);
+        const uin = parseSafeUin(account.uin);
         return {
-          uin: Number(account.uin),
+          uin,
           nickname: account.nick ?? "",
         };
       },
@@ -212,8 +260,16 @@ function buildActionDefinitions(): MilkyActionDefinition[] {
         requireLoggedIn(ctx);
         const buddySvc = requireService(ctx, "Buddy");
         const noCache = Boolean(params.no_cache);
-        const raw = await callNativeMethod<unknown>(buddySvc, "getBuddyList", [noCache]);
-        const list = Array.isArray(raw) ? raw : [];
+        const method =
+          typeof buddySvc.raw.getBuddyListV2 === "function"
+            ? "getBuddyListV2"
+            : "getBuddyList";
+        const raw = await callNativeMethod<unknown>(buddySvc, method, [noCache]);
+        const list = extractWrappedList(
+          raw,
+          ["buddyList", "buddyV2List", "friends", "data", "list"],
+          "buddyList",
+        );
         return {
           friends: list.map((item) =>
             ntqqFriendToMilky((item ?? {}) as Record<string, unknown>),
@@ -298,7 +354,12 @@ function buildActionDefinitions(): MilkyActionDefinition[] {
         const raw = await callNativeMethod<unknown>(groupSvc, "getGroupList", [
           Boolean(params.no_cache),
         ]);
-        const list = Array.isArray(raw) ? raw : [];
+        const list = extractWrappedList(raw, [
+          "groupList",
+          "groups",
+          "data",
+          "list",
+        ]);
         return {
           groups: list.map((item) =>
             ntqqGroupToMilky((item ?? {}) as Record<string, unknown>),

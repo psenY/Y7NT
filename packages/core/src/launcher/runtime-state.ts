@@ -1,0 +1,382 @@
+/**
+ * Runtime state, structured boot logging, secret redaction, truthful
+ * `y7nt-runtime.json` persistence, QQNT chaining, and Milky plugin mounting.
+ */
+
+import { randomBytes } from "node:crypto";
+import {
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import type {
+  ManifestVNext,
+  PluginLifecycleHooks,
+  RuntimeMode,
+} from "@y7nt/sdk";
+
+export const Y7NT_VERSION = "0.2.0";
+export const AUTO_BOOT_SYMBOL = Symbol.for("y7nt.launcher.booted");
+export const TESTING_SYMBOL = Symbol.for("y7nt.launcher.testing");
+export const PRELOAD_GUARD_SYMBOL_KEY = "y7nt.preload.bundle.loaded";
+export const DEFAULT_QQ_MAIN_ENTRY = "./application.asar/app_launcher/index.js";
+
+export type BootLogLevel = "INFO" | "WARN" | "ERROR";
+export type BootLogger = (level: BootLogLevel, message: string) => void;
+
+export interface TruthfulNativeFlags {
+  /** True once `wrapper.node` has been observed via `process.dlopen` or attach. */
+  wrapperLoaded: boolean;
+  /** True only when `NodeIQQNTWrapperEngine` has actually been attached/captured. */
+  engineAttached: boolean;
+  /** True only when `NodeIQQNTWrapperSession` has actually been attached/captured. */
+  sessionAttached: boolean;
+  /** Backward-compatible flag strictly equal to `Boolean(sessionAttached)`. */
+  wrapperHooked: boolean;
+}
+
+export interface RuntimeMetadataSnapshot extends TruthfulNativeFlags {
+  pid: number;
+  startedAt: string;
+  mode: RuntimeMode;
+  profile: string;
+  router: {
+    url: string;
+    port: number;
+    token: string;
+  };
+  loadedCompatPlugins: string[];
+  skippedPlugins: string[];
+}
+
+export interface NativeFlagSource {
+  readonly isEngineAttached?: boolean;
+  readonly isSessionAttached?: boolean;
+  readonly api?: {
+    readonly wrapper?: unknown;
+    readonly engine?: unknown;
+    readonly session?: unknown;
+  };
+}
+
+export interface MilkyMountStatus {
+  loaded: boolean;
+  version: string;
+  actionsCount: number;
+}
+
+export function getDefaultRequire(): NodeRequire | undefined {
+  return typeof require === "function" ? require : undefined;
+}
+
+export function loadSiblingWorkspaceModule<T>(
+  pkgName: string,
+  relativeDistPath: string,
+  reqFn?: NodeRequire,
+): T {
+  const candidates: NodeRequire[] = [];
+  if (reqFn) candidates.push(reqFn);
+  const defReq = getDefaultRequire();
+  if (defReq && defReq !== reqFn) candidates.push(defReq);
+
+  let lastErr: unknown;
+  for (const r of candidates) {
+    try {
+      return r(pkgName) as T;
+    } catch (err) {
+      lastErr = err;
+    }
+    try {
+      const fallback = resolve(__dirname, relativeDistPath);
+      return r(fallback) as T;
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr ?? new Error(`Cannot load workspace module ${pkgName}`);
+}
+
+export function atomicWriteFile(filePath: string, content: string): void {
+  const dir = dirname(filePath);
+  mkdirSync(dir, { recursive: true });
+  const tmpPath = join(
+    dir,
+    `.${filePath.split(/[\\/]/).pop() ?? "file"}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`,
+  );
+  try {
+    writeFileSync(tmpPath, content, "utf8");
+    renameSync(tmpPath, filePath);
+  } catch (err) {
+    try {
+      unlinkSync(tmpPath);
+    } catch {
+      // Ignore cleanup error
+    }
+    throw err;
+  }
+}
+
+export function formatErrorDetail(err: unknown): string {
+  if (err instanceof Error) {
+    return err.stack ? err.stack : `${err.name}: ${err.message}`;
+  }
+  return String(err);
+}
+
+export function redactSecrets(text: string, secret?: string): string {
+  if (!secret || secret.length === 0) return text;
+  return text.split(secret).join("[REDACTED]");
+}
+
+export function createBootLogger(
+  logPath: string,
+  getSecret: () => string | undefined,
+): BootLogger {
+  return (level: BootLogLevel, message: string): void => {
+    try {
+      mkdirSync(dirname(logPath), { recursive: true });
+      const safe = redactSecrets(message, getSecret());
+      const line = `${new Date().toISOString()} [${level}] ${safe}\n`;
+      appendFileSync(logPath, line, "utf8");
+    } catch {
+      // Never crash host boot due to log I/O failure.
+    }
+  };
+}
+
+export function readJsonFile<T>(filePath: string, fallback: T): T {
+  try {
+    if (!existsSync(filePath)) return fallback;
+    const raw = readFileSync(filePath, "utf8");
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+export function readPackageVersion(pkgJsonPath: string, fallback: string): string {
+  const pkg = readJsonFile<{ version?: unknown }>(pkgJsonPath, {});
+  return typeof pkg.version === "string" && pkg.version.length > 0
+    ? pkg.version
+    : fallback;
+}
+
+export function parseNumericUin(value: unknown): string {
+  if (typeof value === "number") {
+    return Number.isFinite(value) && value > 0 ? String(Math.trunc(value)) : "";
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!/^\d+$/.test(trimmed)) return "";
+    const parsed = Number(trimmed);
+    return Number.isFinite(parsed) && parsed > 0 ? String(parsed) : "";
+  }
+  return "";
+}
+
+/**
+ * Computes strictly truthful native attachment flags without ever faking
+ * `wrapperHooked: true` before a real `wrapper.node` session is attached.
+ */
+export function computeTruthfulNativeFlags(
+  native: NativeFlagSource | undefined,
+  wrapperLoadedHint: boolean,
+): TruthfulNativeFlags {
+  const engineAttached = Boolean(
+    native?.isEngineAttached ?? native?.api?.engine,
+  );
+  const sessionAttached = Boolean(
+    native?.isSessionAttached ?? native?.api?.session,
+  );
+  const wrapperLoaded = Boolean(
+    wrapperLoadedHint || native?.api?.wrapper || engineAttached || sessionAttached,
+  );
+  return {
+    wrapperLoaded,
+    engineAttached,
+    sessionAttached,
+    wrapperHooked: Boolean(sessionAttached),
+  };
+}
+
+export interface RuntimeStateController {
+  readonly runtimePath: string;
+  getFlags(): TruthfulNativeFlags;
+  markWrapperLoaded(): void;
+  getSnapshot(): RuntimeMetadataSnapshot | undefined;
+  writeSnapshot(
+    partial: Omit<RuntimeMetadataSnapshot, keyof TruthfulNativeFlags>,
+  ): RuntimeMetadataSnapshot;
+  refresh(): void;
+}
+
+export function createRuntimeStateController(options: {
+  runtimePath: string;
+  getNative: () => NativeFlagSource | undefined;
+  log: BootLogger;
+}): RuntimeStateController {
+  let wrapperLoadedHint = false;
+  let lastSnapshot: RuntimeMetadataSnapshot | undefined;
+
+  const getFlags = (): TruthfulNativeFlags =>
+    computeTruthfulNativeFlags(options.getNative(), wrapperLoadedHint);
+
+  const persist = (snapshot: RuntimeMetadataSnapshot): void => {
+    lastSnapshot = snapshot;
+    atomicWriteFile(options.runtimePath, JSON.stringify(snapshot, null, 2));
+  };
+
+  return {
+    runtimePath: options.runtimePath,
+    getFlags,
+    markWrapperLoaded() {
+      wrapperLoadedHint = true;
+      if (!lastSnapshot) return;
+      const flags = getFlags();
+      try {
+        persist({ ...lastSnapshot, ...flags });
+      } catch (err) {
+        options.log(
+          "WARN",
+          `Failed to refresh runtime snapshot after wrapper load: ${formatErrorDetail(err)}`,
+        );
+      }
+    },
+    getSnapshot() {
+      return lastSnapshot;
+    },
+    writeSnapshot(partial) {
+      const flags = getFlags();
+      const snapshot: RuntimeMetadataSnapshot = {
+        ...partial,
+        ...flags,
+      };
+      persist(snapshot);
+      return snapshot;
+    },
+    refresh() {
+      if (!lastSnapshot) return;
+      const flags = getFlags();
+      if (
+        lastSnapshot.wrapperLoaded === flags.wrapperLoaded &&
+        lastSnapshot.engineAttached === flags.engineAttached &&
+        lastSnapshot.sessionAttached === flags.sessionAttached &&
+        lastSnapshot.wrapperHooked === flags.wrapperHooked
+      ) {
+        return;
+      }
+      try {
+        persist({ ...lastSnapshot, ...flags });
+      } catch (err) {
+        options.log(
+          "WARN",
+          `Failed to refresh runtime snapshot flags: ${formatErrorDetail(err)}`,
+        );
+      }
+    },
+  };
+}
+
+export function chainToQQApp(
+  qqAppEntryPath: string,
+  reqFn: NodeRequire | undefined,
+  shouldChain: boolean,
+  log?: BootLogger,
+): void {
+  if (!shouldChain) return;
+  try {
+    if (reqFn) {
+      reqFn(qqAppEntryPath);
+      log?.("INFO", `Chained to QQNT entrypoint: ${qqAppEntryPath}`);
+    }
+  } catch (err) {
+    log?.(
+      "ERROR",
+      `Failed to chain to QQNT entrypoint (${qqAppEntryPath}): ${err instanceof Error ? err.message : String(err)}`,
+    );
+    throw err;
+  } finally {
+    setImmediate(() => {
+      const g = globalThis as {
+        launcher?: { installPathPkgJson?: { main?: string } };
+      };
+      if (g.launcher?.installPathPkgJson) {
+        g.launcher.installPathPkgJson.main = DEFAULT_QQ_MAIN_ENTRY;
+      }
+    });
+  }
+}
+
+export async function mountMilkyPlugin(options: {
+  runtime: {
+    plugins: {
+      registerPlugin(manifest: ManifestVNext, hooks: PluginLifecycleHooks): void;
+      loadAll(): Promise<{ loaded: string[] }>;
+    };
+  };
+  router?: { url: string; token: string };
+  reqFn?: NodeRequire;
+  status: MilkyMountStatus;
+  logBoot: BootLogger;
+}): Promise<boolean> {
+  const { runtime, router, reqFn, status, logBoot } = options;
+  try {
+    const milkyMod = loadSiblingWorkspaceModule<
+      { default?: PluginLifecycleHooks; MILKY_PROTOCOL_VERSION?: unknown } & PluginLifecycleHooks
+    >("@y7nt/bot-milky", "../../bot-milky/dist/index.cjs", reqFn);
+    const milkyHooks: PluginLifecycleHooks = milkyMod.default ?? milkyMod;
+    runtime.plugins.registerPlugin(
+      {
+        manifestVersion: 2,
+        id: "bot-milky",
+        name: "Bot Milky",
+        version: Y7NT_VERSION,
+        engines: { y7nt: ">=0.1.0" },
+        mode: ["gui", "headless"],
+        platforms: ["win32", "linux", "darwin"],
+        entry: { main: "./index.cjs" },
+      },
+      milkyHooks,
+    );
+    const loadRes = await runtime.plugins.loadAll();
+    const milkyLoaded = loadRes.loaded.includes("bot-milky");
+    status.loaded = milkyLoaded;
+    if (typeof milkyMod.MILKY_PROTOCOL_VERSION === "string") {
+      status.version = milkyMod.MILKY_PROTOCOL_VERSION;
+    }
+    if (milkyLoaded && router?.url && router?.token) {
+      try {
+        const actionsRes = await fetch(
+          `${router.url}/api/plugins/bot-milky/actions`,
+          { headers: { Authorization: `Bearer ${router.token}` } },
+        );
+        if (actionsRes.ok) {
+          const payload = (await actionsRes.json()) as {
+            data?: { milky_version?: string; actions?: unknown[] };
+          };
+          if (typeof payload.data?.milky_version === "string") {
+            status.version = payload.data.milky_version;
+          }
+          if (Array.isArray(payload.data?.actions)) {
+            status.actionsCount = payload.data.actions.length;
+          }
+        }
+      } catch {
+        // Non-fatal: router stats stay at defaults
+      }
+    }
+    logBoot(
+      "INFO",
+      `Mounted @y7nt/bot-milky (loaded=${milkyLoaded}, version=${status.version}, actions=${status.actionsCount})`,
+    );
+    return milkyLoaded;
+  } catch (err) {
+    logBoot("ERROR", `Failed to mount @y7nt/bot-milky: ${formatErrorDetail(err)}`);
+    return false;
+  }
+}

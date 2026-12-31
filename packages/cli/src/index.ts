@@ -1,13 +1,15 @@
 #!/usr/bin/env node
 /**
- * `@y7nt/cli` dispatcher (`y7nt init|doctor|link|unlink|help`).
+ * `@y7nt/cli` dispatcher (`y7nt init|doctor|link|unlink|migrate|launch|help`).
  */
 
 import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { formatDoctorReport, runDoctor } from "./doctor";
 import { scaffoldPlugin, type PluginTemplate } from "./init";
+import { formatLaunchPlan, runZeroDiskLaunch, type LaunchMode } from "./launch";
 import { linkLauncher, unlinkLauncher } from "./link";
+import { formatMigrateResult, migrateProfile } from "./migrate";
 
 export {
   scaffoldPlugin,
@@ -32,6 +34,24 @@ export {
   type LinkResult,
   type UnlinkResult,
 } from "./link";
+
+export {
+  migrateProfile,
+  formatMigrateResult,
+  type MigrateOptions,
+  type MigrateResult,
+  type MigrateSkippedEntry,
+} from "./migrate";
+
+export {
+  buildZeroDiskLaunchPlan,
+  runZeroDiskLaunch,
+  formatLaunchPlan,
+  type LaunchMode,
+  type LaunchOptions,
+  type LaunchPlan,
+  type LaunchResult,
+} from "./launch";
 
 export interface CliIO {
   stdout(line: string): void;
@@ -70,7 +90,10 @@ function parseFlags(args: readonly string[]): {
           key !== "ui" &&
           key !== "force" &&
           key !== "json" &&
-          key !== "help"
+          key !== "help" &&
+          key !== "dry-run" &&
+          key !== "skip-redirect-pic" &&
+          key !== "zero-disk"
         ) {
           flags.set(key, next);
           i++;
@@ -99,10 +122,14 @@ function getHelpText(): string {
     "  y7nt doctor [--qq-dir <dir>] [--json]",
     "  y7nt link --app-dir <resources/app> --entry <entry.js> [--profile <dir>]",
     "  y7nt unlink --app-dir <resources/app>",
+    "  y7nt migrate --from <dir> [--to <dir>] [--skip-redirect-pic] [--dry-run]",
+    "  y7nt launch --zero-disk --qq <QQ.exe> [--profile <dir>] [--mode gui|headless] [--dry-run]  (EXPERIMENTAL)",
     "  y7nt help",
     "",
     "Notes:",
     "  - `doctor` is strictly read-only.",
+    "  - `migrate` never modifies or deletes `--from` (skips .cache/, logs/, ll-perf-probe/perf.log*).",
+    "  - `launch --zero-disk` is EXPERIMENTAL: sets child-scoped NODE_OPTIONS only (never modifies global env or app_launcher/index.js).",
     "  - `link`/`unlink` only manage app_launcher/index.js with atomic .bak-y7nt backup.",
     "  - Zero binary patching (QQNT.dll / WINMM.dll are never modified).",
   ].join("\n");
@@ -199,6 +226,52 @@ export async function runCli(
         }
         const res = unlinkLauncher(appDir);
         io.stdout(`[${res.action}] ${res.message}`);
+        return 0;
+      }
+
+      case "migrate": {
+        const from =
+          typeof flags.get("from") === "string"
+            ? (flags.get("from") as string)
+            : positionals[0];
+        const to =
+          typeof flags.get("to") === "string"
+            ? (flags.get("to") as string)
+            : undefined;
+        if (!from) {
+          io.stderr("Usage: y7nt migrate --from <dir> [--to <dir>] [--skip-redirect-pic] [--dry-run]");
+          return 1;
+        }
+        const res = migrateProfile({
+          from,
+          to,
+          skipRedirectPic: Boolean(flags.get("skip-redirect-pic")),
+          dryRun: Boolean(flags.get("dry-run")),
+        });
+        io.stdout(formatMigrateResult(res));
+        return 0;
+      }
+
+      case "launch": {
+        const qqPath =
+          typeof flags.get("qq") === "string"
+            ? (flags.get("qq") as string)
+            : positionals[0];
+        if (!flags.get("zero-disk") || !qqPath) {
+          io.stderr("Usage: y7nt launch --zero-disk --qq <QQ.exe> [--profile <dir>] [--mode gui|headless] [--dry-run] (EXPERIMENTAL)");
+          return 1;
+        }
+        const rawMode = flags.get("mode");
+        const mode: LaunchMode = rawMode === "headless" ? "headless" : "gui";
+        const res = runZeroDiskLaunch({
+          zeroDisk: true,
+          qqPath,
+          profile: typeof flags.get("profile") === "string" ? (flags.get("profile") as string) : undefined,
+          mode,
+          entryPath: typeof flags.get("entry") === "string" ? (flags.get("entry") as string) : undefined,
+          dryRun: Boolean(flags.get("dry-run")),
+        });
+        io.stdout(formatLaunchPlan(res.plan, res.pid));
         return 0;
       }
 

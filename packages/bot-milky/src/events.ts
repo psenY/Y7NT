@@ -160,7 +160,9 @@ export function createMilkyEventDispatcher(
       service,
       event,
       (args) => {
-        const selfId = Number(ctx.native.currentAccount?.uin ?? 0);
+        const parsedSelfId = Number(ctx.native.currentAccount?.uin);
+        const selfId =
+          Number.isFinite(parsedSelfId) && parsedSelfId > 0 ? parsedSelfId : 0;
         const mapped = ntqqEventToMilkyEvents(service, event, args, selfId);
         for (const envelope of mapped) {
           void emit(envelope);

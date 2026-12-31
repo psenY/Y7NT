@@ -785,14 +785,33 @@ describe("native/createNativeKernelHost", () => {
       const mod = {};
       fakeProc.dlopen(mod, "C:\\QQNT\\resources\\app\\wrapper.node");
       assert.equal(host.lifecycle.state, "wrapper-loaded");
+      // dlopen-hook MUST assign the wrapped Proxy back to module.exports.
+      assert.notEqual(mod.exports, mock.exports);
+      assert.equal(mod.exports, host.api.wrapper);
+      assert.equal(host.isEngineAttached, false);
+      assert.equal(host.isSessionAttached, false);
 
-      const engine = host.api.wrapper.NodeIQQNTWrapperEngine.get();
-      engine.initWithDeskTopConfig({});
-      engine.initWithDeskTopConfig({});
+      // Wrapper ctor returns strict `===` RAW engine to major.node while
+      // attaching the guarded proxy internally on host.api.engine.
+      const rawEngine = mod.exports.NodeIQQNTWrapperEngine.get();
+      assert.equal(rawEngine, mock.engine);
+      assert.equal(host.isEngineAttached, true);
+      assert.equal(host.getRawEngine(), mock.engine);
+      assert.ok(host.api.engine);
+      assert.notEqual(host.api.engine, mock.engine);
+      host.api.engine.initWithDeskTopConfig({});
+      host.api.engine.initWithDeskTopConfig({});
       assert.equal(mock.engineInitCount, 1);
       assert.equal(host.lifecycle.state, "engine-init");
 
-      const session = host.api.wrapper.NodeIQQNTWrapperSession.create();
+      // Wrapper ctor returns strict `===` RAW session to major.node while
+      // attaching the guarded proxy internally on host.api.session.
+      const rawSession = mod.exports.NodeIQQNTWrapperSession.create();
+      assert.equal(rawSession, mock.session);
+      assert.equal(host.isSessionAttached, true);
+      assert.equal(host.getRawSession(), mock.session);
+      assert.ok(host.api.session);
+      assert.notEqual(host.api.session, mock.session);
       assert.equal(host.lifecycle.state, "session-created");
       assert.ok(host.api.listServices().includes("AIService"));
 
@@ -803,7 +822,7 @@ describe("native/createNativeKernelHost", () => {
       });
       assert.equal(msgRaw.getListenerCount(), 1);
 
-      host.lifecycle.onLogin({ uin: "99999", uid: "u_99999", session });
+      host.lifecycle.onLogin({ uin: "99999", uid: "u_99999", session: host.api.session });
       assert.equal(host.api.isLoggedIn(), true);
       assert.equal(host.api.currentAccount?.uin, "99999");
 
@@ -832,5 +851,346 @@ describe("native/createNativeKernelHost", () => {
     } finally {
       rmSync(profileDir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("native/napi-unwrap-safety & dlopen assignment", () => {
+  it("preserves non-enumerable class statics, returns strict raw instances for get/create/getNTWrapperSession/construct, and avoids Illegal invocation on native getters", () => {
+    const { createNativeKernelHost, resetNativeRelayForTests } = nativeMod;
+    resetNativeRelayForTests();
+
+    const privateBrand = new WeakSet();
+    let engineInstance;
+    let sessionInstance;
+
+    class FakeNativeEngine {
+      constructor(tag) {
+        this.tag = tag;
+        privateBrand.add(this);
+        Object.defineProperty(this, "nativeBrand", {
+          get() {
+            if (!privateBrand.has(this)) {
+              throw new TypeError("Illegal invocation");
+            }
+            return `engine:${this.tag}`;
+          },
+          enumerable: true,
+          configurable: true,
+        });
+      }
+      static get() {
+        if (!engineInstance) {
+          engineInstance = new FakeNativeEngine("singleton");
+        }
+        return engineInstance;
+      }
+      initWithDeskTopConfig() {
+        return { ok: true };
+      }
+    }
+    Object.defineProperty(FakeNativeEngine, "hiddenStatic", {
+      value: "preserved-engine-static",
+      enumerable: false,
+      configurable: true,
+    });
+
+    class FakeNativeSession {
+      constructor(id) {
+        this.id = id;
+        privateBrand.add(this);
+        Object.defineProperty(this, "nativeBrand", {
+          get() {
+            if (!privateBrand.has(this)) {
+              throw new TypeError("Illegal invocation");
+            }
+            return `session:${this.id}`;
+          },
+          enumerable: true,
+          configurable: true,
+        });
+      }
+      static create() {
+        sessionInstance = new FakeNativeSession("created");
+        return sessionInstance;
+      }
+      static getNTWrapperSession() {
+        return sessionInstance;
+      }
+      getAIService() {
+        return { ping: () => "pong" };
+      }
+      init(cfg) {
+        this.lastCfg = cfg;
+        return 0;
+      }
+      onLine() {
+        return 0;
+      }
+    }
+    Object.defineProperty(FakeNativeSession, "hiddenStatic", {
+      value: "preserved-session-static",
+      enumerable: false,
+      configurable: true,
+    });
+
+    const rawExports = {
+      NodeIQQNTWrapperEngine: FakeNativeEngine,
+      NodeIQQNTWrapperSession: FakeNativeSession,
+    };
+    Object.defineProperty(rawExports, "nonEnumExport", {
+      value: 1337,
+      enumerable: false,
+      configurable: true,
+    });
+
+    const observedInits = [];
+    const host = createNativeKernelHost({
+      onSessionInitObserved: (ev) => observedInits.push(ev),
+    });
+
+    const fakeProc = {
+      dlopen(mod) {
+        mod.exports = rawExports;
+      },
+    };
+    host.installDlopenHook({ target: fakeProc });
+
+    const mod = {};
+    fakeProc.dlopen(mod, "C:\\QQ\\resources\\app\\wrapper.node");
+
+    // Non-enumerable properties preserved via Proxy (never shallow-spread).
+    assert.notEqual(mod.exports, rawExports);
+    assert.equal(mod.exports.nonEnumExport, 1337);
+    assert.equal(mod.exports.NodeIQQNTWrapperEngine.hiddenStatic, "preserved-engine-static");
+    assert.equal(mod.exports.NodeIQQNTWrapperSession.hiddenStatic, "preserved-session-static");
+
+    // get() returns strict === raw instance; native getter works on proxy via Reflect.get(target, prop, target).
+    const gotEngine = mod.exports.NodeIQQNTWrapperEngine.get();
+    assert.equal(gotEngine, engineInstance);
+    assert.equal(host.isEngineAttached, true);
+    assert.equal(host.getRawEngine(), engineInstance);
+    assert.equal(host.api.engine.nativeBrand, "engine:singleton");
+
+    // construct trap also returns strict === raw instance.
+    const constructedEngine = new mod.exports.NodeIQQNTWrapperEngine("ctor");
+    assert.equal(privateBrand.has(constructedEngine), true);
+    assert.equal(host.getRawEngine(), constructedEngine);
+    assert.equal(host.api.engine.nativeBrand, "engine:ctor");
+
+    // create() and getNTWrapperSession() return strict === raw instance.
+    const createdSession = mod.exports.NodeIQQNTWrapperSession.create();
+    assert.equal(createdSession, sessionInstance);
+    assert.equal(host.isSessionAttached, true);
+    assert.equal(host.getRawSession(), sessionInstance);
+    assert.equal(host.api.session.nativeBrand, "session:created");
+
+    const fetchedSession = mod.exports.NodeIQQNTWrapperSession.getNTWrapperSession();
+    assert.equal(fetchedSession, sessionInstance);
+
+    // Calling rawSession.init({ selfUin, selfUid }) directly (like major.node) extracts real identity.
+    const ret = createdSession.init({ selfUin: "123456789", selfUid: "u_abc" });
+    assert.equal(ret, 0);
+    assert.equal(observedInits.length, 1);
+    assert.equal(observedInits[0].uin, "123456789");
+    assert.equal(observedInits[0].uid, "u_abc");
+    assert.equal(observedInits[0].session, createdSession);
+    assert.equal(observedInits[0].source, "init");
+    assert.equal(host.api.isLoggedIn(), true);
+    assert.equal(host.api.currentAccount?.uin, "123456789");
+    assert.equal(host.api.currentAccount?.uid, "u_abc");
+
+    // onLine() also fires onSessionInitObserved using retained identity.
+    createdSession.onLine();
+    assert.equal(observedInits.length, 2);
+    assert.equal(observedInits[1].source, "onLine");
+    assert.equal(observedInits[1].uin, "123456789");
+    assert.equal(observedInits[1].uid, "u_abc");
+
+    // Frozen session method never throws when attaching.
+    const frozenSession = Object.freeze({
+      init: () => 0,
+      onLine: () => 0,
+      offLine: () => 0,
+      close: () => 0,
+    });
+    assert.doesNotThrow(() => host.attachSession(frozenSession));
+
+    host.dispose();
+    assert.equal(host.isEngineAttached, false);
+    assert.equal(host.isSessionAttached, false);
+  });
+
+  it("handles non-writable module.exports safely via in-place fallback without throwing", () => {
+    const { createNativeKernelHost, resetNativeRelayForTests } = nativeMod;
+    resetNativeRelayForTests();
+
+    const rawEngine = { ok: true };
+    const rawExports = {
+      NodeIQQNTWrapperEngine: {
+        get: () => rawEngine,
+      },
+    };
+    const mod = {};
+    Object.defineProperty(mod, "exports", {
+      value: rawExports,
+      writable: false,
+      configurable: false,
+    });
+
+    const host = createNativeKernelHost();
+    const fakeProc = {
+      dlopen() {
+        // mod.exports is pre-bound non-writable to rawExports.
+      },
+    };
+    host.installDlopenHook({ target: fakeProc });
+
+    assert.doesNotThrow(() =>
+      fakeProc.dlopen(mod, "C:\\QQ\\resources\\app\\wrapper.node"),
+    );
+    // module.exports remains rawExports (non-writable), but writable property was patched in-place.
+    assert.equal(mod.exports, rawExports);
+    assert.equal(mod.exports.NodeIQQNTWrapperEngine.get(), rawEngine);
+    assert.equal(host.isEngineAttached, true);
+    assert.equal(host.getRawEngine(), rawEngine);
+
+    host.dispose();
+  });
+});
+
+describe("native/raw-protocol", () => {
+  it("forwards MSF/SSO/SsoCmdReqByContend zero-copy and guards argc mismatches", () => {
+    const {
+      sendMsfRequest,
+      sendSSORequest,
+      sendSsoCmdReqByContend,
+      KernelContractError,
+      createKernelServiceProxy,
+    } = nativeMod;
+
+    const captured = {};
+    const msfSvc = {
+      sendMsfRequest(cmd, payload, opt, cb) {
+        captured.msf = { cmd, payload, opt, cb, argc: arguments.length };
+        return "msf-ok";
+      },
+    };
+    const ecdhSvc = {
+      sendSSORequest(a0, a1, a2, a3) {
+        captured.sso = { a0, a1, a2, a3, argc: arguments.length };
+        return "sso-ok";
+      },
+    };
+    const msgSvc = {
+      sendSsoCmdReqByContend(cmd, payload) {
+        captured.contend = { cmd, payload, argc: arguments.length };
+        return "contend-ok";
+      },
+    };
+
+    const buf1 = Buffer.from([1, 2, 3]);
+    const buf2 = Buffer.from([4, 5, 6]);
+    const buf3 = new Uint8Array([7, 8, 9]);
+    const cb = () => {};
+
+    assert.equal(sendMsfRequest(msfSvc, "trpc.msf.test", buf1, { timeout: 10 }, cb), "msf-ok");
+    assert.equal(captured.msf.argc, 4);
+    assert.equal(captured.msf.payload, buf1);
+
+    assert.equal(sendSSORequest(ecdhSvc, "trpc.sso.test", buf2, 1, cb), "sso-ok");
+    assert.equal(captured.sso.argc, 4);
+    assert.equal(captured.sso.a1, buf2);
+
+    // Also works through KernelServiceProxy wrapper zero-copy.
+    const msgProxy = createKernelServiceProxy("Msg", msgSvc);
+    assert.equal(sendSsoCmdReqByContend(msgProxy, "trpc.msg.test", buf3), "contend-ok");
+    assert.equal(captured.contend.argc, 2);
+    assert.equal(captured.contend.payload, buf3);
+
+    // argc mismatch throws typed KernelContractError before touching native addon.
+    assert.throws(
+      () => sendMsfRequest(msfSvc, "trpc.msf.bad", buf1),
+      (err) => err instanceof KernelContractError && err.kind === "argc-mismatch" && err.expectedArgc === 4,
+    );
+    assert.throws(
+      () => sendSSORequest(ecdhSvc, "only-one"),
+      (err) => err instanceof KernelContractError && err.kind === "argc-mismatch" && err.expectedArgc === 4,
+    );
+  });
+
+  it("installs safe non-destructive inbound observers for onMsfPush, onSendOidbReply, and onSendSSOReply with zero-copy Buffers", () => {
+    const { onMsfPush, onSendOidbReply, onSendSSOReply } = nativeMod;
+
+    const origCalls = [];
+    const origMsfPush = function (cmd, buf, seq) {
+      origCalls.push({ fn: "onMsfPush", cmd, buf, seq, argc: arguments.length });
+      return "orig-push";
+    };
+    const origOidbReply = function (a, b, c, buf, e) {
+      origCalls.push({ fn: "onSendOidbReply", buf, argc: arguments.length });
+      return "orig-oidb";
+    };
+    const origSsoReply = function (a, b, c, d, buf) {
+      origCalls.push({ fn: "onSendSSOReply", buf, argc: arguments.length });
+      return "orig-sso";
+    };
+
+    const listener = {
+      onMsfPush: origMsfPush,
+      onSendOidbReply: origOidbReply,
+      onSendSSOReply: origSsoReply,
+    };
+
+    const observed = [];
+    const errors = [];
+
+    const offPushThrow = onMsfPush(
+      listener,
+      () => {
+        throw new Error("observer boom");
+      },
+      { onError: (err) => errors.push(err) },
+    );
+    const offPush = onMsfPush(listener, (args, meta) => {
+      observed.push({ method: meta.method, expectedArgc: meta.expectedArgc, buf: args[1] });
+    });
+    const offOidb = onSendOidbReply(listener, (args, meta) => {
+      observed.push({ method: meta.method, expectedArgc: meta.expectedArgc, buf: args[3] });
+    });
+    const offSso = onSendSSOReply(listener, (args, meta) => {
+      observed.push({ method: meta.method, expectedArgc: meta.expectedArgc, buf: args[4] });
+    });
+
+    const b1 = Buffer.from([10, 20]);
+    const b2 = Buffer.from([30, 40]);
+    const b3 = new Uint8Array([50, 60]);
+
+    assert.equal(listener.onMsfPush("cmd.push", b1, 1), "orig-push");
+    assert.equal(listener.onSendOidbReply(0, 1, "ok", b2, 2), "orig-oidb");
+    assert.equal(listener.onSendSSOReply(0, 2, "cmd.sso", "ok", b3), "orig-sso");
+
+    assert.equal(errors.length, 1);
+    assert.equal(origCalls.length, 3);
+    assert.equal(origCalls[0].buf, b1);
+    assert.equal(origCalls[1].buf, b2);
+    assert.equal(origCalls[2].buf, b3);
+
+    assert.equal(observed.length, 3);
+    assert.equal(observed[0].expectedArgc, 3);
+    assert.equal(observed[0].buf, b1);
+    assert.equal(observed[1].expectedArgc, 5);
+    assert.equal(observed[1].buf, b2);
+    assert.equal(observed[2].expectedArgc, 5);
+    assert.equal(observed[2].buf, b3);
+
+    // Disposing restores original listener functions strictly `===`.
+    offPushThrow();
+    assert.notEqual(listener.onMsfPush, origMsfPush);
+    offPush();
+    assert.equal(listener.onMsfPush, origMsfPush);
+    offOidb();
+    assert.equal(listener.onSendOidbReply, origOidbReply);
+    offSso();
+    assert.equal(listener.onSendSSOReply, origSsoReply);
   });
 });

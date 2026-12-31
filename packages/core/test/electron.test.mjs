@@ -593,6 +593,81 @@ describe("electron/ipc-bus", () => {
     const audits = bus.getAuditLog(5);
     assert.equal(audits.some((a) => a.reentryGuarded === true && a.correlationId === "corr-42"), true);
   });
+
+  it("supports zero-copy shallow observe mode (default for '*') and deep-clone copy/freeze when requested", async () => {
+    const bus = createIpcBus();
+    const rawBytes = new Uint8Array([1, 2, 3, 4]);
+    const meta = { tag: "media", nested: { count: 1 } };
+
+    let wildcardSeen;
+    let explicitShallowSeen;
+    let deepCloneSeen;
+    let defaultChannelSeen;
+
+    bus.observe("*", (packet) => {
+      wildcardSeen = packet;
+    });
+    bus.observe(
+      "IPC_UP_MEDIA",
+      (packet) => {
+        explicitShallowSeen = packet;
+      },
+      { snapshotMode: "shallow" },
+    );
+    bus.observe(
+      "IPC_UP_MEDIA",
+      (packet) => {
+        deepCloneSeen = packet;
+      },
+      { snapshotMode: "deep-clone" },
+    );
+    bus.observe("IPC_UP_MEDIA", (packet) => {
+      defaultChannelSeen = packet;
+    });
+
+    await bus.emit({
+      channel: "IPC_UP_MEDIA",
+      direction: "up",
+      args: [rawBytes, meta],
+      timestamp: Date.now(),
+    });
+
+    // Wildcard '*' defaults to shallow zero-copy: Uint8Array reference identity (===)
+    assert.equal(Object.isFrozen(wildcardSeen), true);
+    assert.equal(Object.isFrozen(wildcardSeen.args), true);
+    assert.equal(wildcardSeen.args[0], rawBytes);
+    assert.equal(wildcardSeen.args[1], meta);
+
+    // Explicit shallow mode also keeps exact reference identity (===)
+    assert.equal(explicitShallowSeen.args[0], rawBytes);
+    assert.equal(explicitShallowSeen.args[1], meta);
+
+    // Deep-clone mode copies Uint8Array and deeply freezes plain objects
+    assert.notEqual(deepCloneSeen.args[0], rawBytes);
+    assert.deepEqual(deepCloneSeen.args[0], rawBytes);
+    deepCloneSeen.args[0][0] = 99;
+    assert.equal(rawBytes[0], 1);
+    assert.notEqual(deepCloneSeen.args[1], meta);
+    assert.equal(Object.isFrozen(deepCloneSeen.args[1]), true);
+    assert.equal(Object.isFrozen(deepCloneSeen.args[1].nested), true);
+
+    // Channel-specific observer without explicit mode keeps deep-clone default
+    assert.notEqual(defaultChannelSeen.args[0], rawBytes);
+    assert.equal(Object.isFrozen(defaultChannelSeen.args[1]), true);
+
+    // Bus-level snapshotMode: "shallow" also makes sync webContents.send zero-copy
+    const shallowBus = createIpcBus({ snapshotMode: "shallow" });
+    let syncSeen;
+    shallowBus.observe("IPC_DOWN_MEDIA", (packet) => {
+      syncSeen = packet;
+    });
+    const win = new MockBrowserWindow({ id: 9, webContentsId: 90 });
+    shallowBus.attachWebContents(win.webContents);
+    win.webContents.send("IPC_DOWN_MEDIA", rawBytes);
+    assert.equal(Object.isFrozen(syncSeen), true);
+    assert.equal(Object.isFrozen(syncSeen.args), true);
+    assert.equal(syncSeen.args[0], rawBytes);
+  });
 });
 
 describe("electron/window-tracker", () => {
@@ -657,6 +732,74 @@ describe("electron/window-tracker", () => {
     assert.equal(tracker.getById(1), undefined);
     assert.equal(tracker.getByWebContentsId(42), undefined);
     assert.equal(tracker.listWindows().length, 2);
+  });
+
+  it("handles Electron 40 teardown when win.webContents getter throws TypeError('Object has been destroyed') on closed", () => {
+    const tracker = createWindowTracker();
+    const destroyed = [];
+    tracker.onWindowDestroyed((id) => destroyed.push(id));
+
+    const listeners = new Map();
+    const wcListeners = new Map();
+    let tornDown = false;
+    const fakeWc = {
+      id: 777,
+      getURL: () => {
+        if (tornDown) throw new TypeError("Object has been destroyed");
+        return "app://./renderer/index.html#/main";
+      },
+      getTitle: () => {
+        if (tornDown) throw new TypeError("Object has been destroyed");
+        return "QQ";
+      },
+      isDestroyed: () => {
+        if (tornDown) throw new TypeError("Object has been destroyed");
+        return false;
+      },
+      send: () => {
+        if (tornDown) throw new TypeError("Object has been destroyed");
+      },
+      on: (ev, fn) => wcListeners.set(ev, fn),
+      removeListener: (ev) => {
+        if (tornDown) throw new TypeError("Object has been destroyed");
+        wcListeners.delete(ev);
+      },
+    };
+    const fakeWin = {
+      id: 77,
+      get webContents() {
+        if (tornDown) {
+          throw new TypeError("Object has been destroyed");
+        }
+        return fakeWc;
+      },
+      isDestroyed: () => {
+        if (tornDown) throw new TypeError("Object has been destroyed");
+        return false;
+      },
+      isVisible: () => {
+        if (tornDown) throw new TypeError("Object has been destroyed");
+        return true;
+      },
+      on: (ev, fn) => listeners.set(ev, fn),
+      removeListener: (ev) => {
+        if (tornDown) throw new TypeError("Object has been destroyed");
+        listeners.delete(ev);
+      },
+    };
+
+    const snap = tracker.trackWindow(fakeWin);
+    assert.equal(snap.id, 77);
+    assert.equal(snap.webContentsId, 777);
+
+    // Simulate Electron 40 teardown before 'closed' fires
+    tornDown = true;
+    assert.doesNotThrow(() => listeners.get("closed")());
+    assert.deepEqual(destroyed, [77]);
+    assert.equal(tracker.getById(77), undefined);
+    assert.equal(tracker.getByWebContentsId(777), undefined);
+    assert.deepEqual(tracker.listWindows(), []);
+    assert.doesNotThrow(() => tracker.dispose());
   });
 });
 

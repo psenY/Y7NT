@@ -13,7 +13,7 @@
  *   - scoped, self-disconnecting `MutationObserver`
  */
 
-export const Y7NT_UI_VERSION = "0.1.3";
+export const Y7NT_UI_VERSION = "0.2.0";
 
 export const SETTING_ELEMENT_TAGS = [
   "setting-section",
@@ -53,7 +53,8 @@ export function serializeSettingsUiSource(): string {
     writable: false,
   });
 
-  var Y7NT_VERSION = "${Y7NT_UI_VERSION}";
+  var __bootMeta = __root.__y7ntBootMeta || null;
+  var Y7NT_VERSION = (__bootMeta && __bootMeta.version) || "${Y7NT_UI_VERSION}";
   var Y7NT_LOGO_SVG = '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">' +
     '<rect x="2" y="2" width="20" height="20" rx="6" fill="var(--brand_standard, #0099ff)" fill-opacity="0.14" stroke="var(--brand_standard, #0099ff)" stroke-width="1.6"/>' +
     '<path d="M6.8 7.5L10.3 12.6V16.8M13.8 7.5L10.3 12.6M13.2 7.5H17.6L14.2 16.8" stroke="var(--brand_standard, #0099ff)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>' +
@@ -783,7 +784,9 @@ export function serializeSettingsUiSource(): string {
     } catch (_e) {}
   }
 
-  installVueProxyHook();
+  if (Boolean(__root.__y7ntBootMeta && __root.__y7ntBootMeta.installVueHelper)) {
+    installVueProxyHook();
+  }
 
   // -------------------------------------------------------------------------
   // 3. Y7NT Settings & Plugin Manager Panel Styles + Rendering
@@ -1247,11 +1250,47 @@ export function serializeSettingsUiSource(): string {
 
   function updateSettingTitleText(titleEl, text) {
     if (!titleEl) return;
-    if (titleEl.childNodes && titleEl.childNodes.length > 1 && titleEl.childNodes[1]) {
-      titleEl.childNodes[1].textContent = text;
-    } else {
-      titleEl.textContent = text;
+    var nextText = text == null ? "" : String(text);
+    var nodes = titleEl.childNodes || titleEl.children || [];
+    var textNodes = [];
+    for (var i = 0; i < nodes.length; i++) {
+      var n = nodes[i];
+      if (n && n.nodeType === 3 && String(n.textContent || "").trim().length > 0) {
+        textNodes.push(n);
+      }
     }
+    if (textNodes.length > 0) {
+      textNodes[0].textContent = nextText;
+      for (var j = 1; j < textNodes.length; j++) {
+        textNodes[j].textContent = "";
+      }
+      return;
+    }
+    var firstNonIconTextEl = null;
+    var firstNonIconEl = null;
+    for (var k = 0; k < nodes.length; k++) {
+      var ch = nodes[k];
+      if (!ch || ch.nodeType !== 1) continue;
+      var isIcon = Boolean(
+        (ch.classList && typeof ch.classList.contains === "function" && ch.classList.contains("q-icon")) ||
+        (ch.tagName && String(ch.tagName).toUpperCase() === "SVG")
+      );
+      if (isIcon) continue;
+      if (!firstNonIconEl) firstNonIconEl = ch;
+      if (String(ch.textContent || "").trim().length > 0) {
+        firstNonIconTextEl = ch;
+        break;
+      }
+    }
+    if (firstNonIconTextEl) {
+      firstNonIconTextEl.textContent = nextText;
+      return;
+    }
+    if (firstNonIconEl) {
+      firstNonIconEl.textContent = nextText;
+      return;
+    }
+    titleEl.textContent = nextText;
   }
 
   function createNavItem(slug, name, iconHtml, iconUrl, view) {

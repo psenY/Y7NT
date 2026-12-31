@@ -1,0 +1,456 @@
+/**
+ * Frozen/getter-only safe Electron 40 proxy helpers and Layer 2 bridge
+ * (`BrowserWindow`, `app.on("browser-window-created")`, `protocol`,
+ * `Module._load`, and `require.cache` entry proxy).
+ */
+
+import Module from "node:module";
+import type { SchemeDefinition } from "@y7nt/sdk";
+
+import {
+  classifyDetailedWindowRole,
+  createSafeAssetHandler,
+  getCachedWindowProxy,
+  type Electron40SessionLike,
+  type ElectronAppReadyLike,
+  type ElectronHostInstance,
+  type ElectronProtocolLike,
+  type IpcSessionLike,
+  type IpcWebContentsLike,
+} from "../electron/index";
+import type { CompatPluginHooks } from "./compat-loader";
+import type { LiveIpcInterceptor } from "./compat-ipc";
+import { formatErrorDetail, type BootLogger } from "./runtime-state";
+
+export interface LauncherProtocolHandleLike extends ElectronProtocolLike {
+  handle?(
+    scheme: string,
+    handler: (request: { url: string }) => Response | Promise<Response>,
+  ): void;
+  isProtocolRegistered?(scheme: string): boolean;
+}
+
+export interface LauncherSessionLike extends Electron40SessionLike, IpcSessionLike {
+  protocol?: LauncherProtocolHandleLike;
+}
+
+export interface LauncherWebContentsLike extends IpcWebContentsLike {
+  readonly id: number;
+  readonly session: LauncherSessionLike;
+  getURL(): string;
+  getTitle(): string;
+  isDestroyed(): boolean;
+  on(event: string, listener: (...args: unknown[]) => void): unknown;
+  once?(event: string, listener: (...args: unknown[]) => void): unknown;
+  removeListener?(event: string, listener: (...args: unknown[]) => void): unknown;
+}
+
+export interface LauncherBrowserWindowLike {
+  readonly id: number;
+  readonly webContents: LauncherWebContentsLike;
+  isDestroyed(): boolean;
+  isVisible(): boolean;
+  on(event: string, listener: (...args: unknown[]) => void): unknown;
+  removeListener?(event: string, listener: (...args: unknown[]) => void): unknown;
+}
+
+export interface LauncherBrowserWindowCtorLike {
+  new (...args: unknown[]): LauncherBrowserWindowLike;
+  fromWebContents?(wc: unknown): LauncherBrowserWindowLike | null;
+  getAllWindows?(): LauncherBrowserWindowLike[];
+}
+
+export interface LauncherIpcMainLike {
+  handle?(channel: string, listener: (event: unknown, ...args: unknown[]) => unknown): void;
+  removeHandler?(channel: string): void;
+  on?(channel: string, listener: (event: unknown, ...args: unknown[]) => void): void;
+  removeListener?(channel: string, listener: (event: unknown, ...args: unknown[]) => void): void;
+}
+
+export interface LauncherAppLike extends ElectronAppReadyLike {
+  whenReady?(): Promise<void>;
+  on?(event: string, listener: (...args: unknown[]) => void): unknown;
+  once?(event: string, listener: (...args: unknown[]) => void): unknown;
+  removeListener?(event: string, listener: (...args: unknown[]) => void): unknown;
+}
+
+export interface LauncherElectronModuleLike {
+  BrowserWindow?: LauncherBrowserWindowCtorLike;
+  protocol?: LauncherProtocolHandleLike;
+  app?: LauncherAppLike;
+  ipcMain?: LauncherIpcMainLike;
+  shell?: {
+    openExternal?(url: string): Promise<void> | void;
+    openPath?(targetPath: string): Promise<string> | string;
+  };
+  net?: {
+    fetch?(url: string): Promise<Response>;
+  };
+  [key: string]: unknown;
+}
+
+export const LOCAL_SCHEME_PRIVILEGES: SchemeDefinition = {
+  scheme: "local",
+  ownerId: "y7nt-host",
+  privileges: {
+    standard: false,
+    secure: true,
+    supportFetchAPI: true,
+    bypassCSP: true,
+    stream: true,
+  },
+};
+
+export const Y7NT_SCHEME_PRIVILEGES: SchemeDefinition = {
+  scheme: "y7nt",
+  ownerId: "y7nt-host",
+  privileges: {
+    standard: true,
+    secure: true,
+    supportFetchAPI: true,
+    corsEnabled: true,
+    codeCache: true,
+  },
+};
+
+/**
+ * Wraps frozen or getter-only Electron 40 objects without mutating them.
+ * Always passes `rawTarget` as receiver to `Reflect.get` so native V8/N-API
+ * getters never throw `Illegal invocation`.
+ */
+export function createSafeObjectProxy<T extends object>(
+  rawTarget: T,
+  overrides: Readonly<Record<PropertyKey, unknown>>,
+  options?: { bindMethods?: boolean },
+): T {
+  const bindMethods = options?.bindMethods === true;
+  const boundCache = new Map<PropertyKey, unknown>();
+  return new Proxy(Object.create(null) as T, {
+    get(_t, prop) {
+      if (Object.prototype.hasOwnProperty.call(overrides, prop)) {
+        return overrides[prop];
+      }
+      if (bindMethods && boundCache.has(prop)) {
+        return boundCache.get(prop);
+      }
+      const value = Reflect.get(rawTarget, prop, rawTarget);
+      if (bindMethods && typeof value === "function") {
+        const bound = value.bind(rawTarget);
+        boundCache.set(prop, bound);
+        return bound;
+      }
+      return value;
+    },
+    set(_t, prop, value) {
+      return Reflect.set(rawTarget, prop, value, rawTarget);
+    },
+    has(_t, prop) {
+      return Object.prototype.hasOwnProperty.call(overrides, prop) || prop in rawTarget;
+    },
+    ownKeys() {
+      return Reflect.ownKeys(rawTarget);
+    },
+    getOwnPropertyDescriptor(_t, prop) {
+      const desc = Object.getOwnPropertyDescriptor(rawTarget, prop);
+      if (Object.prototype.hasOwnProperty.call(overrides, prop)) {
+        return {
+          configurable: true,
+          enumerable: desc ? desc.enumerable : true,
+          writable: true,
+          value: overrides[prop],
+        };
+      }
+      if (!desc) return undefined;
+      return desc.configurable ? desc : { ...desc, configurable: true };
+    },
+    getPrototypeOf() {
+      return Object.getPrototypeOf(rawTarget);
+    },
+  });
+}
+
+export interface InstallElectronBridgeOptions {
+  rawElectron: LauncherElectronModuleLike;
+  electronHost: ElectronHostInstance;
+  electronCacheKey?: string;
+  reqFn?: NodeRequire;
+  allowedRoots: readonly string[];
+  createLocalHandler?: (options: {
+    allowedRoots: readonly string[];
+    platform?: NodeJS.Platform;
+  }) => (req: Request) => Promise<Response>;
+  compatHooks: Map<string, CompatPluginHooks>;
+  ipcInterceptor?: LiveIpcInterceptor;
+  logBoot: BootLogger;
+  addCleanup: (fn: () => void) => void;
+}
+
+export function installElectronBridge(options: InstallElectronBridgeOptions): void {
+  const {
+    rawElectron,
+    electronHost,
+    electronCacheKey,
+    reqFn,
+    allowedRoots,
+    compatHooks,
+    ipcInterceptor,
+    logBoot,
+    addCleanup,
+  } = options;
+
+  const localHandler = options.createLocalHandler
+    ? options.createLocalHandler({ allowedRoots, platform: process.platform })
+    : createSafeAssetHandler({ allowedRoots });
+  const y7ntHandler = createSafeAssetHandler({ allowedRoots });
+
+  const protocolHookedSessions = new WeakSet<object>();
+  const settingsNotifiedWindows = new WeakSet<object>();
+  const hookedWindows = new WeakSet<object>();
+
+  let proxiedProtocol: LauncherProtocolHandleLike | undefined;
+  if (rawElectron.protocol) {
+    electronHost.schemes.registerScheme(LOCAL_SCHEME_PRIVILEGES);
+    electronHost.schemes.registerScheme(Y7NT_SCHEME_PRIVILEGES);
+    electronHost.schemes.attachProtocol(
+      rawElectron.protocol,
+      rawElectron.app,
+      { mutate: false },
+    );
+    proxiedProtocol = createSafeObjectProxy(
+      rawElectron.protocol,
+      {
+        registerSchemesAsPrivileged: (schemes: SchemeDefinition[]) => {
+          electronHost.schemes.recordSchemes(schemes);
+        },
+      },
+      { bindMethods: true },
+    );
+  }
+
+  let proxiedApp: LauncherAppLike | undefined;
+  if (rawElectron.app && typeof rawElectron.app.whenReady === "function") {
+    const boundWhenReady = rawElectron.app.whenReady.bind(rawElectron.app);
+    proxiedApp = createSafeObjectProxy(
+      rawElectron.app,
+      {
+        whenReady: () => {
+          if (!electronHost.schemes.isFlushed() && !rawElectron.app?.isReady?.()) {
+            electronHost.schemes.flush();
+          }
+          return boundWhenReady();
+        },
+      },
+      { bindMethods: true },
+    );
+  }
+
+  const hookBrowserWindowInstance = (win: LauncherBrowserWindowLike): void => {
+    if (!win || typeof win !== "object" || hookedWindows.has(win)) {
+      return;
+    }
+    hookedWindows.add(win);
+
+    const wc = win.webContents;
+    const session = wc?.session;
+
+    if (session) {
+      if (!protocolHookedSessions.has(session) && session.protocol?.handle) {
+        protocolHookedSessions.add(session);
+        try {
+          if (!session.protocol.isProtocolRegistered?.("local")) {
+            session.protocol.handle("local", (req) =>
+              localHandler(new Request(req.url)),
+            );
+          }
+        } catch (err) {
+          logBoot(
+            "WARN",
+            `Failed to register local:// protocol handler: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+        try {
+          if (!session.protocol.isProtocolRegistered?.("y7nt")) {
+            session.protocol.handle("y7nt", (req) =>
+              y7ntHandler(new Request(req.url)),
+            );
+          }
+        } catch (err) {
+          logBoot(
+            "WARN",
+            `Failed to register y7nt:// protocol handler: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      }
+      electronHost.preloads.attachSession(session);
+      electronHost.ipc.attachSession(session);
+    }
+
+    if (wc) {
+      const cachedWcId = wc.id;
+      electronHost.ipc.attachWebContents(wc);
+      const maybeNotifySettings = () => {
+        if (settingsNotifiedWindows.has(win)) return;
+        try {
+          if (wc.isDestroyed()) return;
+          const role = classifyDetailedWindowRole(wc.getURL(), wc.getTitle());
+          if (role !== "settings") return;
+          settingsNotifiedWindows.add(win);
+          for (const [slug, hooks] of compatHooks) {
+            if (typeof hooks.onSettingWindowCreated !== "function") continue;
+            try {
+              void hooks.onSettingWindowCreated(win);
+            } catch (err) {
+              logBoot(
+                "ERROR",
+                `Compat plugin "${slug}" threw in onSettingWindowCreated: ${err instanceof Error ? err.message : String(err)}`,
+              );
+            }
+          }
+        } catch {
+          // Ignore destroyed window race
+        }
+      };
+      wc.on("dom-ready", maybeNotifySettings);
+      wc.on("did-navigate", maybeNotifySettings);
+      wc.on("destroyed", () => {
+        ipcInterceptor?.cleanupWindow(cachedWcId);
+      });
+      ipcInterceptor?.interceptWindowSession(cachedWcId);
+    }
+
+    electronHost.windows.trackWindow(win);
+
+    for (const [slug, hooks] of compatHooks) {
+      if (typeof hooks.onBrowserWindowCreated !== "function") continue;
+      try {
+        void hooks.onBrowserWindowCreated(win);
+      } catch (err) {
+        logBoot(
+          "ERROR",
+          `Compat plugin "${slug}" threw in onBrowserWindowCreated: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+  };
+
+  const onAppBrowserWindowCreated = (_event: unknown, win: unknown): void => {
+    if (win && typeof win === "object" && "webContents" in win) {
+      try {
+        hookBrowserWindowInstance(win as LauncherBrowserWindowLike);
+      } catch (err) {
+        logBoot(
+          "ERROR",
+          `Error wiring app browser-window-created instance: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+  };
+
+  if (rawElectron.app && typeof rawElectron.app.on === "function") {
+    try {
+      rawElectron.app.on("browser-window-created", onAppBrowserWindowCreated);
+      addCleanup(() => {
+        rawElectron.app?.removeListener?.(
+          "browser-window-created",
+          onAppBrowserWindowCreated,
+        );
+      });
+    } catch (err) {
+      logBoot(
+        "WARN",
+        `Failed to attach app browser-window-created listener: ${formatErrorDetail(err)}`,
+      );
+    }
+  }
+
+  const proxiedBrowserWindow = rawElectron.BrowserWindow
+    ? getCachedWindowProxy(rawElectron.BrowserWindow, {
+        construct(target, args, newTarget) {
+          const win = Reflect.construct(
+            target,
+            args,
+            newTarget,
+          ) as LauncherBrowserWindowLike;
+          try {
+            hookBrowserWindowInstance(win);
+          } catch (err) {
+            logBoot(
+              "ERROR",
+              `Error wiring BrowserWindow instance: ${formatErrorDetail(err)}`,
+            );
+          }
+          return win;
+        },
+        get(target, prop) {
+          return Reflect.get(target, prop, target);
+        },
+      })
+    : undefined;
+
+  const electronOverrides: Record<PropertyKey, unknown> = {};
+  if (proxiedBrowserWindow) electronOverrides.BrowserWindow = proxiedBrowserWindow;
+  if (proxiedProtocol) electronOverrides.protocol = proxiedProtocol;
+  if (proxiedApp) electronOverrides.app = proxiedApp;
+
+  const cachedElectronProxy = createSafeObjectProxy(
+    rawElectron,
+    electronOverrides,
+    { bindMethods: false },
+  );
+
+  const moduleInternal = Module as unknown as {
+    _load: (request: string, parent: unknown, isMain: boolean) => unknown;
+  };
+  const originalModuleLoad = moduleInternal._load;
+  const patchedModuleLoad = function (
+    this: unknown,
+    request: string,
+    parent: unknown,
+    isMain: boolean,
+  ): unknown {
+    if (request === "electron") {
+      return cachedElectronProxy;
+    }
+    return originalModuleLoad.call(this, request, parent, isMain);
+  };
+  try {
+    moduleInternal._load = patchedModuleLoad;
+    addCleanup(() => {
+      if (moduleInternal._load === patchedModuleLoad) {
+        moduleInternal._load = originalModuleLoad;
+      }
+    });
+  } catch (err) {
+    logBoot("WARN", `Failed to patch Module._load: ${formatErrorDetail(err)}`);
+  }
+
+  if (electronCacheKey && reqFn?.cache?.[electronCacheKey]) {
+    try {
+      const origModuleEntry = reqFn.cache[electronCacheKey]!;
+      const proxiedModuleEntry = createSafeObjectProxy(
+        origModuleEntry,
+        { exports: cachedElectronProxy },
+        { bindMethods: false },
+      );
+      reqFn.cache[electronCacheKey] = proxiedModuleEntry;
+      addCleanup(() => {
+        if (
+          electronCacheKey &&
+          reqFn?.cache?.[electronCacheKey] === proxiedModuleEntry
+        ) {
+          reqFn.cache[electronCacheKey] = origModuleEntry;
+        }
+      });
+    } catch (err) {
+      logBoot(
+        "WARN",
+        `Failed to proxy require.cache["${electronCacheKey}"]: ${formatErrorDetail(err)}`,
+      );
+    }
+  }
+
+  logBoot(
+    "INFO",
+    "Installed Layer 2 Electron 40 proxies (BrowserWindow, protocol, app, Module._load)",
+  );
+}

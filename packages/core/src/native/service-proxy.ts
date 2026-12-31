@@ -25,6 +25,7 @@ import {
   getInitRecord,
   getNativeRelay,
   getRecordedProxy,
+  getRelayState,
   markInitialized,
   recordProxy,
   type NativeRelay,
@@ -128,11 +129,24 @@ export function parseDjinniArgcError(
   return undefined;
 }
 
+export interface SessionInitObservedEvent {
+  readonly uin: string;
+  readonly uid?: string;
+  readonly session: NodeIQQNTWrapperSessionLike;
+  readonly source: "init" | "onLine";
+  readonly rawConfig?: Record<string, unknown>;
+}
+
 export interface ServiceProxyOptions {
   relay?: NativeRelay;
   bridge?: DualBridge;
   onWarn?: (message: string, meta?: Record<string, unknown>) => void;
   defaultOrigin?: KernelOrigin;
+  onSessionInitObserved?: (event: SessionInitObservedEvent) => void;
+  onSessionOffline?: (
+    session: NodeIQQNTWrapperSessionLike,
+    reason: "offLine" | "close",
+  ) => void;
 }
 
 function invokeWithContractGuard<TResult>(
@@ -280,11 +294,16 @@ export function wrapEngineProxy(
   };
 
   const proxy = new Proxy(rawEngine, {
-    get(target, prop, receiver) {
+    get(target, prop) {
+      const desc = Reflect.getOwnPropertyDescriptor(target, prop);
+      if (desc && !desc.configurable && !desc.writable && "value" in desc) {
+        return desc.value;
+      }
       if (prop === "initWithDeskTopConfig" || prop === "initWithMobileConfig") {
         return (...args: unknown[]) => guardedInit(prop, args);
       }
-      const value = Reflect.get(target, prop, receiver);
+      // Use `target` as receiver so V8/N-API native getters never throw Illegal invocation.
+      const value = Reflect.get(target, prop, target);
       if (typeof value === "function" && typeof prop === "string") {
         return (...args: unknown[]) =>
           invokeWithContractGuard(
@@ -331,11 +350,319 @@ function discoverServiceNames(rawSession: Record<string, unknown>): string[] {
 }
 
 const SESSION_WRAPPER_META_KEY = Symbol.for("y7nt.sessionProxyWrapper");
+const SESSION_INIT_OBSERVERS_META_KEY = Symbol.for("y7nt.sessionInitObservers");
+const SESSION_OFFLINE_OBSERVERS_META_KEY = Symbol.for("y7nt.sessionOfflineObservers");
+const SESSION_PATCHED_METHODS_KEY = Symbol.for("y7nt.sessionPatchedMethods");
+const SESSION_LAST_IDENTITY_KEY = Symbol.for("y7nt.sessionLastIdentity");
+
+type SessionInitObserverFn = (event: SessionInitObservedEvent) => void;
+type SessionOfflineObserverFn = (
+  session: NodeIQQNTWrapperSessionLike,
+  reason: "offLine" | "close",
+) => void;
+
+function parsePositiveUin(value: unknown): string {
+  if (typeof value === "number") {
+    return Number.isFinite(value) && value > 0
+      ? String(Math.trunc(value))
+      : "";
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed) {
+      return "";
+    }
+    if (/^\d+$/.test(trimmed)) {
+      const parsed = Number(trimmed);
+      return Number.isFinite(parsed) && parsed > 0 ? trimmed : "";
+    }
+    const parsed = Number(trimmed);
+    if (Number.isFinite(parsed) && parsed > 0 && !Number.isNaN(parsed)) {
+      return String(Math.trunc(parsed));
+    }
+  }
+  return "";
+}
+
+function tryCallStringGetter(
+  target: Record<string, unknown>,
+  method: string,
+): string | undefined {
+  try {
+    const fn = Reflect.get(target, method, target);
+    if (typeof fn !== "function") {
+      return undefined;
+    }
+    const val = fn.call(target);
+    if (typeof val === "number" && Number.isFinite(val) && val > 0) {
+      return String(Math.trunc(val));
+    }
+    if (typeof val === "string" && val.trim().length > 0) {
+      return val.trim();
+    }
+  } catch {
+    // Native getter may fail before init; ignore safely.
+  }
+  return undefined;
+}
+
+function extractIdentityFromConfig(
+  rawSession: NodeIQQNTWrapperSessionLike,
+  config: unknown,
+  fallback?: { uin: string; uid?: string },
+): { uin: string; uid?: string; rawConfig?: Record<string, unknown> } | undefined {
+  const rec =
+    config && typeof config === "object"
+      ? (config as Record<string, unknown>)
+      : undefined;
+
+  let uin = "";
+  let uid: string | undefined;
+
+  if (rec) {
+    uin =
+      parsePositiveUin(rec.selfUin) ||
+      parsePositiveUin(rec.uin) ||
+      parsePositiveUin(rec.accountUin);
+    const uidCandidate = rec.selfUid ?? rec.uid;
+    if (typeof uidCandidate === "string" && uidCandidate.trim().length > 0) {
+      uid = uidCandidate.trim();
+    }
+  }
+
+  if (!uin) {
+    uin =
+      parsePositiveUin(tryCallStringGetter(rawSession, "getUin")) ||
+      fallback?.uin ||
+      "";
+  }
+  if (!uid) {
+    uid = tryCallStringGetter(rawSession, "getUid") || fallback?.uid;
+  }
+
+  if (!uin && !uid) {
+    return undefined;
+  }
+  return {
+    uin,
+    ...(uid ? { uid } : {}),
+    ...(rec ? { rawConfig: rec } : {}),
+  };
+}
+
+function findPropertyDescriptor(
+  target: object,
+  prop: string,
+): { owner: object; desc: PropertyDescriptor; isOwn: boolean } | undefined {
+  const own = Object.getOwnPropertyDescriptor(target, prop);
+  if (own) {
+    return { owner: target, desc: own, isOwn: true };
+  }
+  let proto = Object.getPrototypeOf(target);
+  while (proto && proto !== Object.prototype) {
+    const desc = Object.getOwnPropertyDescriptor(proto, prop);
+    if (desc) {
+      return { owner: proto, desc, isOwn: false };
+    }
+    proto = Object.getPrototypeOf(proto);
+  }
+  return undefined;
+}
+
+function tryPatchNativeMethod(
+  target: Record<string, unknown>,
+  methodName: string,
+  createWrapper: (original: (...args: unknown[]) => unknown) => (...args: unknown[]) => unknown,
+  patchedSet: Set<string>,
+): boolean {
+  if (patchedSet.has(methodName)) {
+    return true;
+  }
+
+  const found = findPropertyDescriptor(target, methodName);
+  if (!found) {
+    return false;
+  }
+  if (!("value" in found.desc) || typeof found.desc.value !== "function") {
+    return false;
+  }
+
+  const original = found.desc.value as (...args: unknown[]) => unknown;
+  const wrapped = createWrapper(original);
+
+  try {
+    if (found.isOwn) {
+      if (found.desc.writable) {
+        target[methodName] = wrapped;
+        patchedSet.add(methodName);
+        return true;
+      }
+      if (found.desc.configurable) {
+        Object.defineProperty(target, methodName, {
+          ...found.desc,
+          value: wrapped,
+        });
+        patchedSet.add(methodName);
+        return true;
+      }
+      // Frozen / non-writable & non-configurable native method: skip safely.
+      return false;
+    }
+
+    // Method lives on prototype: shadow safely on instance only if extensible.
+    if (!Object.isExtensible(target)) {
+      return false;
+    }
+    Object.defineProperty(target, methodName, {
+      value: wrapped,
+      writable: true,
+      configurable: true,
+      enumerable: false,
+    });
+    patchedSet.add(methodName);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function registerAndObserveSessionMethods(
+  rawSession: NodeIQQNTWrapperSessionLike,
+  options: ServiceProxyOptions,
+  relay: NativeRelay,
+): void {
+  const state = getRelayState(rawSession, relay);
+
+  let initObservers = state.meta.get(SESSION_INIT_OBSERVERS_META_KEY) as
+    | Set<SessionInitObserverFn>
+    | undefined;
+  if (!initObservers) {
+    initObservers = new Set<SessionInitObserverFn>();
+    state.meta.set(SESSION_INIT_OBSERVERS_META_KEY, initObservers);
+  }
+
+  let offlineObservers = state.meta.get(SESSION_OFFLINE_OBSERVERS_META_KEY) as
+    | Set<SessionOfflineObserverFn>
+    | undefined;
+  if (!offlineObservers) {
+    offlineObservers = new Set<SessionOfflineObserverFn>();
+    state.meta.set(SESSION_OFFLINE_OBSERVERS_META_KEY, offlineObservers);
+  }
+
+  if (options.onSessionInitObserved) {
+    initObservers.add(options.onSessionInitObserved);
+  }
+  if (options.onSessionOffline) {
+    offlineObservers.add(options.onSessionOffline);
+  }
+
+  let patchedSet = state.meta.get(SESSION_PATCHED_METHODS_KEY) as
+    | Set<string>
+    | undefined;
+  if (!patchedSet) {
+    patchedSet = new Set<string>();
+    state.meta.set(SESSION_PATCHED_METHODS_KEY, patchedSet);
+  }
+
+  const notifyIdentity = (
+    source: "init" | "onLine",
+    configArg: unknown,
+  ): void => {
+    const prev = state.meta.get(SESSION_LAST_IDENTITY_KEY) as
+      | { uin: string; uid?: string }
+      | undefined;
+    const extracted = extractIdentityFromConfig(rawSession, configArg, prev);
+    if (!extracted) {
+      return;
+    }
+    state.meta.set(SESSION_LAST_IDENTITY_KEY, {
+      uin: extracted.uin,
+      uid: extracted.uid,
+    });
+    const event: SessionInitObservedEvent = {
+      uin: extracted.uin,
+      ...(extracted.uid ? { uid: extracted.uid } : {}),
+      session: rawSession,
+      source,
+      ...(extracted.rawConfig ? { rawConfig: extracted.rawConfig } : {}),
+    };
+    for (const obs of [...initObservers]) {
+      try {
+        obs(event);
+      } catch (err) {
+        options.onWarn?.("Error in onSessionInitObserved callback", {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+  };
+
+  const notifyOffline = (reason: "offLine" | "close"): void => {
+    for (const obs of [...offlineObservers]) {
+      try {
+        obs(rawSession, reason);
+      } catch (err) {
+        options.onWarn?.(`Error in onSessionOffline(${reason}) callback`, {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+  };
+
+  tryPatchNativeMethod(
+    rawSession,
+    "init",
+    (original) =>
+      function y7ntObservedSessionInit(this: unknown, ...args: unknown[]) {
+        const result = original.apply(this, args);
+        notifyIdentity("init", args[0]);
+        return result;
+      },
+    patchedSet,
+  );
+
+  tryPatchNativeMethod(
+    rawSession,
+    "onLine",
+    (original) =>
+      function y7ntObservedSessionOnLine(this: unknown, ...args: unknown[]) {
+        const result = original.apply(this, args);
+        notifyIdentity("onLine", args[0]);
+        return result;
+      },
+    patchedSet,
+  );
+
+  tryPatchNativeMethod(
+    rawSession,
+    "offLine",
+    (original) =>
+      function y7ntObservedSessionOffLine(this: unknown, ...args: unknown[]) {
+        const result = original.apply(this, args);
+        notifyOffline("offLine");
+        return result;
+      },
+    patchedSet,
+  );
+
+  tryPatchNativeMethod(
+    rawSession,
+    "close",
+    (original) =>
+      function y7ntObservedSessionClose(this: unknown, ...args: unknown[]) {
+        const result = original.apply(this, args);
+        notifyOffline("close");
+        return result;
+      },
+    patchedSet,
+  );
+}
 
 /**
  * Wraps `NodeIQQNTWrapperSession` with duplicate `init()` protection,
  * `get*Service()` discovery & caching (including `getAIService`), zero-copy
- * `Buffer`/`Uint8Array` passthrough, and `KernelContractError` wrapping.
+ * `Buffer`/`Uint8Array` passthrough, safe non-destructive `init`/`onLine`/
+ * `offLine`/`close` observation, and `KernelContractError` wrapping.
  */
 export function wrapSessionProxy(
   rawSession: NodeIQQNTWrapperSessionLike,
@@ -351,8 +678,14 @@ export function wrapSessionProxy(
     typeof stateMap === "object" &&
     SESSION_WRAPPER_META_KEY in stateMap
   ) {
+    // Still register any newly supplied observers without double-wrapping.
+    if (options.onSessionInitObserved || options.onSessionOffline) {
+      registerAndObserveSessionMethods(rawSession, options, relay);
+    }
     return stateMap;
   }
+
+  registerAndObserveSessionMethods(rawSession, options, relay);
 
   const serviceCache = new Map<string, KernelServiceProxy>();
 
@@ -392,7 +725,12 @@ export function wrapSessionProxy(
   };
 
   const proxy = new Proxy(rawSession, {
-    get(target, prop, receiver) {
+    get(target, prop) {
+      const desc = Reflect.getOwnPropertyDescriptor(target, prop);
+      if (desc && !desc.configurable && !desc.writable && "value" in desc) {
+        return desc.value;
+      }
+
       if (prop === "init") {
         return (...args: unknown[]) => {
           const existing = getInitRecord(rawSession, SESSION_INIT_KEY, relay);
@@ -418,25 +756,23 @@ export function wrapSessionProxy(
         };
       }
 
-      if (typeof prop === "string") {
-        const value = Reflect.get(target, prop, receiver);
-        if (typeof value === "function") {
-          return (...args: unknown[]) =>
-            invokeWithContractGuard(
-              "NodeIQQNTWrapperSession",
-              target,
-              prop,
-              args,
-              {
-                bridge: options.bridge,
-                defaultOrigin: options.defaultOrigin ?? "host",
-              },
-            );
-        }
-        return value;
+      // Use `target` as receiver so V8/N-API native getters never throw Illegal invocation.
+      const value = Reflect.get(target, prop, target);
+      if (typeof prop === "string" && typeof value === "function") {
+        return (...args: unknown[]) =>
+          invokeWithContractGuard(
+            "NodeIQQNTWrapperSession",
+            target,
+            prop,
+            args,
+            {
+              bridge: options.bridge,
+              defaultOrigin: options.defaultOrigin ?? "host",
+            },
+          );
       }
 
-      return Reflect.get(target, prop, receiver);
+      return value;
     },
   });
 
@@ -453,16 +789,134 @@ export function wrapSessionProxy(
   return recordProxy(rawSession, wrapper, "session", relay);
 }
 
+function isNonConfigurableReadOnlyData(target: object, prop: PropertyKey): boolean {
+  const desc = Reflect.getOwnPropertyDescriptor(target, prop);
+  return Boolean(desc && !desc.configurable && !desc.writable && "value" in desc);
+}
+
+function wrapEngineCtorProxy(
+  engineCtor: NonNullable<WrapperExports["NodeIQQNTWrapperEngine"]>,
+  options: ServiceProxyOptions & {
+    onEngine?: (
+      engine: NodeIQQNTWrapperEngineLike,
+      rawEngine: NodeIQQNTWrapperEngineLike,
+    ) => void;
+  },
+): NonNullable<WrapperExports["NodeIQQNTWrapperEngine"]> {
+  return new Proxy(engineCtor, {
+    get(target, prop) {
+      if (isNonConfigurableReadOnlyData(target, prop)) {
+        return Reflect.get(target, prop, target);
+      }
+      if (prop === "get") {
+        const origGet = Reflect.get(target, prop, target);
+        if (typeof origGet !== "function") {
+          return origGet;
+        }
+        return function y7ntWrappedEngineGet(this: unknown, ...args: unknown[]) {
+          const rawEngine = (origGet as (...a: unknown[]) => unknown).apply(
+            target,
+            args,
+          ) as NodeIQQNTWrapperEngineLike;
+          if (rawEngine && typeof rawEngine === "object") {
+            const engineProxy = wrapEngineProxy(rawEngine, options);
+            options.onEngine?.(engineProxy, rawEngine);
+          }
+          // CRITICAL: return the RAW N-API instance so C++ napi_unwrap NEVER fails.
+          return rawEngine;
+        };
+      }
+      return Reflect.get(target, prop, target);
+    },
+    construct(target, argArray, newTarget) {
+      const rawEngine = Reflect.construct(
+        target as unknown as new (...args: unknown[]) => NodeIQQNTWrapperEngineLike,
+        argArray,
+        newTarget,
+      );
+      if (rawEngine && typeof rawEngine === "object") {
+        const engineProxy = wrapEngineProxy(rawEngine, options);
+        options.onEngine?.(engineProxy, rawEngine);
+      }
+      // CRITICAL: return the RAW N-API instance so C++ napi_unwrap NEVER fails.
+      return rawEngine;
+    },
+  });
+}
+
+function wrapSessionCtorProxy(
+  sessionCtor: NonNullable<WrapperExports["NodeIQQNTWrapperSession"]>,
+  options: ServiceProxyOptions & {
+    onSession?: (
+      session: SessionProxyWrapper,
+      rawSession: NodeIQQNTWrapperSessionLike,
+    ) => void;
+  },
+): NonNullable<WrapperExports["NodeIQQNTWrapperSession"]> {
+  const interceptFactory = (
+    target: object,
+    orig: (...args: unknown[]) => unknown,
+  ) =>
+    function y7ntWrappedSessionFactory(this: unknown, ...args: unknown[]) {
+      const rawSession = orig.apply(target, args) as NodeIQQNTWrapperSessionLike;
+      if (rawSession && typeof rawSession === "object") {
+        const sessionWrapper = wrapSessionProxy(rawSession, options);
+        options.onSession?.(sessionWrapper, rawSession);
+      }
+      // CRITICAL: return the RAW N-API instance so C++ napi_unwrap NEVER fails.
+      return rawSession;
+    };
+
+  return new Proxy(sessionCtor, {
+    get(target, prop) {
+      if (isNonConfigurableReadOnlyData(target, prop)) {
+        return Reflect.get(target, prop, target);
+      }
+      if (prop === "create" || prop === "getNTWrapperSession") {
+        const orig = Reflect.get(target, prop, target);
+        if (typeof orig !== "function") {
+          return orig;
+        }
+        return interceptFactory(target, orig as (...args: unknown[]) => unknown);
+      }
+      return Reflect.get(target, prop, target);
+    },
+    construct(target, argArray, newTarget) {
+      const rawSession = Reflect.construct(
+        target as unknown as new (...args: unknown[]) => NodeIQQNTWrapperSessionLike,
+        argArray,
+        newTarget,
+      );
+      if (rawSession && typeof rawSession === "object") {
+        const sessionWrapper = wrapSessionProxy(rawSession, options);
+        options.onSession?.(sessionWrapper, rawSession);
+      }
+      // CRITICAL: return the RAW N-API instance so C++ napi_unwrap NEVER fails.
+      return rawSession;
+    },
+  });
+}
+
 /**
- * Convenience helper that safely wraps `wrapper.node` exports so calls to
- * `NodeIQQNTWrapperEngine.get()` and `NodeIQQNTWrapperSession.create()` yield
- * guarded proxies without double-wrapping across HMR reloads.
+ * Safely wraps `wrapper.node` exports with a `Proxy` (never shallow-spreading
+ * C++ class constructors or non-enumerable native exports).
+ *
+ * Calls to `NodeIQQNTWrapperEngine.get()` / `new NodeIQQNTWrapperEngine()` and
+ * `NodeIQQNTWrapperSession.create()` / `getNTWrapperSession()` / `new ...`
+ * observe and attach guarded proxies internally while ALWAYS returning the
+ * **RAW** N-API instance to the caller (`major.node`) so `napi_unwrap` never fails.
  */
 export function wrapWrapperExports(
   rawExports: WrapperExports,
   options: ServiceProxyOptions & {
-    onEngine?: (engine: NodeIQQNTWrapperEngineLike) => void;
-    onSession?: (session: SessionProxyWrapper) => void;
+    onEngine?: (
+      engine: NodeIQQNTWrapperEngineLike,
+      rawEngine: NodeIQQNTWrapperEngineLike,
+    ) => void;
+    onSession?: (
+      session: SessionProxyWrapper,
+      rawSession: NodeIQQNTWrapperSessionLike,
+    ) => void;
   } = {},
 ): WrapperExports {
   const relay = options.relay ?? getNativeRelay();
@@ -471,32 +925,34 @@ export function wrapWrapperExports(
     return cached;
   }
 
-  const wrapped: WrapperExports = { ...rawExports };
+  const origEngineCtor = rawExports.NodeIQQNTWrapperEngine;
+  const proxiedEngineCtor =
+    origEngineCtor &&
+    (typeof origEngineCtor === "object" || typeof origEngineCtor === "function")
+      ? wrapEngineCtorProxy(origEngineCtor, options)
+      : undefined;
 
-  if (rawExports.NodeIQQNTWrapperEngine?.get) {
-    const engineCtor = rawExports.NodeIQQNTWrapperEngine;
-    wrapped.NodeIQQNTWrapperEngine = {
-      ...engineCtor,
-      get() {
-        const engine = wrapEngineProxy(engineCtor.get(), options);
-        options.onEngine?.(engine);
-        return engine;
-      },
-    };
-  }
+  const origSessionCtor = rawExports.NodeIQQNTWrapperSession;
+  const proxiedSessionCtor =
+    origSessionCtor &&
+    (typeof origSessionCtor === "object" || typeof origSessionCtor === "function")
+      ? wrapSessionCtorProxy(origSessionCtor, options)
+      : undefined;
 
-  if (rawExports.NodeIQQNTWrapperSession?.create) {
-    const sessionCtor = rawExports.NodeIQQNTWrapperSession;
-    wrapped.NodeIQQNTWrapperSession = {
-      ...sessionCtor,
-      create() {
-        const raw = sessionCtor.create!();
-        const sessionWrapper = wrapSessionProxy(raw, options);
-        options.onSession?.(sessionWrapper);
-        return sessionWrapper.proxy;
-      },
-    };
-  }
+  const wrapped = new Proxy(rawExports, {
+    get(target, prop) {
+      if (isNonConfigurableReadOnlyData(target, prop)) {
+        return Reflect.get(target, prop, target);
+      }
+      if (prop === "NodeIQQNTWrapperEngine" && proxiedEngineCtor) {
+        return proxiedEngineCtor;
+      }
+      if (prop === "NodeIQQNTWrapperSession" && proxiedSessionCtor) {
+        return proxiedSessionCtor;
+      }
+      return Reflect.get(target, prop, target);
+    },
+  });
 
   return recordProxy(rawExports, wrapped, "wrapper", relay);
 }

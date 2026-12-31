@@ -66,15 +66,37 @@ export interface IpcBusLogger {
   error?(message: string, meta?: unknown): void;
 }
 
+export type IpcSnapshotMode = "shallow" | "deep-clone";
+
+export interface IpcObserveOptions {
+  direction?: IpcDirection;
+  pluginId?: string;
+  /**
+   * Snapshot isolation mode for read-only observers.
+   * - `"shallow"`: freezes only the outer packet & args array (zero-copy for `Uint8Array`/`Buffer`).
+   * - `"deep-clone"`: recursively clones and freezes payload arguments.
+   * Defaults to `"shallow"` for wildcard `"*"` observers and `"deep-clone"` otherwise (unless overridden on `IpcBusOptions`).
+   */
+  snapshotMode?: IpcSnapshotMode;
+}
+
 export interface IpcBusOptions {
   logger?: IpcBusLogger;
   observeTimeoutMs?: number;
   transformTimeoutMs?: number;
   maxAuditEntries?: number;
   maxReentryDepth?: number;
+  /** Default snapshot mode for `observe()` taps when not specified per observer. */
+  snapshotMode?: IpcSnapshotMode;
 }
 
 export interface ExtendedIpcBus extends IpcBus {
+  /** Registers a read-only observer tap on a channel or "*" wildcard. */
+  observe<TPayload = unknown>(
+    channel: string,
+    handler: IpcObserveHandler<TPayload>,
+    options?: IpcObserveOptions,
+  ): EffectDisposer;
   /** Hooks `webContents.send` and `webContents.emit` (double-wrap guarded via WeakSet). */
   attachWebContents(wc: IpcWebContentsLike): boolean;
   /** Hooks `session.emit('-ipc-message', ...)` with array-listener support (WeakSet guarded). */
@@ -248,6 +270,7 @@ interface ObserverRecord {
   handler: IpcObserveHandler;
   direction?: IpcDirection;
   pluginId?: string;
+  snapshotMode: IpcSnapshotMode;
 }
 
 interface TransformRecord {
@@ -313,16 +336,21 @@ export function createIpcBus(options?: IpcBusOptions): ExtendedIpcBus {
     }
   };
 
-  const observe: IpcBus["observe"] = (channel, handler, opts) => {
+  const observe: ExtendedIpcBus["observe"] = (channel, handler, opts) => {
     let set = observers.get(channel);
     if (!set) {
       set = new Set();
       observers.set(channel, set);
     }
+    const snapshotMode: IpcSnapshotMode =
+      opts?.snapshotMode ??
+      options?.snapshotMode ??
+      (channel === "*" ? "shallow" : "deep-clone");
     const record: ObserverRecord = {
       handler: handler as IpcObserveHandler,
       direction: opts?.direction,
       pluginId: opts?.pluginId,
+      snapshotMode,
     };
     set.add(record);
     return () => {
@@ -424,11 +452,23 @@ export function createIpcBus(options?: IpcBusOptions): ExtendedIpcBus {
     return als.run(nextCtx, () => {
       // 1. Read-only observers (fire-and-forget isolated if async, caught if sync)
       const matchedObservers = collectObservers(packet);
+      let cachedShallowSnapshot: Readonly<IpcPacket<unknown>> | undefined;
       for (const obs of matchedObservers) {
-        const snapshot = Object.freeze({
-          ...packet,
-          args: cloneAndFreeze(packet.args),
-        });
+        let snapshot: Readonly<IpcPacket<unknown>>;
+        if (obs.snapshotMode === "shallow") {
+          if (!cachedShallowSnapshot) {
+            cachedShallowSnapshot = Object.freeze({
+              ...packet,
+              args: Object.freeze(packet.args.slice()) as unknown[],
+            });
+          }
+          snapshot = cachedShallowSnapshot;
+        } else {
+          snapshot = Object.freeze({
+            ...packet,
+            args: cloneAndFreeze(packet.args),
+          });
+        }
         try {
           const maybePromise = obs.handler(snapshot);
           if (maybePromise && typeof (maybePromise as Promise<void>).then === "function") {
@@ -541,13 +581,25 @@ export function createIpcBus(options?: IpcBusOptions): ExtendedIpcBus {
     };
 
     return await als.run(nextCtx, async () => {
-      // 1. Read-only observers (isolated with clone+freeze, try/catch, and timeout)
+      // 1. Read-only observers (isolated with shallow/deep-clone snapshot, try/catch, and timeout)
       const matchedObservers = collectObservers(packet as IpcPacket<unknown>);
+      let cachedShallowSnapshot: Readonly<IpcPacket<unknown>> | undefined;
       for (const obs of matchedObservers) {
-        const snapshot = Object.freeze({
-          ...packet,
-          args: cloneAndFreeze(packet.args),
-        });
+        let snapshot: Readonly<IpcPacket<unknown>>;
+        if (obs.snapshotMode === "shallow") {
+          if (!cachedShallowSnapshot) {
+            cachedShallowSnapshot = Object.freeze({
+              ...packet,
+              args: Object.freeze(packet.args.slice()) as TPayload[],
+            }) as Readonly<IpcPacket<unknown>>;
+          }
+          snapshot = cachedShallowSnapshot;
+        } else {
+          snapshot = Object.freeze({
+            ...packet,
+            args: cloneAndFreeze(packet.args),
+          }) as Readonly<IpcPacket<unknown>>;
+        }
         try {
           await runWithTimeout(
             () => obs.handler(snapshot),

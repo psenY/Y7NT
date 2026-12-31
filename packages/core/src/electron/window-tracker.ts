@@ -193,6 +193,8 @@ export function createWindowTracker(): WindowTracker {
     createdAt: number,
   ): ExtendedTrackedWindow => {
     const wc = win.webContents;
+    const wcId = wc.id;
+    const winId = win.id;
     const readUrl = (): string => {
       try {
         return wc.isDestroyed() ? "" : wc.getURL();
@@ -207,9 +209,23 @@ export function createWindowTracker(): WindowTracker {
         return "";
       }
     };
+    const safeIsDestroyed = (): boolean => {
+      try {
+        return Boolean(win.isDestroyed() || wc.isDestroyed());
+      } catch {
+        return true;
+      }
+    };
+    const safeIsVisible = (): boolean => {
+      try {
+        return !win.isDestroyed() && win.isVisible();
+      } catch {
+        return false;
+      }
+    };
     return {
-      id: win.id,
-      webContentsId: wc.id,
+      id: winId,
+      webContentsId: wcId,
       get role(): WindowRole {
         return classifyWindowRole(readUrl(), readTitle());
       },
@@ -223,13 +239,17 @@ export function createWindowTracker(): WindowTracker {
         return readTitle();
       },
       createdAt,
-      isDestroyed: () => win.isDestroyed() || wc.isDestroyed(),
-      isVisible: () => !win.isDestroyed() && win.isVisible(),
+      isDestroyed: safeIsDestroyed,
+      isVisible: safeIsVisible,
       send: (channel: string, ...args: unknown[]) => {
-        if (win.isDestroyed() || wc.isDestroyed()) {
+        if (safeIsDestroyed()) {
           return;
         }
-        wc.send(channel, ...args);
+        try {
+          wc.send(channel, ...args);
+        } catch {
+          // Ignore send errors on tearing-down webContents.
+        }
       },
     };
   };
@@ -238,8 +258,16 @@ export function createWindowTracker(): WindowTracker {
     const entry = byWindowId.get(windowId);
     if (!entry) return;
     byWindowId.delete(windowId);
-    byWebContentsId.delete(entry.win.webContents.id);
-    entry.cleanup();
+    try {
+      byWebContentsId.delete(entry.snapshot.webContentsId);
+    } catch {
+      // Safe guard during Electron 40 teardown.
+    }
+    try {
+      entry.cleanup();
+    } catch {
+      // Safe guard if window/webContents already destroyed.
+    }
     if (notify) {
       for (const handler of [...destroyedHandlers]) {
         try {
@@ -254,7 +282,13 @@ export function createWindowTracker(): WindowTracker {
   const pruneDestroyed = (): void => {
     const deadIds: number[] = [];
     for (const [id, entry] of byWindowId) {
-      if (entry.win.isDestroyed() || entry.win.webContents.isDestroyed()) {
+      let dead = false;
+      try {
+        dead = entry.snapshot.isDestroyed();
+      } catch {
+        dead = true;
+      }
+      if (dead) {
         deadIds.push(id);
       }
     }
@@ -264,27 +298,37 @@ export function createWindowTracker(): WindowTracker {
   };
 
   const trackWindow = (win: BrowserWindowLike): ExtendedTrackedWindow => {
-    const existing = byWindowId.get(win.id);
-    if (existing && !existing.win.isDestroyed()) {
-      return existing.snapshot;
-    }
-    if (trackedWindowObjects.has(win) && existing) {
-      return existing.snapshot;
+    const winId = win.id;
+    const existing = byWindowId.get(winId);
+    if (existing) {
+      let existingDestroyed = false;
+      try {
+        existingDestroyed = existing.snapshot.isDestroyed();
+      } catch {
+        existingDestroyed = true;
+      }
+      if (!existingDestroyed) {
+        return existing.snapshot;
+      }
+      if (trackedWindowObjects.has(win)) {
+        return existing.snapshot;
+      }
     }
 
     const wc = win.webContents;
+    const wcId = wc.id;
     const createdAt = Date.now();
     const snapshot = buildSnapshot(win, createdAt);
 
     let cleaned = false;
     const onClosed = (): void => {
-      removeEntry(win.id, true);
+      removeEntry(winId, true);
     };
     const onDestroyed = (): void => {
-      removeEntry(win.id, true);
+      removeEntry(winId, true);
     };
     const onDomReady = (): void => {
-      if (win.isDestroyed() || wc.isDestroyed()) return;
+      if (snapshot.isDestroyed()) return;
       for (const handler of [...domReadyHandlers]) {
         try {
           handler(snapshot);
@@ -297,15 +341,27 @@ export function createWindowTracker(): WindowTracker {
     const cleanup = (): void => {
       if (cleaned) return;
       cleaned = true;
-      win.removeListener?.("closed", onClosed);
-      wc.removeListener?.("destroyed", onDestroyed);
-      wc.removeListener?.("dom-ready", onDomReady);
+      try {
+        win.removeListener?.("closed", onClosed);
+      } catch {
+        // Ignore teardown errors on destroyed BrowserWindow.
+      }
+      try {
+        wc.removeListener?.("destroyed", onDestroyed);
+      } catch {
+        // Ignore teardown errors on destroyed WebContents.
+      }
+      try {
+        wc.removeListener?.("dom-ready", onDomReady);
+      } catch {
+        // Ignore teardown errors on destroyed WebContents.
+      }
     };
 
     const entry: TrackedEntry = { win, snapshot, cleanup };
     trackedWindowObjects.add(win);
-    byWindowId.set(win.id, entry);
-    byWebContentsId.set(wc.id, entry);
+    byWindowId.set(winId, entry);
+    byWebContentsId.set(wcId, entry);
 
     win.on("closed", onClosed);
     wc.on("destroyed", onDestroyed);

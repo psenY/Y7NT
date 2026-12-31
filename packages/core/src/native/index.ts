@@ -28,6 +28,8 @@ import {
   type SynthesizedIpcEvent,
 } from "./dual-bridge";
 import {
+  assignWrappedExportsInPlace,
+  canAssignExports,
   installDlopenHook as installRawDlopenHook,
   isWrapperNodeFilename,
   WRAPPER_NODE_BASENAME,
@@ -87,8 +89,25 @@ import {
   type KernelContractErrorKind,
   type ParsedDjinniArgcError,
   type ServiceProxyOptions,
+  type SessionInitObservedEvent,
   type SessionProxyWrapper,
 } from "./service-proxy";
+import {
+  onMsfPush,
+  onSendOidbReply,
+  onSendSSOReply,
+  RAW_PROTOCOL_ARGC,
+  sendMsfRequest,
+  sendSsoCmdReqByContend,
+  sendSSORequest,
+  type NodeIKernelECDHServiceLike,
+  type NodeIKernelMSFServiceLike,
+  type NodeIKernelMsgRawProtocolLike,
+  type RawProtocolEventMeta,
+  type RawProtocolObserveOptions,
+  type RawProtocolObserver,
+  type RawProtocolServiceInput,
+} from "./raw-protocol";
 import {
   classifyServiceTier,
   SessionLifecycleMachine,
@@ -113,6 +132,8 @@ export {
   // dlopen-hook
   WRAPPER_NODE_BASENAME,
   isWrapperNodeFilename,
+  canAssignExports,
+  assignWrappedExportsInPlace,
   // multicast-hub
   NativeMulticastHub,
   normalizeServiceName,
@@ -139,6 +160,14 @@ export {
   AccountIsolateManager,
   // dual-bridge
   DualBridge,
+  // raw-protocol
+  RAW_PROTOCOL_ARGC,
+  sendMsfRequest,
+  sendSSORequest,
+  sendSsoCmdReqByContend,
+  onMsfPush,
+  onSendOidbReply,
+  onSendSSOReply,
 };
 
 export type {
@@ -163,7 +192,16 @@ export type {
   KernelContractErrorInfo,
   ParsedDjinniArgcError,
   ServiceProxyOptions,
+  SessionInitObservedEvent,
   SessionProxyWrapper,
+  // raw-protocol
+  NodeIKernelMSFServiceLike,
+  NodeIKernelECDHServiceLike,
+  NodeIKernelMsgRawProtocolLike,
+  RawProtocolServiceInput,
+  RawProtocolEventMeta,
+  RawProtocolObserver,
+  RawProtocolObserveOptions,
   // session-lifecycle
   SessionLifecycleState,
   LoginTransitionInput,
@@ -196,6 +234,8 @@ export interface NativeKernelHostOptions {
   onWarn?: (message: string, meta?: Record<string, unknown>) => void;
   /** Optional error sink for lifecycle/hook callbacks. */
   onError?: (error: unknown, scope: string) => void;
+  /** Optional observer fired when `rawSession.init(cfg)` / `onLine()` reveals identity. */
+  onSessionInitObserved?: (event: SessionInitObservedEvent) => void;
   /** Whether account isolate stores auto-persist atomically on `set`/`delete` (default `true`). */
   isolateAutoPersist?: boolean;
 }
@@ -206,6 +246,10 @@ export interface NativeKernelHost {
   readonly lifecycle: SessionLifecycleMachine;
   readonly bridge: DualBridge;
   readonly api: NativeKernelApi;
+  readonly isEngineAttached: boolean;
+  readonly isSessionAttached: boolean;
+  getRawEngine(): NodeIQQNTWrapperEngineLike | undefined;
+  getRawSession(): NodeIQQNTWrapperSessionLike | undefined;
   installDlopenHook(
     options?: Omit<InstallDlopenHookOptions, "relay">,
   ): DlopenHookDisposer;
@@ -241,13 +285,28 @@ export function createNativeKernelHost(
 
   const activeDisposers: EffectDisposer[] = [];
   let sessionWrapper: SessionProxyWrapper | undefined;
+  let rawSessionRef: NodeIQQNTWrapperSessionLike | undefined;
   let wrappedEngine: NodeIQQNTWrapperEngineLike | undefined;
+  let rawEngineRef: NodeIQQNTWrapperEngineLike | undefined;
   let wrappedExports: WrapperExports | undefined;
+
+  const handleSessionInitObserved = (event: SessionInitObservedEvent): void => {
+    options.onSessionInitObserved?.(event);
+    const activeSession = sessionWrapper?.proxy ?? event.session;
+    if (event.uin || event.uid) {
+      lifecycle.onLogin({
+        uin: event.uin,
+        ...(event.uid ? { uid: event.uid } : {}),
+        session: activeSession,
+      });
+    }
+  };
 
   const proxyOptions: ServiceProxyOptions = {
     relay,
     bridge,
     onWarn: options.onWarn,
+    onSessionInitObserved: handleSessionInitObserved,
   };
 
   const hub = new NativeMulticastHub({
@@ -293,6 +352,7 @@ export function createNativeKernelHost(
     onTeardownPreLogin: () => {
       hub.teardownTier("pre-login");
       sessionWrapper = undefined;
+      rawSessionRef = undefined;
     },
   });
 
@@ -301,6 +361,7 @@ export function createNativeKernelHost(
   ): NodeIQQNTWrapperEngineLike => {
     const engine = wrapEngineProxy(rawEngine, proxyOptions);
     wrappedEngine = engine;
+    rawEngineRef = rawEngine;
     lifecycle.onWrapperEngineInit(engine);
     return engine;
   };
@@ -311,6 +372,7 @@ export function createNativeKernelHost(
   ): SessionProxyWrapper => {
     const wrapped = wrapSessionProxy(rawSession, proxyOptions);
     sessionWrapper = wrapped;
+    rawSessionRef = rawSession;
     lifecycle.onSessionCreated(wrapped.proxy, identity);
     hub.syncNativeListeners();
     return wrapped;
@@ -319,12 +381,14 @@ export function createNativeKernelHost(
   const attachWrapper = (rawExports: WrapperExports): WrapperExports => {
     const wrapped = wrapWrapperExports(rawExports, {
       ...proxyOptions,
-      onEngine: (engine) => {
+      onEngine: (engine, rawEngine) => {
         wrappedEngine = engine;
+        rawEngineRef = rawEngine;
         lifecycle.onWrapperEngineInit(engine);
       },
-      onSession: (sw) => {
+      onSession: (sw, rawSession) => {
         sessionWrapper = sw;
+        rawSessionRef = rawSession;
         lifecycle.onSessionCreated(sw.proxy);
         hub.syncNativeListeners();
       },
@@ -342,8 +406,12 @@ export function createNativeKernelHost(
       ...hookOptions,
       relay,
       onError: hookOptions.onError ?? ((err, file) => options.onError?.(err, `dlopen:${file}`)),
+      wrapExports: (rawExports, event) => {
+        const attached = attachWrapper(rawExports);
+        const userWrapped = hookOptions.wrapExports?.(attached, event);
+        return userWrapped ?? attached;
+      },
       onWrapperLoaded: (event) => {
-        attachWrapper(event.exports);
         hookOptions.onWrapperLoaded?.(event);
       },
     });
@@ -404,6 +472,10 @@ export function createNativeKernelHost(
     isolateManager.disposeAll();
     lifecycle.dispose();
     bridge.clear();
+    sessionWrapper = undefined;
+    rawSessionRef = undefined;
+    wrappedEngine = undefined;
+    rawEngineRef = undefined;
   };
 
   return {
@@ -412,6 +484,14 @@ export function createNativeKernelHost(
     lifecycle,
     bridge,
     api,
+    get isEngineAttached() {
+      return wrappedEngine !== undefined;
+    },
+    get isSessionAttached() {
+      return sessionWrapper !== undefined;
+    },
+    getRawEngine: () => rawEngineRef,
+    getRawSession: () => rawSessionRef,
     installDlopenHook,
     getIsolate,
     attachWrapper,

@@ -4,13 +4,14 @@ import { createRequire } from "node:module";
 import vm from "node:vm";
 
 const require = createRequire(import.meta.url);
+const electronEntryPath = process.env.Y7NT_ELECTRON_MODULE || "../dist/electron/index.cjs";
 const {
   Y7NT_UI_VERSION,
   SETTING_ELEMENT_TAGS,
   serializeSettingsUiSource,
-} = require("../dist/electron/index.cjs");
+} = require(electronEntryPath);
 
-function createMockDomEnv({ hash = "", pathname = "/index.html" } = {}) {
+function createMockDomEnv({ hash = "", pathname = "/index.html", bootMeta = undefined } = {}) {
   const registry = new Map();
   const events = new Map();
   const observerInstances = [];
@@ -169,15 +170,19 @@ function createMockDomEnv({ hash = "", pathname = "/index.html" } = {}) {
       this.classList._syncFromAttr(v);
     }
     get textContent() {
-      if (this.children.length === 0) return this._textContent;
-      return this._textContent + this.children.map((c) => c.textContent).join("");
+      if (this.childNodes.length === 0) return this._textContent;
+      return (
+        this._textContent +
+        this.childNodes
+          .filter((c) => c && c.nodeType !== 8)
+          .map((c) => c.textContent)
+          .join("")
+      );
     }
     set textContent(v) {
       this._textContent = v == null ? "" : String(v);
-      if (v === "") {
-        this.children = [];
-        this.childNodes = [];
-      }
+      this.children = [];
+      this.childNodes = [];
     }
     get innerHTML() {
       return this._innerHTML;
@@ -486,8 +491,11 @@ function createMockDomEnv({ hash = "", pathname = "/index.html" } = {}) {
   };
   sandbox.globalThis = sandbox;
   sandbox.window = sandbox;
+  if (bootMeta !== undefined) {
+    sandbox.__y7ntBootMeta = bootMeta;
+  }
 
-  function buildSettingsDom() {
+  function buildSettingsDom({ titleShape = "span-and-text", nativeLabel = "通用设置" } = {}) {
     const settingTab = createEl("div");
     settingTab.classList.add("setting-tab");
     const navBar = createEl("div");
@@ -498,7 +506,7 @@ function createMockDomEnv({ hash = "", pathname = "/index.html" } = {}) {
     nativeIcon.classList.add("q-icon");
     const nativeName = createEl("div");
     nativeName.classList.add("name");
-    nativeName.textContent = "通用设置";
+    nativeName.textContent = nativeLabel;
     nativeItem.appendChild(nativeIcon);
     nativeItem.appendChild(nativeName);
     navBar.appendChild(nativeItem);
@@ -508,9 +516,31 @@ function createMockDomEnv({ hash = "", pathname = "/index.html" } = {}) {
     settingMain.classList.add("setting-main");
     const settingTitle = createEl("div");
     settingTitle.classList.add("setting-title");
-    settingTitle.appendChild(createEl("span"));
-    const titleText = { nodeType: 3, textContent: "通用设置" };
-    settingTitle.childNodes.push(titleText);
+    let titleText;
+    if (titleShape === "text-and-comment") {
+      titleText = { nodeType: 3, textContent: nativeLabel };
+      const commentNode = { nodeType: 8, textContent: "" };
+      settingTitle.childNodes.push(titleText, commentNode);
+    } else if (titleShape === "icon-and-text") {
+      const iconDiv = createEl("div");
+      iconDiv.classList.add("q-icon");
+      settingTitle.appendChild(iconDiv);
+      titleText = { nodeType: 3, textContent: nativeLabel };
+      settingTitle.childNodes.push(titleText);
+    } else if (titleShape === "single-span") {
+      const span = createEl("span");
+      span.textContent = nativeLabel;
+      settingTitle.appendChild(span);
+      titleText = span;
+    } else if (titleShape === "duplicate-texts") {
+      titleText = { nodeType: 3, textContent: "Y7NT" };
+      const staleText = { nodeType: 3, textContent: nativeLabel };
+      settingTitle.childNodes.push(titleText, staleText);
+    } else {
+      settingTitle.appendChild(createEl("span"));
+      titleText = { nodeType: 3, textContent: nativeLabel };
+      settingTitle.childNodes.push(titleText);
+    }
     const mainContent = createEl("div");
     mainContent.classList.add("setting-main__content");
     const nativeView = createEl("div");
@@ -745,9 +775,88 @@ describe("settings-ui/injector-and-hooks", () => {
     });
   }
 
-  it("dispatches onVueComponentMount/Unmount via Proxy hook, guards null.parentElement, and splices el.__VUE__", () => {
-    const env = createMockDomEnv({ hash: "", pathname: "/main" });
+  it("uses Y7NT_UI_VERSION = 0.2.0 and reads dynamic bootMeta.version", async () => {
+    assert.equal(Y7NT_UI_VERSION, "0.2.0");
+
+    const env = createMockDomEnv({
+      hash: "",
+      pathname: "/setting/settings/common",
+      bootMeta: { version: "0.2.9-custom", installVueHelper: false },
+    });
+    // Simulate settings IPC returning no explicit y7ntVersion so UI uses bootMeta.version
+    env.sandbox.y7nt.settings.getState = async () => ({
+      mode: "gui",
+      versions: { electron: "40.2.0", chrome: "144.0.0", node: "24.0.0" },
+      profile: "C:\\mock\\profile",
+      wrapperHooked: true,
+      plugins: [],
+    });
     vm.runInNewContext(serializeSettingsUiSource(), env.sandbox);
+    const dom = env.buildSettingsDom();
+    env.sandbox.__y7ntRendererRegistry.mountSettingsNow();
+    await new Promise((r) => setImmediate(r));
+    const y7ntTab = dom.settingTab.querySelector('.y7nt-nav-bar .nav-item[data-slug="y7nt"]');
+    assert.ok(y7ntTab);
+    y7ntTab.click();
+    const y7ntView = dom.mainContent.querySelector(".y7nt-setting-view");
+    assert.equal(y7ntView.textContent.includes("v0.2.9-custom"), true);
+  });
+
+  for (const shape of [
+    { id: "text-and-comment", label: '[Text("通用"), Comment("")]' },
+    { id: "icon-and-text", label: '[IconDiv, Text("通用")]' },
+    { id: "single-span", label: '[Span("通用")]' },
+    { id: "duplicate-texts", label: '[Text("Y7NT"), Text("通用")]' },
+  ]) {
+    it(`updates setting-title cleanly without concatenation for QQNT 9.9.33 shape ${shape.label}`, async () => {
+      const env = createMockDomEnv({ hash: "", pathname: "/setting/settings/common" });
+      vm.runInNewContext(serializeSettingsUiSource(), env.sandbox);
+      const dom = env.buildSettingsDom({ titleShape: shape.id, nativeLabel: "通用" });
+      env.sandbox.__y7ntRendererRegistry.mountSettingsNow();
+      await new Promise((r) => setImmediate(r));
+
+      const y7ntTab = dom.settingTab.querySelector('.y7nt-nav-bar .nav-item[data-slug="y7nt"]');
+      assert.ok(y7ntTab);
+
+      y7ntTab.click();
+      assert.equal(dom.settingTitle.textContent, "Y7NT");
+
+      dom.nativeItem.click();
+      assert.equal(dom.settingTitle.textContent, "通用");
+
+      y7ntTab.click();
+      assert.equal(dom.settingTitle.textContent, "Y7NT");
+    });
+  }
+
+  it("leaves window.Proxy untouched when installVueHelper is false/unset", () => {
+    const envUnset = createMockDomEnv({ hash: "", pathname: "/main" });
+    const origProxy1 = envUnset.sandbox.Proxy;
+    vm.runInNewContext(serializeSettingsUiSource(), envUnset.sandbox);
+    assert.equal(envUnset.sandbox.Proxy, origProxy1);
+    assert.equal(envUnset.sandbox[Symbol.for("y7nt.vue.proxy.hooked")], undefined);
+
+    const envFalse = createMockDomEnv({
+      hash: "",
+      pathname: "/main",
+      bootMeta: { version: "0.2.0", installVueHelper: false },
+    });
+    const origProxy2 = envFalse.sandbox.Proxy;
+    vm.runInNewContext(serializeSettingsUiSource(), envFalse.sandbox);
+    assert.equal(envFalse.sandbox.Proxy, origProxy2);
+    assert.equal(envFalse.sandbox[Symbol.for("y7nt.vue.proxy.hooked")], undefined);
+  });
+
+  it("dispatches onVueComponentMount/Unmount via Proxy hook when installVueHelper === true, guards null.parentElement, and splices el.__VUE__", () => {
+    const env = createMockDomEnv({
+      hash: "",
+      pathname: "/main",
+      bootMeta: { version: "0.2.0", installVueHelper: true },
+    });
+    const origProxy = env.sandbox.Proxy;
+    vm.runInNewContext(serializeSettingsUiSource(), env.sandbox);
+    assert.notEqual(env.sandbox.Proxy, origProxy);
+    assert.equal(env.sandbox[Symbol.for("y7nt.vue.proxy.hooked")], true);
 
     const mounted = [];
     const unmounted = [];

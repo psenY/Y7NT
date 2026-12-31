@@ -451,3 +451,105 @@ test("Milky event hub fans out recall/nudge/message events to WS + Webhook with 
   assert.equal(bundle.ctx.native.hub.getSubscriberCount(), 0);
   assert.equal(ws.isClosed(), true);
 });
+
+test("Milky get_login_info avoids NaN->null on u_... uids, and friend/group lists handle real QQNT wrapper shapes", async () => {
+  const wrapperNode = new MockWrapperNode();
+  const buddySvc = wrapperNode.getService("Buddy");
+  const groupSvc = wrapperNode.getService("Group");
+
+  // Real QQNT v2 buddy list shape: Promise<{ data: [{ categoryId, buddyList: [...] }] }>
+  buddySvc.getBuddyListV2 = async () => ({
+    errCode: 0,
+    errMsg: "",
+    data: [
+      {
+        categoryId: 1,
+        categoryName: "Friends",
+        buddyList: [
+          { uin: 20002, nick: "Bob", remark: "B", sex: 1 },
+          { uin: 20003, nick: "Carol", remark: "C", sex: 2 },
+        ],
+      },
+    ],
+  });
+
+  // Real QQNT group list shape: Promise<{ groupList: [...] }>
+  groupSvc.getGroupList = async () => ({
+    groupList: [
+      { groupCode: 30002, groupName: "Real Group", memberCount: 10, maxMember: 200 },
+    ],
+  });
+
+  const bundle = createMockPluginContext({
+    manifest: { id: "bot-milky", version: "0.2.0", engines: { y7nt: ">=0.2.0", qqnt: "9.9.33" } },
+    wrapperNode,
+    account: { uin: "u_non_numeric_uid", uid: "u_non_numeric_uid", nick: "UidOnly" },
+  });
+
+  milky.attachMilkyPlugin(bundle.ctx);
+
+  const postActionRoute = bundle.registeredRoutes.find(
+    (r) => r.method === "POST" && r.path === "/api/:action",
+  );
+  const invoke = async (action, body = {}) => {
+    const res = createMockResponse();
+    await postActionRoute.handler(
+      {
+        method: "POST",
+        path: `/api/${action}`,
+        rawUrl: `/api/plugins/bot-milky/api/${action}`,
+        params: { action },
+        query: {},
+        headers: {},
+        body,
+        authenticated: true,
+      },
+      res,
+    );
+    return res;
+  };
+
+  // u_... uid must fall back to numeric 0 (never NaN -> null in JSON).
+  const loginUidOnly = await invoke("get_login_info");
+  assert.equal(loginUidOnly.statusCode, 200);
+  assert.strictEqual(loginUidOnly.body.data.uin, 0);
+  assert.equal(JSON.parse(JSON.stringify(loginUidOnly.body)).data.uin, 0);
+  assert.equal(loginUidOnly.body.data.nickname, "UidOnly");
+
+  // Numeric uin string parses cleanly to number.
+  bundle.setAccount({ uin: "123456789", uid: "u_abc", nick: "RealBot" });
+  const loginNumeric = await invoke("get_login_info");
+  assert.equal(loginNumeric.statusCode, 200);
+  assert.strictEqual(loginNumeric.body.data.uin, 123456789);
+  assert.equal(loginNumeric.body.data.nickname, "RealBot");
+
+  // get_friend_list handles getBuddyListV2 Promise<{ data: [{ buddyList }] }>
+  const friendsRes = await invoke("get_friend_list");
+  assert.equal(friendsRes.statusCode, 200);
+  assert.equal(friendsRes.body.data.friends.length, 2);
+  assert.equal(friendsRes.body.data.friends[0].user_id, 20002);
+  assert.equal(friendsRes.body.data.friends[1].nickname, "Carol");
+
+  // get_group_list handles Promise<{ groupList }>
+  const groupsRes = await invoke("get_group_list");
+  assert.equal(groupsRes.statusCode, 200);
+  assert.equal(groupsRes.body.data.groups.length, 1);
+  assert.equal(groupsRes.body.data.groups[0].group_id, 30002);
+  assert.equal(groupsRes.body.data.groups[0].group_name, "Real Group");
+
+  // Also test flat { data: [...] } group list wrapper and flat { buddyList: [...] } buddy list wrapper.
+  groupSvc.getGroupList = async () => ({
+    data: [{ groupCode: 30003, groupName: "Data Wrapped", memberCount: 5, maxMember: 50 }],
+  });
+  buddySvc.getBuddyListV2 = undefined;
+  buddySvc.getBuddyList = () => ({
+    buddyList: [{ uin: 20004, nick: "Dave", remark: "", sex: 0 }],
+  });
+
+  const groupsDataRes = await invoke("get_group_list");
+  assert.equal(groupsDataRes.body.data.groups[0].group_id, 30003);
+  const friendsFlatRes = await invoke("get_friend_list");
+  assert.equal(friendsFlatRes.body.data.friends[0].user_id, 20004);
+
+  await bundle.disposeAll();
+});

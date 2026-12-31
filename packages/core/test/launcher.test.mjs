@@ -21,7 +21,8 @@ import {
 
 const require = createRequire(import.meta.url);
 globalThis[Symbol.for("y7nt.launcher.testing")] = true;
-const { startLiveLauncher } = require("../dist/launcher.cjs");
+const launcherEntry = process.env.Y7NT_LAUNCHER_BUNDLE || "../dist/launcher.cjs";
+const { startLiveLauncher } = require(launcherEntry);
 
 function makeTempDir(prefix = "y7nt-launcher-") {
   return mkdtempSync(join(tmpdir(), prefix));
@@ -432,7 +433,10 @@ describe("launcher/full-live-boot", () => {
       await handle.ready;
       assert.equal(handle.activated, true);
       assert.equal(chainedEntry, "MOCK_QQ_ENTRY");
-      assert.equal(handle.wrapperHooked(), true, "wrapper.node dlopen must be intercepted");
+      assert.equal(handle.wrapperLoaded(), true, "wrapper.node dlopen must set wrapperLoaded=true");
+      assert.equal(handle.engineAttached(), false, "engine is not attached yet");
+      assert.equal(handle.sessionAttached(), false, "session is not attached yet");
+      assert.equal(handle.wrapperHooked(), false, "wrapperHooked must stay false until session is attached");
       assert.equal(existsSync(forbiddenMarker), false, "must NOT load archived qwqnt-ipc-interceptor main");
       assert.ok(handle.skippedPlugins.includes("ipc_interceptor"));
       assert.ok(handle.loadedCompatPlugins.includes("lite-tools"));
@@ -605,14 +609,17 @@ describe("launcher/full-live-boot", () => {
       assert.equal(milkyBody.status, "ok");
       assert.ok(Array.isArray(milkyBody.data?.actions) && milkyBody.data.actions.length > 0);
 
-      // Runtime JSON assertions
+      // Runtime JSON assertions (truthful flags: only wrapperLoaded is true when session unattached)
       const runtimeJson = JSON.parse(readFileSync(readyState.runtimePath, "utf8"));
       assert.equal(runtimeJson.pid, process.pid);
       assert.equal(runtimeJson.mode, "gui");
       assert.equal(resolve(runtimeJson.profile), resolve(profileDir));
       assert.equal(runtimeJson.router.port, readyState.router.port);
       assert.equal(runtimeJson.router.token, readyState.router.token);
-      assert.equal(runtimeJson.wrapperHooked, true);
+      assert.equal(runtimeJson.wrapperLoaded, true);
+      assert.equal(runtimeJson.engineAttached, false);
+      assert.equal(runtimeJson.sessionAttached, false);
+      assert.equal(runtimeJson.wrapperHooked, false);
       assert.ok(runtimeJson.loadedCompatPlugins.includes("lite-tools"));
       assert.ok(runtimeJson.skippedPlugins.includes("ipc_interceptor"));
 
@@ -953,7 +960,11 @@ describe("launcher/settings-ipc-and-bundle", () => {
       const state = await getState({});
       const stateJson = JSON.stringify(state);
       assert.equal(stateJson.includes(readyState.router.token), false, "getState must NEVER leak raw Bearer token");
-      assert.equal(state.y7ntVersion, "0.1.3");
+      assert.equal(state.y7ntVersion, "0.2.0");
+      assert.equal(state.wrapperLoaded, false);
+      assert.equal(state.engineAttached, false);
+      assert.equal(state.sessionAttached, false);
+      assert.equal(state.wrapperHooked, false);
       assert.equal(state.hasRouterToken, true);
       assert.equal(state.milkyLoaded, true);
       assert.ok(state.milkyActionsCount > 0);
@@ -984,8 +995,9 @@ describe("launcher/settings-ipc-and-bundle", () => {
       assert.equal(badOpen.ok, false);
       assert.equal(openedPaths.length, 1);
 
-      // 6. y7nt:settings:installPlugin from manifest.json folder
+      // 6. y7nt:settings:installPlugin AND y7nt:ll:plugin:install delegate to safe installer
       const incomingDir = makeTempDir("y7nt-install-src-");
+      const incomingLlDir = makeTempDir("y7nt-ll-install-src-");
       try {
         writeFileSync(
           join(incomingDir, "manifest.json"),
@@ -1004,8 +1016,27 @@ describe("launcher/settings-ipc-and-bundle", () => {
         assert.equal(installRes.ok, true);
         assert.equal(installRes.slug, "installed-sample");
         assert.equal(existsSync(join(pluginsDir, "installed-sample", "manifest.json")), true);
+
+        writeFileSync(
+          join(incomingLlDir, "manifest.json"),
+          JSON.stringify({
+            manifest_version: 4,
+            type: "extension",
+            name: "LL Installed Sample",
+            slug: "ll-installed-sample",
+            version: "1.0.0",
+            platform: ["win32"],
+          }),
+          "utf8",
+        );
+        const llInstall = mock.ipcHandlers.get("y7nt:ll:plugin:install");
+        assert.equal(typeof llInstall, "function");
+        assert.equal(await llInstall({}, join(incomingLlDir, "manifest.json")), true);
+        assert.equal(existsSync(join(pluginsDir, "ll-installed-sample", "manifest.json")), true);
+        assert.equal(await llInstall({}, join(incomingLlDir, "missing.zip")), false);
       } finally {
         rmSync(incomingDir, { recursive: true, force: true });
+        rmSync(incomingLlDir, { recursive: true, force: true });
       }
 
       // 7. y7nt:settings:deletePlugin queues deletion in config.json
@@ -1015,6 +1046,200 @@ describe("launcher/settings-ipc-and-bundle", () => {
       const cfgAfterDel = JSON.parse(readFileSync(join(llConfigDir, "config.json"), "utf8"));
       assert.ok(cfgAfterDel.deleting_plugins["disabled-one"]);
       assert.ok(cfgAfterDel.deleting_plugins["disabled-one"].data_path);
+    } finally {
+      await handle.dispose();
+      rmSync(profileDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("launcher/v02-truthful-flags-and-vue-gating", () => {
+  it("keeps installVueHelper=false when only a disabled plugin references __VUE__, and sets true when an enabled plugin declares permissions:['vue-hook']", async () => {
+    const profileDir = makeTempDir("y7nt-vue-gate-");
+    const pluginsDir = join(profileDir, "plugins");
+    const llConfigDir = join(profileDir, "data", "LiteLoader");
+    mkdirSync(llConfigDir, { recursive: true });
+    writeFileSync(
+      join(llConfigDir, "config.json"),
+      JSON.stringify({
+        enable_plugins: true,
+        disabled_plugins: ["disabled-vue"],
+        deleting_plugins: {},
+      }),
+      "utf8",
+    );
+
+    writeCompatPlugin(
+      pluginsDir,
+      "disabled-vue",
+      {
+        manifest_version: 4,
+        type: "extension",
+        name: "Disabled Vue Plugin",
+        slug: "disabled-vue",
+        version: "1.0.0",
+        platform: ["win32", "linux", "darwin"],
+        injects: { renderer: "./renderer.js" },
+      },
+      { "renderer.js": "window.__VUE__ = true;" },
+    );
+
+    writeCompatPlugin(
+      pluginsDir,
+      "clean-plugin",
+      {
+        manifest_version: 4,
+        type: "extension",
+        name: "Clean Plugin",
+        slug: "clean-plugin",
+        version: "1.0.0",
+        platform: ["win32", "linux", "darwin"],
+        injects: { renderer: "./renderer.js" },
+      },
+      { "renderer.js": "export const ok = true;" },
+    );
+
+    const mock = createMockElectron();
+    const fakeCache = { electron: { exports: mock.electronModule } };
+    const fakeRequire = (id) => (id === "electron" ? fakeCache.electron.exports : require(id));
+    fakeRequire.resolve = (id) => (id === "electron" ? "electron" : require.resolve(id));
+    fakeRequire.cache = fakeCache;
+
+    const handle = startLiveLauncher({
+      process: {
+        execPath: "C:\\Program Files\\Tencent\\QQNT\\QQ.exe",
+        argv: ["QQ.exe"],
+        processType: "browser",
+      },
+      profileOverride: profileDir,
+      resourcesPath: profileDir,
+      chainToQQ: false,
+      enableMilky: false,
+      requireFn: fakeRequire,
+      dlopenTarget: { dlopen() {} },
+    });
+
+    try {
+      await handle.ready;
+      const bundleCode = readFileSync(handle.bundlePath, "utf8");
+      assert.ok(bundleCode.includes("__y7ntBootMeta"));
+      assert.ok(bundleCode.includes('"installVueHelper":false'));
+      assert.ok(bundleCode.includes('"version":"0.2.0"'));
+      assert.equal(bundleCode.includes("__y7ntVueMountRegistry"), false);
+    } finally {
+      await handle.dispose();
+    }
+
+    // Now add an enabled plugin declaring explicit permissions: ["vue-hook"]
+    writeCompatPlugin(
+      pluginsDir,
+      "explicit-vue",
+      {
+        manifest_version: 4,
+        type: "extension",
+        name: "Explicit Vue Hook",
+        slug: "explicit-vue",
+        version: "1.0.0",
+        platform: ["win32", "linux", "darwin"],
+        permissions: ["vue-hook"],
+        injects: { renderer: "./renderer.js" },
+      },
+      { "renderer.js": "export const enabled = true;" },
+    );
+
+    const handle2 = startLiveLauncher({
+      process: {
+        execPath: "C:\\Program Files\\Tencent\\QQNT\\QQ.exe",
+        argv: ["QQ.exe"],
+        processType: "browser",
+      },
+      profileOverride: profileDir,
+      resourcesPath: profileDir,
+      chainToQQ: false,
+      enableMilky: false,
+      requireFn: fakeRequire,
+      dlopenTarget: { dlopen() {} },
+    });
+
+    try {
+      await handle2.ready;
+      const bundleCode2 = readFileSync(handle2.bundlePath, "utf8");
+      assert.ok(bundleCode2.includes('"installVueHelper":true'));
+      assert.ok(bundleCode2.includes("__y7ntVueMountRegistry"));
+    } finally {
+      await handle2.dispose();
+      rmSync(profileDir, { recursive: true, force: true });
+    }
+  });
+
+  it("reports truthful engineAttached/sessionAttached/wrapperHooked=true when attached and never sets uin=u_... on emitLogin", async () => {
+    const profileDir = makeTempDir("y7nt-truthful-");
+    const mock = createMockElectron();
+    const fakeCache = { electron: { exports: mock.electronModule } };
+    const fakeRequire = (id) => (id === "electron" ? fakeCache.electron.exports : require(id));
+    fakeRequire.resolve = (id) => (id === "electron" ? "electron" : require.resolve(id));
+    fakeRequire.cache = fakeCache;
+
+    const handle = startLiveLauncher({
+      process: {
+        execPath: "C:\\Program Files\\Tencent\\QQNT\\QQ.exe",
+        argv: ["QQ.exe"],
+        processType: "browser",
+      },
+      profileOverride: profileDir,
+      resourcesPath: profileDir,
+      chainToQQ: false,
+      enableMilky: false,
+      requireFn: fakeRequire,
+      dlopenTarget: { dlopen() {} },
+    });
+
+    try {
+      const readyState = await handle.ready;
+      assert.equal(readyState.runtime.wrapperLoaded, false);
+      assert.equal(readyState.runtime.engineAttached, false);
+      assert.equal(readyState.runtime.sessionAttached, false);
+      assert.equal(readyState.runtime.wrapperHooked, false);
+
+      // Attach mock engine + session directly on host.native
+      const mockWrapper = new MockWrapperNode();
+      handle.host.native.attachEngine(mockWrapper.engine);
+      handle.host.native.attachSession(mockWrapper.session);
+
+      assert.equal(handle.wrapperLoaded(), true);
+      assert.equal(handle.engineAttached(), true);
+      assert.equal(handle.sessionAttached(), true);
+      assert.equal(handle.wrapperHooked(), true);
+
+      // emitLogin with uid only must NOT set uin = "u_abc123"
+      const seenLogins = [];
+      handle.host.native.lifecycle.onLifecycle("onLogin", (identity) => {
+        seenLogins.push(identity);
+      });
+      await handle.emitLogin("u_abc123");
+      assert.equal(seenLogins.length, 1);
+      assert.equal(seenLogins[0].uid, "u_abc123");
+      assert.equal(seenLogins[0].uin, "");
+
+      // Verify runtime JSON refreshed to truthful true flags
+      const runtimeJson = JSON.parse(readFileSync(readyState.runtimePath, "utf8"));
+      assert.equal(runtimeJson.wrapperLoaded, true);
+      assert.equal(runtimeJson.engineAttached, true);
+      assert.equal(runtimeJson.sessionAttached, true);
+      assert.equal(runtimeJson.wrapperHooked, true);
+
+      // Verify getState agrees
+      const state = await mock.ipcHandlers.get("y7nt:settings:getState")({});
+      assert.equal(state.wrapperLoaded, true);
+      assert.equal(state.engineAttached, true);
+      assert.equal(state.sessionAttached, true);
+      assert.equal(state.wrapperHooked, true);
+
+      // emitLogin with explicit numeric uin records real uin
+      await handle.emitLogin("u_xyz789", "123456789");
+      assert.equal(seenLogins.length, 2);
+      assert.equal(seenLogins[1].uid, "u_xyz789");
+      assert.equal(seenLogins[1].uin, "123456789");
     } finally {
       await handle.dispose();
       rmSync(profileDir, { recursive: true, force: true });

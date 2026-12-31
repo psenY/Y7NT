@@ -19,6 +19,65 @@ import {
 
 export const WRAPPER_NODE_BASENAME = "wrapper.node";
 
+const IN_PLACE_PATCHED_KEYS = [
+  "NodeIQQNTWrapperEngine",
+  "NodeIQQNTWrapperSession",
+] as const;
+
+/**
+ * Returns true if `mod.exports` can safely be reassigned.
+ */
+export function canAssignExports(mod: { exports?: unknown } | undefined | null): boolean {
+  if (!mod || typeof mod !== "object") {
+    return false;
+  }
+  const desc = Object.getOwnPropertyDescriptor(mod, "exports");
+  if (!desc) {
+    return Object.isExtensible(mod);
+  }
+  if ("set" in desc && typeof desc.set === "function") {
+    return true;
+  }
+  return desc.writable === true;
+}
+
+/**
+ * Fallback when `module.exports` itself is non-writable: safely patches
+ * writable/configurable wrapper constructor properties in-place without
+ * ever throwing on frozen descriptors.
+ */
+export function assignWrappedExportsInPlace(
+  rawExports: WrapperExports,
+  wrappedExports: WrapperExports,
+): boolean {
+  let patchedAny = false;
+  for (const key of IN_PLACE_PATCHED_KEYS) {
+    try {
+      const desc = Object.getOwnPropertyDescriptor(rawExports, key);
+      if (!desc) {
+        continue;
+      }
+      const replacement = wrappedExports[key];
+      if (!replacement || replacement === desc.value) {
+        continue;
+      }
+      if (desc.writable) {
+        (rawExports as Record<string, unknown>)[key] = replacement;
+        patchedAny = true;
+      } else if (desc.configurable) {
+        Object.defineProperty(rawExports, key, {
+          ...desc,
+          value: replacement,
+        });
+        patchedAny = true;
+      }
+    } catch {
+      // Never break dlopen on frozen/hostile native export descriptors.
+    }
+  }
+  return patchedAny;
+}
+
 /**
  * Returns true if `filename` refers to `wrapper.node` (case-insensitive
  * basename check across both Windows and POSIX separators).
@@ -34,6 +93,16 @@ export function isWrapperNodeFilename(filename: string): boolean {
 export interface InstallDlopenHookOptions {
   /** Invoked whenever `wrapper.node` finishes loading via `dlopen`. */
   onWrapperLoaded?: DlopenListener;
+  /**
+   * Optional exports transformer (e.g. `attachWrapper`). When it returns a
+   * wrapped `WrapperExports` object different from `event.exports`, the hook
+   * assigns it back to `event.module.exports` (with a safe in-place fallback
+   * for non-writable `module.exports`).
+   */
+  wrapExports?: (
+    rawExports: WrapperExports,
+    event: DlopenHookEvent,
+  ) => WrapperExports | undefined | void;
   /** Invoked if an `onWrapperLoaded` listener throws (never breaks `dlopen`). */
   onError?: (error: unknown, filename: string) => void;
   /** Custom `dlopen` host object (defaults to Node `process`). */
@@ -65,7 +134,22 @@ export function installDlopenHook(
   const relay = options.relay ?? getNativeRelay();
   const target: DlopenBinding = options.target ?? process;
   const listener: DlopenListener = (event) => {
-    options.onWrapperLoaded?.(event);
+    let effectiveEvent = event;
+    if (options.wrapExports) {
+      const wrapped = options.wrapExports(event.exports, event);
+      if (wrapped && wrapped !== event.exports) {
+        if (event.module && canAssignExports(event.module)) {
+          event.module.exports = wrapped;
+        } else {
+          assignWrappedExportsInPlace(event.exports, wrapped);
+        }
+        effectiveEvent = {
+          ...event,
+          exports: wrapped,
+        };
+      }
+    }
+    options.onWrapperLoaded?.(effectiveEvent);
   };
 
   let installed = relay.dlopenHooks.get(target);
