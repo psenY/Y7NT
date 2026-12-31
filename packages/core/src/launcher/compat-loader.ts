@@ -2964,7 +2964,22 @@ export function installCompatLoaderBridge(
       try {
         return await fn(bridge);
       } catch (err) {
-        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+        const out: Record<string, unknown> = {
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        };
+        if (err && typeof err === "object") {
+          const rec = err as { code?: unknown; errorCode?: unknown; conflicts?: unknown };
+          const code =
+            typeof rec.code === "string" && rec.code
+              ? rec.code
+              : typeof rec.errorCode === "string" && rec.errorCode
+                ? rec.errorCode
+                : undefined;
+          if (code) out.errorCode = code;
+          if (Array.isArray(rec.conflicts)) out.conflicts = rec.conflicts;
+        }
+        return out;
       }
     };
     const normalizeMarketListResult = async (
@@ -3086,6 +3101,14 @@ export function installCompatLoaderBridge(
           opts && typeof opts === "object" && !Array.isArray(opts)
             ? { ...(opts as Record<string, unknown>) }
             : {};
+        const shouldDisableConflicts =
+          baseOpts.allowReplaceConflicts === true &&
+          baseOpts.disableReplaceConflicts === true;
+        const rawConflictSlugs = Array.isArray(baseOpts.conflictSlugs)
+          ? baseOpts.conflictSlugs
+          : [];
+        delete baseOpts.disableReplaceConflicts;
+        delete baseOpts.conflictSlugs;
         const mergedOpts: Record<string, unknown> = swapHooks
           ? {
               ...baseOpts,
@@ -3111,11 +3134,42 @@ export function installCompatLoaderBridge(
           !Array.isArray(res) &&
           (res as { ok?: unknown }).ok === true
         ) {
-          const rec = res as { id?: unknown; installDir?: unknown; source?: unknown };
+          const rec = res as { id?: unknown; installDir?: unknown; source?: unknown; replacedPlugins?: unknown };
           const installedId =
             typeof rec.id === "string" && isSafePluginSlug(rec.id.trim())
               ? rec.id.trim()
               : canonicalId;
+          const disabledConflicts: string[] = [];
+          const disabledV4Conflicts: string[] = [];
+          if (shouldDisableConflicts) {
+            const candidateSlugs =
+              rawConflictSlugs.length > 0
+                ? rawConflictSlugs
+                : Array.isArray(rec.replacedPlugins)
+                  ? rec.replacedPlugins
+                  : [];
+            const pendingV4 = options.getPendingRestartV4Plugins?.() ?? [];
+            const seenDisabled = new Set<string>();
+            for (const rawSlug of candidateSlugs) {
+              const s = typeof rawSlug === "string" ? rawSlug.trim() : "";
+              if (!s || s === installedId || seenDisabled.has(s) || !isSafePluginSlug(s)) continue;
+              seenDisabled.add(s);
+              if (setPluginDisabled(s, true)) {
+                disabledConflicts.push(s);
+                const isV4 =
+                  discoveryPlugins.some((p) => p.manifest.slug === s) ||
+                  pendingV4.some((p) => p.slug === s);
+                if (isV4) disabledV4Conflicts.push(s);
+              }
+            }
+          }
+          const conflictFields =
+            disabledConflicts.length > 0
+              ? {
+                  disabledConflicts,
+                  ...(disabledV4Conflicts.length > 0 ? { disabledV4Conflicts } : {}),
+                }
+              : {};
           const installDir =
             typeof rec.installDir === "string" && rec.installDir.trim().length > 0
               ? rec.installDir.trim()
@@ -3129,6 +3183,7 @@ export function installCompatLoaderBridge(
             }
             return {
               ...rec,
+              ...conflictFields,
               restartRequired: true,
               restartReason: "v4_compat" as const,
             };
@@ -3145,6 +3200,7 @@ export function installCompatLoaderBridge(
               const pendingReapproval = Boolean(reloadRes.pendingReapproval);
               return {
                 ...rec,
+                ...conflictFields,
                 restartRequired: reloadRes.restartRequired,
                 ...(reloadRes.restartReason ? { restartReason: reloadRes.restartReason } : {}),
                 pendingApproval,
@@ -3158,6 +3214,7 @@ export function installCompatLoaderBridge(
             const pendingReapproval = Boolean(afterSwapResult.pendingReapproval);
             return {
               ...rec,
+              ...conflictFields,
               restartRequired: afterSwapResult.restartRequired,
               ...(afterSwapResult.restartReason
                 ? { restartReason: afterSwapResult.restartReason }
@@ -3167,6 +3224,9 @@ export function installCompatLoaderBridge(
               requiresApproval: pendingApproval || pendingReapproval,
               reloaded: afterSwapResult.reloaded,
             };
+          }
+          if (disabledConflicts.length > 0) {
+            return { ...rec, ...conflictFields };
           }
         }
         if (rollbackResult) {

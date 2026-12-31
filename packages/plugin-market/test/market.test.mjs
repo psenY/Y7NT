@@ -791,6 +791,12 @@ describe("@y7nt/plugin-market", () => {
         },
       ]);
 
+      // Already-disabled plugins must be ignored by checkReplacesConflicts
+      assert.deepEqual(
+        checkReplacesConflicts(entry, [{ id: "legacy-alpha", version: "0.9.0", disabled: true }]),
+        [],
+      );
+
       const market = createMarketService({
         profileDir,
         getInstalledPlugins: () => installed,
@@ -800,7 +806,21 @@ describe("@y7nt/plugin-market", () => {
         communityRegistryUrl: `${baseUrl}/community.json`,
       });
 
-      await assert.rejects(() => market.install(entry), /replaces currently installed plugin/);
+      await assert.rejects(
+        () => market.install(entry),
+        (err) => {
+          assert.equal(err.code, "ERR_REPLACES_CONFLICT");
+          assert.deepEqual(err.conflicts, conflicts);
+          assert.match(err.message, /检测到与已启用的同功能旧插件冲突：legacy-alpha@0\.9\.0/);
+          return true;
+        },
+      );
+
+      // Installing when conflicting plugin is disabled succeeds without allowReplaceConflicts
+      const okDisabled = await market.install(entry, {
+        installedPlugins: [{ id: "legacy-alpha", version: "0.9.0", disabled: true }],
+      });
+      assert.equal(okDisabled.ok, true);
 
       const ok = await market.install(entry, { allowReplaceConflicts: true });
       assert.equal(ok.ok, true);
@@ -1239,7 +1259,7 @@ describe("@y7nt/plugin-market", () => {
   it("exports valid Manifest vNext and activates cleanly using profile root without forbidden APIs", () => {
     assert.equal(manifest.manifestVersion, 2);
     assert.equal(manifest.id, "y7nt.plugin-market");
-    assert.equal(manifest.version, "1.1.2");
+    assert.equal(manifest.version, "1.1.3");
     assert.ok(manifest.services?.provides?.includes("y7nt.market"));
 
     const profileDir = makeTempProfile();

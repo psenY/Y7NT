@@ -25,7 +25,8 @@ export type MarketErrorCode =
   | "ERR_INVALID_PAYLOAD"
   | "ERR_SIZE_LIMIT"
   | "ERR_REDIRECT_LIMIT"
-  | "ERR_INVALID_URL";
+  | "ERR_INVALID_URL"
+  | "ERR_REPLACES_CONFLICT";
 
 export interface MarketFetchAttempt {
   mirror: string;
@@ -107,6 +108,7 @@ export interface InstalledPluginInfo {
   permissions?: string[];
   name?: string;
   dir?: string;
+  disabled?: boolean;
 }
 
 export interface ReplacesConflict {

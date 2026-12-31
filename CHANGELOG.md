@@ -6,6 +6,22 @@
 
 ## [Unreleased]
 
+## [1.1.3] - 2027-01-01
+
+交互体验与错误处理增强版：支持同功能旧插件冲突一键停用并安装，已停用旧插件不再误报冲突，并将全量用户可见错误提示统一翻译为直白中文。
+
+### Added
+- **结构化冲突错误 `ERR_REPLACES_CONFLICT`（`packages/plugin-market/src/{types.ts,registry.ts,index.ts}`）：** 在 `MarketErrorCode` 中新增 `"ERR_REPLACES_CONFLICT"`，`InstalledPluginInfo` 新增可选 `disabled?: boolean`，`MarketError` 新增可选 `conflicts?: ReplacesConflict[]`；`installResolved()` 检测到冲突时抛出带中文提示与 `conflicts` 列表的 `MarketError`。
+- **同功能旧插件一键处理弹窗（`packages/core/src/electron/settings-ui.ts`）：** 安装遇 `ERR_REPLACES_CONFLICT` 时不再弹出红色失败提示，而是弹出「发现同功能旧插件」确认窗，提供「停用旧插件并安装」「保留旧插件继续安装」「取消」三个选项，并展示友好的插件名称与版本；停用的旧 v4 插件自动标记 `v4_compat` 并提示重启后彻底卸载。
+- **全量中文错误翻译 `fmtErr(raw, code)`（`packages/core/src/electron/settings-ui.ts`）：** 覆盖 `ERR_REPLACES_CONFLICT`、`ERR_SHA256_MISMATCH`、`ERR_HTTP_404`、`ERR_NOT_ZIP`、`ERR_INVALID_MANIFEST`、`ERR_TIMEOUT`、`ERR_NETWORK`、`EPERM`/`EBUSY`、`forbidden-sender` 与 `market-unavailable`。
+
+### Fixed
+- **跳过已停用旧插件的冲突检测（`packages/plugin-market/src/registry.ts`, `packages/core/src/launcher.ts`）：** `checkReplacesConflicts()` 跳过 `plugin.disabled === true` 的条目；`launcher.ts` 的 `getInstalledPlugins()` 为 vNext 与 v4 插件实时注入 `disabled` 状态。
+- **冲突选项与结构化错误透传（`packages/core/src/launcher/compat-loader.ts`）：** `callMarket()` 保留 `MarketError` 的 `errorCode` 与 `conflicts`；`y7nt:market:install` 支持 `disableReplaceConflicts: true` 与 `conflictSlugs`，安装成功后按安全白名单停用旧插件并返回 `disabledConflicts`（不阻碍新 vNext 插件实时热启用）。
+
+### Verified
+- 新增 `market.test.mjs` 已停用冲突忽略与 `ERR_REPLACES_CONFLICT` 断言，以及 `w3-ui.test.mjs` 冲突弹窗一键停用安装与全量 `fmtErr` 中文翻译回归测试。
+
 ## [1.1.2] - 2027-01-01
 
 一致性热修版：消除插件热重载「立即生效」与待重启黄色横幅之间的矛盾提示，补齐商店安装授权布尔值契约，并支持插件移除 `preload` 迁移至零预加载 `ipcChannels` 时平滑热升级。

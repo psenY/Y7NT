@@ -315,8 +315,10 @@ export function createMarketService(options: MarketServiceOptions): MarketServic
     const conflicts = checkReplacesConflicts(entry, installed);
     if (conflicts.length > 0 && !installOptions?.allowReplaceConflicts) {
       const names = conflicts.map((c) => `${c.targetId}@${c.installedVersion}`).join(", ");
-      throw new Error(
-        `Installing "${entry.id}" replaces currently installed plugin(s): ${names}.`,
+      throw new MarketError(
+        "ERR_REPLACES_CONFLICT",
+        `检测到与已启用的同功能旧插件冲突：${names}（停用旧插件后即可安装）`,
+        { conflicts },
       );
     }
 
@@ -464,7 +466,7 @@ export const manifest: ManifestVNext = {
   manifestVersion: 2,
   id: "y7nt.plugin-market",
   name: "Y7NT Plugin Market",
-  version: "1.1.2",
+  version: "1.1.3",
   description:
     "Dual-source plugin market with ETag caching, mirror proxy support, daily official update checks, and safe ZIP installation.",
   license: "MIT",

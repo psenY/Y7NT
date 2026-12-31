@@ -752,7 +752,7 @@ describe("w3-ui/features-and-a11y", () => {
   it("refreshState handles { ok: false, error: 'forbidden-sender' } without overwriting store.state", async () => {
     const env = createDom();
     const goodState = {
-      y7ntVersion: "1.1.2",
+      y7ntVersion: "1.1.3",
       mode: "gui",
       securityProfile: "safe",
       versions: { electron: "40.0.0", chrome: "132.0.0", node: "22.0.0" },
@@ -780,13 +780,13 @@ describe("w3-ui/features-and-a11y", () => {
     await env.flush();
 
     const toastText = env.document.querySelector(".y7nt-toast-stack").textContent;
-    assert.ok(toastText.includes("读取状态失败: forbidden-sender"), `expected forbidden-sender toast, got: ${toastText}`);
+    assert.ok(toastText.includes("读取状态失败: 页面来源校验未通过，请重启 QQ 后重试"), `expected Chinese forbidden-sender toast, got: ${toastText}`);
     const pvAfter = env.document.querySelector(".y7nt_plugins_view");
     assert.ok(pvAfter.textContent.includes("Kept Plugin"), "store.state/plugins must not be overwritten on error");
     env.document.querySelector('[data-slug="y7nt"]').click();
     await env.flush();
     const infoText = env.document.querySelector(".y7nt_config_view").textContent;
-    assert.ok(infoText.includes("读取状态失败: forbidden-sender"), `expected errorMsg in info view, got: ${infoText}`);
+    assert.ok(infoText.includes("读取状态失败: 页面来源校验未通过，请重启 QQ 后重试"), `expected Chinese errorMsg in info view, got: ${infoText}`);
   });
 
   it("v1.1.2 consistency: elevated upgrade skips modal, fresh elevated install avoids immediate wording, and clearing last pending restart hides banner", async () => {
@@ -815,7 +815,7 @@ describe("w3-ui/features-and-a11y", () => {
     };
     let livePlugins = [elevatedApproved, pendingRestartPlugin];
     env.setState({
-      y7ntVersion: "1.1.2",
+      y7ntVersion: "1.1.3",
       mode: "gui",
       securityProfile: "safe",
       versions: { electron: "40.0.0", chrome: "132.0.0", node: "22.0.0" },
@@ -848,7 +848,7 @@ describe("w3-ui/features-and-a11y", () => {
         if (args[0] === "elev-up") {
           livePlugins = [{ ...elevatedApproved, version: "1.1.0", pendingRestart: false }, pendingRestartPlugin];
           env.setState({
-            y7ntVersion: "1.1.2",
+            y7ntVersion: "1.1.3",
             mode: "gui",
             securityProfile: "safe",
             versions: { electron: "40.0.0", chrome: "132.0.0", node: "22.0.0" },
@@ -882,7 +882,7 @@ describe("w3-ui/features-and-a11y", () => {
           { ...pendingRestartPlugin, permissionStatus: "approved", missingPermissions: [], pendingRestart: false },
         ];
         env.setState({
-          y7ntVersion: "1.1.2",
+          y7ntVersion: "1.1.3",
           mode: "gui",
           securityProfile: "safe",
           versions: { electron: "40.0.0", chrome: "132.0.0", node: "22.0.0" },
@@ -893,7 +893,7 @@ describe("w3-ui/features-and-a11y", () => {
       if (ch === "y7nt:settings:reloadPlugin") {
         livePlugins = livePlugins.map((p) => (p.slug === args[0] ? { ...p, pendingRestart: false } : p));
         env.setState({
-          y7ntVersion: "1.1.2",
+          y7ntVersion: "1.1.3",
           mode: "gui",
           securityProfile: "safe",
           versions: { electron: "40.0.0", chrome: "132.0.0", node: "22.0.0" },
@@ -947,7 +947,7 @@ describe("w3-ui/features-and-a11y", () => {
       if (ch === "y7nt:settings:reloadPlugin") {
         livePlugins = livePlugins.map((p) => (p.slug === args[0] ? { ...p, pendingRestart: true, restartReason: "tier2_first_activation" } : p));
         env.setState({
-          y7ntVersion: "1.1.2",
+          y7ntVersion: "1.1.3",
           mode: "gui",
           securityProfile: "safe",
           versions: { electron: "40.0.0", chrome: "132.0.0", node: "22.0.0" },
@@ -994,5 +994,134 @@ describe("w3-ui/features-and-a11y", () => {
     pv.querySelector('[data-reload-plugin="elev-up"]').click();
     await env.flush();
     assert.equal(pluginsRestartBanner().classList.contains("is-visible"), false, "restart banner must auto-clear after reloadPlugin clears last pending plugin");
+  });
+
+  it("v1.1.3 UX: ERR_REPLACES_CONFLICT opens Chinese modal with one-click disable-and-install, and fmtErr translates raw English errors", async () => {
+    const env = createDom();
+    env.setState({
+      y7ntVersion: "1.1.3",
+      mode: "gui",
+      securityProfile: "safe",
+      versions: { electron: "40.0.0", chrome: "132.0.0", node: "22.0.0" },
+      plugins: [
+        {
+          slug: "ll-perf-probe",
+          name: "性能探针",
+          version: "3.0.0",
+          pluginFormat: "v4",
+          disabled: false,
+        },
+      ],
+    });
+    env.setMarketHandler(() => ({
+      ok: true,
+      entries: [
+        { id: "y7nt.perf-probe", name: "Y7NT 性能探针", version: "1.0.0", source: "official", tier: "safe", replaces: ["ll-perf-probe"] },
+        { id: "err-sha", name: "Bad Sha", version: "1.0.0", source: "official", tier: "safe" },
+        { id: "err-404", name: "Missing Zip", version: "1.0.0", source: "official", tier: "safe" },
+        { id: "err-net", name: "Net Fail", version: "1.0.0", source: "official", tier: "safe" },
+        { id: "err-eperm", name: "Locked", version: "1.0.0", source: "official", tier: "safe" },
+        { id: "err-sender", name: "Bad Sender", version: "1.0.0", source: "official", tier: "safe" },
+      ],
+    }));
+
+    const baseInvoke = env.sandbox.y7nt.invoke;
+    const installCalls = [];
+    env.sandbox.y7nt.invoke = async (ch, ...args) => {
+      if (ch === "y7nt:market:install") {
+        installCalls.push({ id: args[0], opts: args[1] });
+        if (args[0] === "y7nt.perf-probe") {
+          if (!args[1]?.allowReplaceConflicts) {
+            return {
+              ok: false,
+              errorCode: "ERR_REPLACES_CONFLICT",
+              error: "检测到与已启用的同功能旧插件冲突：ll-perf-probe@3.0.0（停用旧插件后即可安装）",
+              conflicts: [
+                {
+                  targetId: "ll-perf-probe",
+                  installedVersion: "3.0.0",
+                  replacedBy: "y7nt.perf-probe",
+                  replacedByName: "Y7NT 性能探针",
+                },
+              ],
+            };
+          }
+          return {
+            ok: true,
+            id: "y7nt.perf-probe",
+            version: "1.0.0",
+            restartRequired: false,
+            disabledConflicts: args[1]?.disableReplaceConflicts ? ["ll-perf-probe"] : [],
+            disabledV4Conflicts: args[1]?.disableReplaceConflicts ? ["ll-perf-probe"] : [],
+          };
+        }
+        if (args[0] === "err-sha") return { ok: false, error: "SHA-256 mismatch: expected abc got def" };
+        if (args[0] === "err-404") return { ok: false, error: "HTTP 404 Not Found" };
+        if (args[0] === "err-net") return { ok: false, error: "TypeError: fetch failed" };
+        if (args[0] === "err-eperm") return { ok: false, error: "EPERM: operation not permitted, unlink" };
+        if (args[0] === "err-sender") return { ok: false, error: "forbidden-sender" };
+      }
+      return baseInvoke(ch, ...args);
+    };
+
+    env.mountDom();
+    env.run();
+    await env.flush();
+
+    env.document.querySelector('[data-slug="y7nt-market"]').click();
+    await env.flush();
+    const mv = env.document.querySelector(".y7nt_market_view");
+    assert.ok(mv, "market view should render");
+
+    // 1. Conflict triggers modal, NOT a red toast
+    const instBtn = mv.querySelector('[data-market-id="y7nt.perf-probe"]').querySelectorAll("button").find((b) => b.getAttribute("data-market-state") === "install");
+    instBtn.click();
+    await env.flush();
+
+    const cfModal = mv.querySelector('setting-modal[data-modal="market-conflict"]');
+    assert.ok(cfModal, "conflict modal must exist");
+    assert.equal(cfModal.getAttribute("data-title"), "发现同功能旧插件");
+    assert.equal(cfModal.hasAttribute("is-active"), true, "conflict modal must open");
+    assert.ok(cfModal.textContent.includes("性能探针 (ll-perf-probe v3.0.0)"), `expected friendly plugin name, got: ${cfModal.textContent}`);
+    const toastEl = env.document.querySelector(".y7nt-toast-stack");
+    assert.equal(Boolean(toastEl && toastEl.textContent.includes("安装失败")), false, "must NOT show red failure toast on conflict");
+
+    // 2. Click "停用旧插件并安装" retries with allowReplaceConflicts + disableReplaceConflicts + conflictSlugs
+    const disableBtn = cfModal.querySelectorAll("button").find((b) => b.textContent.includes("停用旧插件并安装"));
+    assert.ok(disableBtn, "must have 停用旧插件并安装 button");
+    disableBtn.click();
+    await env.flush();
+
+    assert.equal(cfModal.hasAttribute("is-active"), false, "modal closes after clicking confirm");
+    assert.equal(installCalls.length, 2);
+    assert.deepEqual(JSON.parse(JSON.stringify(installCalls[1])), {
+      id: "y7nt.perf-probe",
+      opts: {
+        allowReplaceConflicts: true,
+        disableReplaceConflicts: true,
+        conflictSlugs: ["ll-perf-probe"],
+      },
+    });
+    const toastsAfterInstall = env.document.querySelector(".y7nt-toast-stack").textContent;
+    assert.ok(
+      toastsAfterInstall.includes("已停用旧插件并安装 Y7NT 性能探针，停用的旧 v4 插件将在重启 QQ 后彻底卸载"),
+      `expected v4 uninstall note toast, got: ${toastsAfterInstall}`,
+    );
+
+    // 3. Verify fmtErr translates all 5 raw English errors into plain Chinese
+    const cases = [
+      ["err-sha", "安装包校验和不一致，已中止安装以保护安全"],
+      ["err-404", "下载地址不存在 (404)，请刷新列表或切换镜像后重试"],
+      ["err-net", "网络连接失败，建议切换加速镜像后重试"],
+      ["err-eperm", "插件文件正被占用，请重启 QQ 后重试"],
+      ["err-sender", "页面来源校验未通过，请重启 QQ 后重试"],
+    ];
+    for (const [id, expected] of cases) {
+      const b = mv.querySelector(`[data-market-id="${id}"]`).querySelectorAll("button").find((x) => x.getAttribute("data-market-state") === "install");
+      b.click();
+      await env.flush();
+      const t = env.document.querySelector(".y7nt-toast-stack").textContent;
+      assert.ok(t.includes(expected), `expected "${expected}" for ${id}, got: ${t}`);
+    }
   });
 });

@@ -38,7 +38,7 @@ import {
 } from "./settings-ui-styles";
 import { compactSettingsUiSource } from "./settings-ui-compact";
 
-export const Y7NT_UI_VERSION = "1.1.2";
+export const Y7NT_UI_VERSION = "1.1.3";
 
 export const SETTING_ELEMENT_TAGS = [
   "setting-section",
@@ -63,7 +63,7 @@ let _cachedSettingsUiSource: string | null = null;
  * Returns a self-contained ES2020 IIFE script safe for execution in the
  * Electron renderer main world. Registers all 12 `setting-*` custom elements,
  * installs `globalThis.__y7ntRendererRegistry` + the leak-free Vue component
- * hook proxy, and mounts the 3-page Y7NT v1.1.2 Settings UI (`Y7NT 信息`,
+ * hook proxy, and mounts the 3-page Y7NT v1.1.3 Settings UI (`Y7NT 信息`,
  * `插件管理`, and `插件商店`) on both `#/setting` and `/setting/settings/*` routes.
  */
 export function serializeSettingsUiSource(): string {
@@ -888,7 +888,7 @@ export function serializeSettingsUiSource(): string {
   }
 
   // -------------------------------------------------------------------------
-  // 3. Y7NT v1.1.2 Settings UI (3-page: Y7NT 信息 + 插件管理 + 插件商店)
+  // 3. Y7NT v1.1.3 Settings UI (3-page: Y7NT 信息 + 插件管理 + 插件商店)
   // -------------------------------------------------------------------------
 
   var PERM_INFO = {
@@ -1068,6 +1068,22 @@ export function serializeSettingsUiSource(): string {
   function fmtHHMM(ms) {
     var d = new Date(ms);
     return String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0");
+  }
+  function fmtErr(raw, code) {
+    var m = raw && typeof raw === "object" ? (raw.error || raw.message || "") : (raw || "");
+    var c = code || (raw && typeof raw === "object" ? raw.errorCode || raw.code : "") || "";
+    var s = String(m || ""), t = c + " " + s;
+    if (c === "ERR_REPLACES_CONFLICT" || /replaces currently installed/i.test(s)) return "与已启用的同功能旧插件冲突，请停用旧插件后重试";
+    if (c === "ERR_SHA256_MISMATCH" || /SHA-256/i.test(s)) return "安装包校验和不一致，已中止安装以保护安全";
+    if (c === "ERR_HTTP_404" || /HTTP 404\\b/i.test(s)) return "下载地址不存在 (404)，请刷新列表或切换镜像后重试";
+    if (c === "ERR_NOT_ZIP" || /End of Central Directory|not a valid ZIP/i.test(s)) return "下载内容不是有效压缩包（可能被代理拦截），建议切换镜像重试";
+    if (c === "ERR_INVALID_MANIFEST" || /manifest\\.json/i.test(s)) return "安装包缺少有效的插件清单 (manifest.json)";
+    if (c === "ERR_TIMEOUT" || /timeout|timed out|aborted/i.test(t)) return "网络请求超时，建议切换加速镜像后重试";
+    if (c === "ERR_NETWORK" || /fetch failed|ENOTFOUND|ECONNREFUSED/i.test(t)) return "网络连接失败，建议切换加速镜像后重试";
+    if (/EPERM|EBUSY/i.test(s)) return "插件文件正被占用，请重启 QQ 后重试";
+    if (/forbidden-sender/i.test(t)) return "页面来源校验未通过，请重启 QQ 后重试";
+    if (/market-unavailable/i.test(t)) return "插件市场服务暂不可用";
+    return s || "未知错误";
   }
   function makeModal(title, dataModal) {
     var m = el("setting-modal");
@@ -1603,6 +1619,7 @@ export function serializeSettingsUiSource(): string {
     var listeners = [];
     var approvalHandler = null;
     var relaunchHandler = null;
+    var conflictHandler = null;
     var store = {
       state: null,
       perf: null,
@@ -1705,7 +1722,7 @@ export function serializeSettingsUiSource(): string {
       store.errorMsg = "";
       return api.getState().then(function (state) {
         if (!state || state.ok === false) {
-          store.errorMsg = "读取状态失败: " + (state && state.error ? state.error : "未知错误");
+          store.errorMsg = "读取状态失败: " + fmtErr(state);
           showToast("danger", store.errorMsg);
           notify();
           return;
@@ -1730,7 +1747,7 @@ export function serializeSettingsUiSource(): string {
           }
         }
       }).catch(function (err) {
-        showToast("danger", "读取状态失败: " + (err && err.message ? err.message : String(err)));
+        showToast("danger", "读取状态失败: " + fmtErr(err));
       });
     }
 
@@ -1744,7 +1761,7 @@ export function serializeSettingsUiSource(): string {
       Promise.resolve(api.updateConfig(patch)).then(function (res) {
         if (res && res.ok === false) {
           tog(switchEl,prevActive);
-          showToast("danger", "保存失败: " + (res.error || "未知错误"));
+          showToast("danger", "保存失败: " + fmtErr(res));
           return;
         }
         if (restartHint || (res && res.restartRequired)) {
@@ -1757,7 +1774,7 @@ export function serializeSettingsUiSource(): string {
         void refreshState();
       }).catch(function (err) {
         tog(switchEl,prevActive);
-        showToast("danger", "保存失败: " + (err && err.message ? err.message : String(err)));
+        showToast("danger", "保存失败: " + fmtErr(err));
       });
     }
 
@@ -1784,12 +1801,12 @@ export function serializeSettingsUiSource(): string {
         } else {
           plugin.disabled = prevDisabled;
           notify();
-          showToast("danger", "切换失败: " + ((res && res.error) || "未知错误"));
+          showToast("danger", "切换失败: " + fmtErr(res));
         }
       }).catch(function (err) {
         plugin.disabled = prevDisabled;
         notify();
-        showToast("danger", "切换失败: " + (err && err.message ? err.message : String(err)));
+        showToast("danger", "切换失败: " + fmtErr(err));
       });
     }
 
@@ -1815,13 +1832,13 @@ export function serializeSettingsUiSource(): string {
           void refreshState();
         } else {
           addPr(slug, (res && res.restartReason) || "reload_failed");
-          showToast("danger", "热重载失败 " + name + ": " + ((res && res.error) || "未知错误"), { durationMs: 6000 });
+          showToast("danger", "热重载失败 " + name + ": " + fmtErr(res), { durationMs: 6000 });
           notify();
         }
         return res;
       }).catch(function (err) {
         addPr(slug, "reload_failed");
-        showToast("danger", "热重载失败 " + name + ": " + (err && err.message ? err.message : String(err)), { durationMs: 6000 });
+        showToast("danger", "热重载失败 " + name + ": " + fmtErr(err), { durationMs: 6000 });
         notify();
         return { ok: false, error: err && err.message ? err.message : String(err) };
       });
@@ -1830,7 +1847,7 @@ export function serializeSettingsUiSource(): string {
     function openRelaunchModal() { if (relaunchHandler) relaunchHandler(); }
     function relaunchQQ() {
       return invokeBridge("settings", "relaunchQQ", "y7nt:settings:relaunchQQ").then(function (res) {
-        if (res && res.ok === false) showToast("danger", "重启失败: " + (res.error || "未知错误"), { durationMs: 6000 });
+        if (res && res.ok === false) showToast("danger", "重启失败: " + fmtErr(res), { durationMs: 6000 });
         return res;
       }).catch(function (err) {
         fail("重启失败", err);
@@ -1870,7 +1887,7 @@ export function serializeSettingsUiSource(): string {
             maybePromptApprovalAfterInstall(res);
           });
         } else {
-          showToast("danger", "安装失败: " + ((res && res.error) || "无效插件包"));
+          showToast("danger", "安装失败: " + (res && res.error ? fmtErr(res) : "无效插件包"));
         }
       }).catch(function (err) {
         fail("安装失败", err);
@@ -1930,7 +1947,7 @@ export function serializeSettingsUiSource(): string {
           notify();
           void refreshState();
         } else {
-          showToast("danger", "授权失败: " + ((res && res.error) || "未知错误"));
+          showToast("danger", "授权失败: " + fmtErr(res));
         }
         return res;
       }).catch(function (err) {
@@ -1964,7 +1981,7 @@ export function serializeSettingsUiSource(): string {
           notify();
           void refreshState();
         } else {
-          showToast("danger", "撤销失败: " + ((res && res.error) || "未知错误"));
+          showToast("danger", "撤销失败: " + fmtErr(res));
         }
         return res;
       }).catch(function (err) {
@@ -1989,7 +2006,7 @@ export function serializeSettingsUiSource(): string {
             void refreshState();
           }
         } else if (!(opts && opts.silentToast)) {
-          showToast("danger", "停用冲突插件失败: " + ((res && res.error) || "未知错误"));
+          showToast("danger", "停用冲突插件失败: " + fmtErr(res));
         }
         return res;
       }).catch(function (err) {
@@ -2001,7 +2018,7 @@ export function serializeSettingsUiSource(): string {
     function setPluginConfig(id, key, value) {
       return invokeBridge("settings", "setPluginConfig", "y7nt:settings:setPluginConfig", id, key, value).then(function (res) {
         if (res && res.ok === false) {
-          showToast("danger", "保存配置失败: " + (res.error || "未知错误"));
+          showToast("danger", "保存配置失败: " + fmtErr(res));
           return res;
         }
         showToast("ok", "配置已保存（" + id + "." + key + "）");
@@ -2022,7 +2039,7 @@ export function serializeSettingsUiSource(): string {
       return invokeBridge("market", m, ch, m === "refresh" ? { force: true } : undefined).then(function (res) {
         store.mBus = false;
         if (!res || res.ok === false) {
-          store.mErr = (res && res.error) || "market-unavailable";
+          store.mErr = fmtErr(res, (res && res.errorCode) || "market-unavailable");
           if (forceRefresh) showToast("danger", "刷新失败: " + store.mErr);
         } else {
           store.mEnt = isA(res.entries) ? res.entries : (isA(res.plugins) ? res.plugins : (isA(res) ? res : []));
@@ -2042,7 +2059,7 @@ export function serializeSettingsUiSource(): string {
         notify();
       }).catch(function (err) {
         store.mBus = false;
-        store.mErr = err && err.message ? err.message : String(err);
+        store.mErr = fmtErr(err);
         if (forceRefresh) showToast("danger", "刷新失败: " + store.mErr);
         notify();
       });
@@ -2090,7 +2107,7 @@ export function serializeSettingsUiSource(): string {
           store.mSet = normalizeMarketSettingsObj(res.settings || patch);
           showToast("ok", "镜像设置已保存");
         } else {
-          showToast("danger", "保存商店设置失败: " + ((res && res.error) || "未知错误"));
+          showToast("danger", "保存商店设置失败: " + fmtErr(res));
         }
         notify();
       }).catch(function () {
@@ -2111,19 +2128,28 @@ export function serializeSettingsUiSource(): string {
           }
           notify();
         } else if (force) {
-          showToast("danger", "检查更新失败: " + ((res && res.error) || "未知错误"));
+          showToast("danger", "检查更新失败: " + fmtErr(res));
         }
       }).catch(function (err) {
         if (force) fail("检查更新失败", err);
       });
     }
 
-    function fail(prefix, e) { showToast("danger", prefix + ": " + (e && e.message ? e.message : String(e))); }
+    function fail(prefix, e) { showToast("danger", prefix + ": " + fmtErr(e)); }
 
     function installFromMarket(entry, opts) {
       var silent = Boolean(opts && opts.silentToast);
       var targetId = entry && isStr(entry.id) ? entry.id : String(entry || "");
-      return invokeBridge("market", "install", "y7nt:market:install", targetId).then(function (res) {
+      var iOpts;
+      if (opts && opts.allowReplaceConflicts) {
+        iOpts = { allowReplaceConflicts: true };
+        if (opts.disableReplaceConflicts) iOpts.disableReplaceConflicts = true;
+        if (isA(opts.conflictSlugs)) iOpts.conflictSlugs = opts.conflictSlugs;
+      }
+      var pInst = iOpts
+        ? invokeBridge("market", "install", "y7nt:market:install", targetId, iOpts)
+        : invokeBridge("market", "install", "y7nt:market:install", targetId);
+      return pInst.then(function (res) {
         if (res && res.ok) {
           var installedId = res.id || res.slug || targetId;
           var installedVer = res.version || (entry && entry.version) || "0.0.0";
@@ -2165,6 +2191,15 @@ export function serializeSettingsUiSource(): string {
             });
           }
           var mName = (entry && entry.name) || installedId;
+          var disC = isA(res.disabledConflicts) ? res.disabledConflicts : [];
+          var disV4 = isA(res.disabledV4Conflicts) ? res.disabledV4Conflicts : [];
+          var hasDisV4 = disV4.length > 0;
+          for (var di = 0; di < disC.length; di++) {
+            var ds = disC[di], dIdx = findPluginIndex(ds);
+            var isV4 = disV4.indexOf(ds) >= 0 || (dIdx >= 0 && store.plugins[dIdx].pluginFormat === "v4");
+            if (dIdx >= 0) { store.plugins[dIdx].disabled = true; if (isV4) store.plugins[dIdx].pendingRestart = true; }
+            if (isV4) { hasDisV4 = true; addPr(ds, "v4_compat"); }
+          }
           var rrMap = {
             preload_changed: "预加载脚本已变更，重启 QQ 后生效",
             v4_compat: "LLQQNT v4 插件，重启 QQ 后生效",
@@ -2172,12 +2207,18 @@ export function serializeSettingsUiSource(): string {
             reload_failed: "热重载回退，重启 QQ 后生效",
           };
           var rMsg = (wasInstalled ? "已更新 " : "已从商店安装 ") + mName + "（" + (rrMap[rCode] || "重启 QQ 后生效") + "）";
-          if (needsApproval) {
+          if (disC.length > 0 && hasDisV4) {
+            var dNote = "已停用旧插件并安装 " + mName + "，停用的旧 v4 插件将在重启 QQ 后彻底卸载";
+            showRestartBanner(dNote);
+            if (!silent) showToast("warn", dNote, { durationMs: 5000 });
+          } else if (needsApproval) {
             if (nr) showRestartBanner(rMsg);
             if (!silent) showToast("info", (wasInstalled ? "已更新 " : "已安装 ") + mName + " v" + installedVer + "，请确认权限后生效", { durationMs: 4500 });
           } else if (nr) {
             showRestartBanner(rMsg);
             if (!silent) showToast("warn", rMsg, { durationMs: 4500 });
+          } else if (disC.length > 0) {
+            if (!silent) showToast("ok", "已停用旧插件并安装 " + mName + " v" + installedVer, { durationMs: 4000 });
           } else {
             if (!silent) showToast("ok", wasInstalled ? ("已更新 " + mName + " 至 v" + installedVer + " 并热重载") : ("已安装 " + mName + " v" + installedVer + " 并立即生效"), { durationMs: 3500 });
           }
@@ -2196,8 +2237,11 @@ export function serializeSettingsUiSource(): string {
             }
           });
           if (!silent) void checkMarketUpdates(false);
+        } else if (res && res.errorCode === "ERR_REPLACES_CONFLICT" && isA(res.conflicts) && res.conflicts.length > 0 && !(opts && opts.allowReplaceConflicts)) {
+          if (conflictHandler) conflictHandler({ entry: entry, conflicts: res.conflicts, opts: opts });
+          else if (!silent) showToast("danger", "安装失败: " + fmtErr(res));
         } else if (!silent) {
-          showToast("danger", "安装失败: " + ((res && res.error) || "未知错误"));
+          showToast("danger", "安装失败: " + fmtErr(res));
         }
         return res;
       }).catch(function (err) {
@@ -2235,7 +2279,7 @@ export function serializeSettingsUiSource(): string {
           }
           void refreshState();
         } else {
-          showToast("danger", "删除失败: " + ((res && res.error) || "未知错误"));
+          showToast("danger", "删除失败: " + fmtErr(res));
         }
       }).catch(function (err) {
         fail("删除失败", err);
@@ -2247,7 +2291,7 @@ export function serializeSettingsUiSource(): string {
       if (!api || !isFn(api.copyRouterToken)) return;
       Promise.resolve(api.copyRouterToken()).then(function (res) {
         var ok = Boolean(res && res.ok);
-        showToast(ok ? "ok" : "danger", ok ? "已复制 Local Router Token" : ("复制失败: " + ((res && res.error) || "Router 未就绪")));
+        showToast(ok ? "ok" : "danger", ok ? "已复制 Local Router Token" : ("复制失败: " + (res && res.error ? fmtErr(res) : "Router 未就绪")));
         if (labelEl) {
           labelEl.textContent = ok ? "已复制" : "复制失败";
           if (typeof setTimeout === "function") {
@@ -2311,6 +2355,7 @@ export function serializeSettingsUiSource(): string {
       installFromMarket: installFromMarket,
       setApprovalHandler: function (fn) { approvalHandler = fn; },
       openApprovalModal: openApprovalModal,
+      setConflictHandler: function (fn) { conflictHandler = fn; },
       setRelaunchHandler: function (fn) { relaunchHandler = fn; },
       openRelaunchModal: openRelaunchModal,
       copyRouterToken: copyRouterToken,
@@ -3873,9 +3918,30 @@ export function serializeSettingsUiSource(): string {
     var warnModal = warnObj.modal, warnText = el("div", "y7nt-modal-target", ""), warnActs = el("div", "y7nt-modal-actions");
     var warnCancel = makeBtn("y7nt-btn", "", "取消"), warnConfirm = makeBtn(BT + "danger", "", "仍要安装"), pendingWarnEntry = null;
     ap(warnActs, warnCancel.btn, warnConfirm.btn); ap(warnObj.body, warnText, warnActs);
-    ap(root, listEl, detailModal, warnModal);
+    var cfObj = makeModal("发现同功能旧插件", "market-conflict");
+    var cfModal = cfObj.modal, cfText = el("div", "y7nt-modal-target", ""), cfList = el("div", "y7nt-perm-list"), cfActs = el("div", "y7nt-modal-actions");
+    var cfCancel = makeBtn("y7nt-btn", "", "取消"), cfKeep = makeBtn("y7nt-btn", "", "保留旧插件继续安装"), cfDis = makeBtn(BT + "primary", "", "停用旧插件并安装"), pendingCf = null;
+    ap(cfActs, cfCancel.btn, cfKeep.btn, cfDis.btn); ap(cfObj.body, cfText, cfList, cfActs);
+    ap(root, listEl, detailModal, warnModal, cfModal);
     on(warnCancel.btn, "click", function () { pendingWarnEntry = null; tog(warnModal, false); });
     on(warnConfirm.btn, "click", function () { var t = pendingWarnEntry; pendingWarnEntry = null; tog(warnModal, false); if (t) startInstall(t); });
+    on(cfCancel.btn, "click", function () { pendingCf = null; tog(cfModal, false); });
+    on(cfKeep.btn, "click", function () { var t = pendingCf; pendingCf = null; tog(cfModal, false); if (t) startInstall(t.entry, { allowReplaceConflicts: true }); });
+    on(cfDis.btn, "click", function () { var t = pendingCf; pendingCf = null; tog(cfModal, false); if (t) startInstall(t.entry, { allowReplaceConflicts: true, disableReplaceConflicts: true, conflictSlugs: t.slugs }); });
+    ctrl.setConflictHandler(function (req) {
+      var en = req.entry || {}, cs = req.conflicts || [], slugs = [];
+      cfText.textContent = "「" + (en.name || en.id || "") + "」与当前已启用的旧插件功能重复，同时开启可能冲突或卡顿：";
+      cfList.textContent = "";
+      for (var i = 0; i < cs.length; i++) {
+        var c = cs[i] || {}, id = c.targetId || "", p = null;
+        if (id) slugs.push(id);
+        for (var j = 0; j < ctrl.store.plugins.length; j++) if (ctrl.store.plugins[j] && ctrl.store.plugins[j].slug === id) { p = ctrl.store.plugins[j]; break; }
+        var ver = c.installedVersion || (p && p.version) || "", lbl = id + (ver ? " v" + ver : "");
+        ap(cfList, el("div", "y7nt-perm-item", p && p.name && p.name !== id ? p.name + " (" + lbl + ")" : lbl));
+      }
+      pendingCf = { entry: en, slugs: slugs };
+      syncThemeTokens(cfModal); tog(cfModal, true);
+    });
 
     function openDetailModal(e) {
       detailBody.textContent = "";
@@ -3901,9 +3967,9 @@ export function serializeSettingsUiSource(): string {
       syncThemeTokens(detailModal); tog(detailModal, true);
     }
 
-    function startInstall(e) {
+    function startInstall(e, opts) {
       installingIds.add(e.id); render();
-      void ctrl.installFromMarket(e).then(function () { installingIds.delete(e.id); render(); });
+      void ctrl.installFromMarket(e, opts).then(function () { installingIds.delete(e.id); render(); });
     }
 
     function requestInstall(e) {
@@ -3985,13 +4051,14 @@ export function serializeSettingsUiSource(): string {
         return;
       }
       if (ctrl.store.mErr && allEntries.length === 0) {
+        var mUnavail = ctrl.store.mErr === "market-unavailable" || ctrl.store.mErr === "插件市场服务暂不可用";
         var errBox = el("div", "y7nt-empty-state");
-        ap(errBox, svgSpan("", EMPTY_SVG), el("div", "y7nt-empty-title", ctrl.store.mErr === "market-unavailable" ? "插件商店模块未加载" : "加载失败"), el("div", "y7nt-empty-desc", ctrl.store.mErr === "market-unavailable" ? "当前运行环境未包含 @y7nt/plugin-market，请确认安装包完整后重试。" : ctrl.store.mErr));
+        ap(errBox, svgSpan("", EMPTY_SVG), el("div", "y7nt-empty-title", mUnavail ? "插件商店模块未加载" : "加载失败"), el("div", "y7nt-empty-desc", mUnavail ? "当前运行环境未包含 @y7nt/plugin-market，请确认安装包完整后重试。" : ctrl.store.mErr));
         var errActs = el("div", "y7nt-empty-actions");
         var retryBtn = makeBtn(BT + "primary y7nt-btn-sm", REFRESH_SVG, "重试");
         on(retryBtn.btn, "click", function () { void ctrl.loadMarketList(true); });
         ap(errActs, retryBtn.btn);
-        if ((ms.mirrorPreset || "direct") === "direct" && ctrl.store.mErr !== "market-unavailable") {
+        if ((ms.mirrorPreset || "direct") === "direct" && !mUnavail) {
           var swErrBtn = makeBtn(BT + "sm y7nt-btn-warn", REFRESH_SVG, "切换加速镜像并重试");
           on(swErrBtn.btn, "click", function () { void ctrl.switchMirrorAndRetry(); });
           ap(errActs, swErrBtn.btn);

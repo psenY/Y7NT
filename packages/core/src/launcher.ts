@@ -315,6 +315,7 @@ interface MarketInstalledPluginInfo {
   permissions?: string[];
   name?: string;
   dir?: string;
+  disabled?: boolean;
 }
 
 interface MarketScheduleOptions {
@@ -780,6 +781,22 @@ export function startLiveLauncher(
     }
   };
 
+  let getLiveDisabledSlugs: (() => ReadonlySet<string>) | undefined;
+  const readLiveDisabledSlugs = (): ReadonlySet<string> => {
+    if (getLiveDisabledSlugs) return getLiveDisabledSlugs();
+    const cfg = readJsonFile<LiteLoaderConfigFile>(
+      join(host.profile.data, "LiteLoader", "config.json"),
+      {
+        enable_plugins: true,
+        disabled_plugins: [],
+        deleting_plugins: {},
+      },
+    );
+    return new Set<string>(
+      Array.isArray(cfg.disabled_plugins) ? cfg.disabled_plugins : [],
+    );
+  };
+
   const resolveMarketBridge = (): MarketIpcBridge | undefined => {
     if (marketServiceCache !== undefined) {
       return marketServiceCache ?? undefined;
@@ -797,6 +814,7 @@ export function startLiveLauncher(
       const svc = marketMod.createMarketService({
         profileDir: host.profile.root,
         getInstalledPlugins: () => {
+          const disabledSet = readLiveDisabledSlugs();
           const out: MarketInstalledPluginInfo[] = [];
           const seenIds = new Set<string>();
           for (const entry of vnextById.values()) {
@@ -810,6 +828,7 @@ export function startLiveLauncher(
                 : [],
               name: entry.manifest.name,
               dir: entry.pluginDir,
+              disabled: disabledSet.has(entry.manifest.id),
             });
           }
           for (const pending of pendingRestartV4.values()) {
@@ -823,6 +842,7 @@ export function startLiveLauncher(
               permissions: [...pending.rawPermissions],
               name: rec.manifest.name,
               dir: rec.path.plugin,
+              disabled: disabledSet.has(rec.manifest.slug),
             });
           }
           for (const rec of compatPluginsRef) {
@@ -837,6 +857,7 @@ export function startLiveLauncher(
                 : [],
               name: rec.manifest.name,
               dir: rec.path.plugin,
+              disabled: disabledSet.has(rec.manifest.slug),
             });
           }
           return out;
@@ -1480,6 +1501,8 @@ export function startLiveLauncher(
     });
 
     let compatBridgeRef: ReturnType<typeof installCompatLoaderBridge> | undefined;
+    getLiveDisabledSlugs = () =>
+      compatBridgeRef ? compatBridgeRef.getDisabledSlugs() : getDisabledSlugsSafe();
     const compatBridge = installCompatLoaderBridge({
       profile: host.profile,
       bootLogPath,

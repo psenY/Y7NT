@@ -90,6 +90,7 @@ export class MarketError extends Error {
   readonly status?: number;
   attempts?: MarketFetchAttempt[];
   rolledBack?: boolean;
+  conflicts?: ReplacesConflict[];
 
   constructor(
     code: MarketErrorCode,
@@ -98,6 +99,7 @@ export class MarketError extends Error {
       status?: number;
       attempts?: MarketFetchAttempt[];
       rolledBack?: boolean;
+      conflicts?: ReplacesConflict[];
     },
   ) {
     super(message);
@@ -106,6 +108,7 @@ export class MarketError extends Error {
     this.status = options?.status;
     this.attempts = options?.attempts;
     this.rolledBack = options?.rolledBack;
+    this.conflicts = options?.conflicts;
   }
 }
 
@@ -1186,6 +1189,7 @@ export function checkReplacesConflicts(
 
   const installedByLowerId = new Map<string, InstalledPluginInfo>();
   for (const plugin of installedPlugins) {
+    if (plugin.disabled === true) continue;
     installedByLowerId.set(plugin.id.toLowerCase(), plugin);
   }
 
