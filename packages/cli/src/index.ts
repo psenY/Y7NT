@@ -18,6 +18,13 @@ import {
   startDaemonCommand,
   stopDaemonCommand,
 } from "./daemon";
+import {
+  DEFAULT_DEBOUNCE_MS,
+  formatReloadResult,
+  getReloadExitCode,
+  reloadPluginCli,
+  watchPluginDev,
+} from "./dev";
 import { formatDoctorReport, runDoctor } from "./doctor";
 import { scaffoldPlugin, type PluginTemplate } from "./init";
 import { formatLaunchPlan, runZeroDiskLaunch, type LaunchMode } from "./launch";
@@ -214,6 +221,30 @@ export {
 } from "./daemon";
 
 export {
+  DEFAULT_DEBOUNCE_MS,
+  DEFAULT_SETTLE_MS,
+  DEFAULT_RETRY_BACKOFFS_MS,
+  MJS_RELOAD_HINT_THRESHOLD,
+  WATCH_IGNORE_DIRS,
+  WATCH_IGNORE_EXTENSIONS,
+  shouldIgnoreWatchPath,
+  withFsRetry,
+  probePluginBuildReady,
+  reloadViaHmrWebSocket,
+  reloadPluginCli,
+  getReloadExitCode,
+  formatReloadResult,
+  watchPluginDev,
+  type ReloadStatus,
+  type ReloadPluginCliResult,
+  type ReloadPluginCliOptions,
+  type FileStamp,
+  type BuildReadyProbeResult,
+  type DevWatchOptions,
+  type DevWatchHandle,
+} from "./dev";
+
+export {
   resolveProfileConfigFile,
   resolveProfileLogFile,
   type ResolvedProfileFile,
@@ -289,6 +320,7 @@ const COMMAND_BOOLEAN_FLAGS: Readonly<Record<string, ReadonlySet<string>>> = {
   migrate: new Set(["skip-redirect-pic", "dry-run"]),
   launch: new Set(["zero-disk", "dry-run"]),
   daemon: new Set(["standalone", "foreground", "hmr", "json"]),
+  dev: new Set(["json"]),
   plugin: new Set([
     "json",
     "delete-data",
@@ -395,6 +427,8 @@ function getHelpText(): string {
     "  y7nt plugin install <path.zip|manifest.json|dir|official/<id>> [--mirror direct|gh-proxy|ghfast|ghproxy-net|<url>] [--no-auto-fallback-mirror] [--registry <url>] [--profile <dir>] [--json]",
     "  y7nt plugin update [<id>|--all] [--mirror direct|gh-proxy|ghfast|ghproxy-net|<url>] [--no-auto-fallback-mirror] [--registry <url>] [--profile <dir>] [--json]",
     "  y7nt plugin remove <slug> [--profile <dir>] [--delete-data] [--immediate] [--json]",
+    "  y7nt plugin reload <id> [--profile <dir>] [--hmr-url <ws://127.0.0.1:...>] [--token <bearer>] [--json]",
+    "  y7nt dev --watch <pluginDir> [--profile <dir>] [--debounce-ms 250] [--hmr-url <ws://...>] [--token <bearer>]",
     "  y7nt market list [--source official|community] [--mirror direct|gh-proxy|ghfast|ghproxy-net|<url>] [--no-auto-fallback-mirror] [--registry <url>] [--category <cat>] [--json]",
     "  y7nt link --app-dir <QQNT根目录或resources/app> --entry <entry.js> [--profile <dir>]",
     "  y7nt unlink --app-dir <QQNT根目录或resources/app> [--force]",
@@ -408,6 +442,8 @@ function getHelpText(): string {
     "  - `doctor` 默认严格只读，不输出明文 Token；`--fix` 自动补齐目录并在 QQNT 更新后重连启动器；`--strict` 在检测异常时返回退出码 1。",
     "  - `status`、`logs`、`plugin audit` 均为只读诊断，`logs` 自动脱敏 Bearer/token/authorization 凭据。",
     "  - `plugin install official/<id>` 从官方插件仓库拉取并强制校验 SHA-256（校验失败绝不回退安装）。",
+    "  - `plugin reload` 默认通过 Daemon Named Pipe / UDS 触发热重载（退出码：0 已热重载，2 待重启，1 失败）；`--hmr-url` 仅接受 loopback 并强制通过 Authorization: Bearer 头鉴权（禁止 `?token=`）。",
+    "  - `dev --watch` 自动忽略 node_modules/.git/*.tmp/*.swp/*.bak，执行 250ms 防抖与构建就绪稳定探测（120ms），并对 EBUSY/EACCES 自动退避重试。",
     "  - `link`/`unlink` 仅管理纯 JS 的 app_launcher/index.js 并保留 .bak-y7nt 备份，拒绝覆盖已被 QQNT 更新覆盖的文件（除非加 --force）。",
     "  - `launch --zero-disk` 为实验性模式：仅设置子进程作用域 NODE_OPTIONS，不改全局环境与磁盘。",
     "  - 零二进制补丁（永不修改 QQNT.dll / WINMM.dll 等任何二进制文件）。",
@@ -994,10 +1030,92 @@ export async function runCli(
           }
           return 0;
         }
+        if (sub === "reload") {
+          const id = positionals[1];
+          if (!id) {
+            io.stderr(
+              "Usage: y7nt plugin reload <id> [--profile <dir>] [--hmr-url <ws://127.0.0.1:...>] [--token <bearer>] [--json]",
+            );
+            return 1;
+          }
+          const hmrUrl =
+            typeof flags.get("hmr-url") === "string"
+              ? (flags.get("hmr-url") as string)
+              : undefined;
+          const token =
+            typeof flags.get("token") === "string"
+              ? (flags.get("token") as string)
+              : process.env.Y7NT_HMR_TOKEN;
+          const res = await reloadPluginCli(id, {
+            profile: profileDir,
+            hmrUrl,
+            token,
+          });
+          if (flags.get("json")) {
+            io.stdout(JSON.stringify(res, null, 2));
+          } else {
+            const line = formatReloadResult(res);
+            if (res.status === "failed") io.stderr(line);
+            else io.stdout(line);
+          }
+          return getReloadExitCode(res);
+        }
         io.stderr(
-          `Unknown plugin subcommand: "${sub}". Expected list, audit, permissions, grant, revoke, enable, disable, install, update, or remove.`,
+          `Unknown plugin subcommand: "${sub}". Expected list, audit, permissions, grant, revoke, enable, disable, install, update, remove, or reload.`,
         );
         return 1;
+      }
+
+      case "dev": {
+        const watchDir =
+          typeof flags.get("watch") === "string"
+            ? (flags.get("watch") as string)
+            : flags.get("watch") === true
+              ? positionals[0]
+              : undefined;
+        if (!watchDir) {
+          io.stderr(
+            "Usage: y7nt dev --watch <pluginDir> [--profile <dir>] [--debounce-ms 250] [--hmr-url <ws://...>] [--token <bearer>]",
+          );
+          return 1;
+        }
+        const profileDir =
+          typeof flags.get("profile") === "string"
+            ? (flags.get("profile") as string)
+            : undefined;
+        const rawDebounce = flags.get("debounce-ms");
+        const debounceMs =
+          typeof rawDebounce === "string" && Number.isFinite(Number(rawDebounce))
+            ? Number(rawDebounce)
+            : DEFAULT_DEBOUNCE_MS;
+        const hmrUrl =
+          typeof flags.get("hmr-url") === "string"
+            ? (flags.get("hmr-url") as string)
+            : undefined;
+        const token =
+          typeof flags.get("token") === "string"
+            ? (flags.get("token") as string)
+            : process.env.Y7NT_HMR_TOKEN;
+        const handle = await watchPluginDev({
+          pluginDir: watchDir,
+          profile: profileDir,
+          debounceMs,
+          hmrUrl,
+          token,
+          onLog: (level, msg) => {
+            if (level === "INFO") io.stdout(msg);
+            else io.stderr(msg);
+          },
+        });
+        await new Promise<void>((resolveWait) => {
+          const stop = () => {
+            handle.close();
+            resolveWait();
+          };
+          process.once("SIGINT", stop);
+          process.once("SIGTERM", stop);
+        });
+        return 0;
       }
 
       case "market": {

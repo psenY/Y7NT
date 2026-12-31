@@ -4,11 +4,11 @@
 
 Y7NT 以单一、零外部运行时依赖的宿主架构取代脆弱的猴子补丁与相互冲突的多重加载器，在同一宿主下安全并行运行 **GUI 桌面扩展**、**官方插件仓库 Manifest vNext 插件**、**传统 LiteLoaderQQNT manifest v4 插件**以及**原生协议 Bot（主力首选 `y7nt-bot-onebot11` OneBot v11，同时保留可选兼容协议 `@y7nt/bot-milky` Milky v1.3.0）**，避免预加载脚本相互覆盖、IPC 监听器泄漏或争抢原生 `wrapper.node` 单例。
 
-> **当前版本：`v1.0.0`**（详见 [CHANGELOG.md](CHANGELOG.md)）—— 正式提供零二进制便携发布包与一键安装脚本（Windows PowerShell / Linux & macOS）、`y7nt setup` / `y7nt doctor --fix --strict` / `y7nt status` 新手引导闭环、默认严格 **`safe` 安全模式**、**三级权限管理器**（`标准权限（无需额外授权）` / `扩展权限` / `内核权限`）、**Manifest vNext + LLQQNT v4 双轨加载器**、**`@y7nt/plugin-market`**（双源商店、15 分钟 ETag 缓存、`no-store` 强制刷新、GitHub 镜像预设与自动回退、强制 SHA-256 校验、离线回退一键切换加速镜像与批量全部更新）、**三标签页设置面板**（`Y7NT 信息` / `插件管理` / `插件商店`，原生渲染插件 `扩展设置页`、插件详情弹窗、卸载清理复选框与悬浮 Toast 通知栈，懒加载 **`130,669 B` raw / `38,722 B` gz**，主窗口空预加载保持 `< 15 KB`）、**7 个工作区包**、配套 **`psenY/Y7NT-Plugins`** 官方插件仓库（**6 个 Manifest vNext 插件**，以 **`y7nt-bot-onebot11`** 为主力首选）以及 **Node 22+24 × Ubuntu+Windows 四矩阵 CI** 与标签自动发布流水线。
+> **当前版本：`v1.1.0`（插件热重载正式版）**（详见 [CHANGELOG.md](CHANGELOG.md)）—— 在 `v1.0.0` 完整能力之上，正式上线 **`HotReloadCoordinator` 宿主热重载协调器**、**零预加载（Zero-Preload）Manifest vNext 架构**（以 `manifest.json` 的 `ipcChannels` + 隔离世界能力注入 + `y7nt://plugins/<id>/` 显式路由取代官方 5 款 GUI 插件的 `preload.cjs`，共精简 **`26,857 B` / `26.23 KiB`**）、**4 码 `待重启` 分类与逐卡片「热重载」交互**、`[立即重启 QQ]`（`relaunchQQ`）、以及开发者命令 **`y7nt plugin reload <id>`** 与 **`y7nt dev --watch <pluginDir>`**。继续维持默认严格 **`safe` 安全模式**（0 TCP 端口 / 0 `wrapper.node`）、**三级权限管理器**、**Manifest vNext + LLQQNT v4 双轨加载器**与**零外部运行时依赖**；经 **301/301** Y7NT 测试、**91/91** `Y7NT-Plugins` 测试、**9/9** 50 周期浸泡泄漏门禁及 **39.1 ms** 6 插件批量热重载实测验证。
 
 ---
 
-## 一键安装（便携发布包 `v1.0.0`）
+## 一键安装（便携发布包 `v1.1.0`）
 
 > 零专有二进制文件，安装脚本会**先下载 `checksums.txt` 并执行严格 SHA-256 校验（失败关闭）**，校验通过后才解压并自动运行 `y7nt setup`。前置要求：**Node.js `>= 22.0.0`**。
 
@@ -16,20 +16,20 @@ Y7NT 以单一、零外部运行时依赖的宿主架构取代脆弱的猴子补
 
 ```powershell
 # 直连 GitHub（下载失败时自动按序尝试加速镜像，仍强制 SHA-256 校验）
-iex "& { $(irm https://raw.githubusercontent.com/psenY/Y7NT/v1.0.0/scripts/install.ps1) } -Version v1.0.0"
+iex "& { $(irm https://raw.githubusercontent.com/psenY/Y7NT/v1.1.0/scripts/install.ps1) } -Version v1.1.0"
 
 # 国内网络推荐使用 gh-proxy 加速镜像
-iex "& { $(irm https://gh-proxy.com/https://raw.githubusercontent.com/psenY/Y7NT/v1.0.0/scripts/install.ps1) } -Version v1.0.0 -Mirror gh-proxy"
+iex "& { $(irm https://gh-proxy.com/https://raw.githubusercontent.com/psenY/Y7NT/v1.1.0/scripts/install.ps1) } -Version v1.1.0 -Mirror gh-proxy"
 ```
 
 ### Linux / macOS（POSIX `sh` / `bash`）
 
 ```bash
 # 直连 GitHub（下载失败时自动按序尝试加速镜像，仍强制 SHA-256 校验）
-curl -fsSL https://raw.githubusercontent.com/psenY/Y7NT/v1.0.0/scripts/install.sh | sh -s -- --version v1.0.0
+curl -fsSL https://raw.githubusercontent.com/psenY/Y7NT/v1.1.0/scripts/install.sh | sh -s -- --version v1.1.0
 
 # 国内网络推荐使用 gh-proxy 加速镜像
-curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/psenY/Y7NT/v1.0.0/scripts/install.sh | sh -s -- --version v1.0.0 --mirror gh-proxy
+curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/psenY/Y7NT/v1.1.0/scripts/install.sh | sh -s -- --version v1.1.0 --mirror gh-proxy
 ```
 
 > 也支持手动传入 `-InstallDir` / `--install-dir`、`-Profile` / `--profile`、`-QqDir` / `--qq-dir` 或 `-SkipSetup` / `--skip-setup`，以及自定义 HTTPS 镜像前缀（`-Mirror https://your-proxy.example/` 或 `--mirror https://your-proxy.example/`）。
@@ -74,8 +74,17 @@ y7nt status
 
 ## 核心特性与安全架构
 
-- **默认严格 `safe` 安全模式：** 桌面 GUI 配置默认采用 `securityProfile: "safe"`——不接触 `process.dlopen` / `wrapper.node`，不在 `127.0.0.1` 监听任何 TCP 端口，不挂载 Bot 协议服务，也不安装常驻通配符 IPC 观察器。
-- **三级权限管理器（`PermissionManager`）：** 授权记录持久化于 `<profile>/configs/y7nt-permissions.json`（原子 temp+rename 写入，升级新增敏感权限时自动切为 `需重审`）：
+- **插件热重载正式版（`HotReloadCoordinator`）：**
+  - 按插件独立互斥锁（per-plugin lock）、单调递增 `epoch`、`swapping` 屏障（重载期间 `y7nt://plugins/` 返回 `503` + `Retry-After: 1`）、按入口 SHA-256 差异比对、`onBeforeSwap` / `onAfterSwap` / `onRollback` 原子回滚钩子、CJS 子树 `require.cache` 精准驱逐（绝不驱逐 `node_modules/@y7nt/*` 或 Node/Electron 内置模块）以及 `HostRouter.closePluginConnections(1012)`（禁用/卸载时发送 `1001`）。
+  - 6 款官方插件连续批量热重载实测 **`39.1 ms`**；50 周期浸泡测试通过全部 **9/9 项泄漏门禁**（`.cjs` `+997.7 KiB`，`.mjs` `+1,141.4 KiB`，监听器 / IPC 句柄 / 定时器净增均为 `0`）。
+- **零预加载（Zero-Preload）Manifest vNext 架构：**
+  - GUI 插件无需再携带 `preload.cjs`，只需在 `manifest.json` 中声明精确的 `ipcChannels: { invoke, events }`（禁止宿主管控前缀），由宿主在隔离世界注入最小作用域能力桥 `{ invoke, on, ipc }`；已移除无作用域 `window.y7nt.invoke`，并将渲染端 `getRouterToken` 替换为宿主主进程直接写入剪贴板的 `copyRouterToken`。
+  - 新增显式 **`y7nt://plugins/<id>/`** 协议路由（`realpath` 固定、防符号链接逃逸与 win32 NTFS ADS `:` 注入、`Cache-Control: no-store`、`?hmr=<epoch>` 绕过 `codeCache`）；渲染端统一采用 `activate(toolkit, { signal })` / `deactivate()` 与 `<style data-y7nt-plugin="<id>">` 标签清理（生命周期超时 **`2,000 ms`**，异常自动 abort 并退订监听）。官方插件仓库 5 款 GUI 插件共精简 **`26,857 B`（`26.23 KiB`）** 的 `preload.cjs` 产物。
+- **诚实安全边界与 4 码 `待重启` 体验：**
+  - 默认严格 **`safe` 安全模式**：0 TCP 监听端口、0 `wrapper.node` 加载、不挂载 Bot 协议服务。
+  - 明确区分 4 类 `待重启` 原因码：`v4_compat`（`待重启 · v4`，诚实声明 LLQQNT v4 插件需重启 QQ）、`preload_changed`（`待重启 · 预加载`）、`tier2_first_activation`（`待重启 · 内核`）、`reload_failed`（`待重启 · 回退`）。
+  - 设置面板提供**逐卡片「热重载」按钮**（v4 卡片禁用并提示原因）、批量更新**三计数汇总 Toast**（`已热重载 X 项，待重启 Y 项，失败 Z 项`）、`renderSettingsPages` 焦点/光标/滚动保持守卫，以及 **`[立即重启 QQ]`**（`relaunchQQ`，含 `--zero-disk` 提示与零 Shell 注入参数传递）。
+- **三级权限管理器（`PermissionManager`）：** 授权记录持久化于 `<profile>/configs/y7nt-permissions.json`（原子 temp+rename 写入，升级新增敏感权限时自动卸载旧版本并切为 `需重审`）：
   - **Tier 0 `safe`（标准权限，无需额外授权）：** `fs:plugin-data`、`storage:global`、`window:observe`、`preload:register`、`scheme:register`、`ipc:observe`；
   - **Tier 1 `elevated`（扩展权限）：** `ipc:transform`、`window:control`、`network:external`、`router:http`、`router:ws`、`storage:account`，须用户显式授权；
   - **Tier 2 `kernel`（内核权限）：** `native:read`、`native:listener`、`native:service`，须高风险显式授权，**选择性内核激活**在未授权前保持 `safe` 模式不受影响。
@@ -85,8 +94,8 @@ y7nt status
   - 双源浏览并安装**官方插件仓库 [`psenY/Y7NT-Plugins`](https://github.com/psenY/Y7NT-Plugins)**（`registry.json`）与 **LLQQNT v4 社区列表**；
   - 15 分钟 ETag/TTL 磁盘缓存、强制刷新（`cache: "no-store"`）、每日静默更新检查、插件详情弹窗、**批量「全部更新 (N)」** 以及离线/网络异常时的**「切换加速镜像并重试」**横幅；
   - **强制 SHA-256 校验（Fail-Closed）：** 官方插件仓库归档解包前必须通过注册表 `sha256` 校验，镜像回退与 URL 兜底（如 `main` → `master` `404`）均严格位于校验循环之内，哈希缺失或不匹配立即中止；ZIP 解包校验魔数（拦截代理返回的 HTML 错误页）并在替换前校验 `manifest.json`，失败自动回滚。
-- **主力首选 Bot 协议 —— OneBot v11（`y7nt-bot-onebot11`）：** QQ Bot 场景主力推荐官方插件仓库 [`psenY/Y7NT-Plugins`](https://github.com/psenY/Y7NT-Plugins) 中的 **`y7nt-bot-onebot11`**（`bot` 分类 / `内核权限`），完整对接教程见 **[docs/onebot-v11-quickstart.md](docs/onebot-v11-quickstart.md)**（涵盖 NoneBot2 / Koishi / AstrBot 复制即用配置）。仓库内置的 **`@y7nt/bot-milky`**（Milky v1.3.0）作为可选兼容协议保留维护。
-- **零通配符 O(1) IPC 与懒加载预加载：** 按频道定向注册的 `compat-ipc` 监听器配合零分配 `IpcPacketPredicate`，三标签页设置面板通过 `y7nt://internal/settings-ui.js` 懒加载（经零依赖 ES2020 tokenizer 压缩后为 **`130,669 B` raw / `38,722 B` gz**，预算 `< 140 KB raw / < 42 KB gz`），主窗口空预加载保持 `< 15 KB`，零 `sendSync`、零同步 XHR、零 `setInterval` 轮询。
+- **主力首选 Bot 协议 —— OneBot v11（`y7nt-bot-onebot11`）：** QQ Bot 场景主力推荐官方插件仓库 [`psenY/Y7NT-Plugins`](https://github.com/psenY/Y7NT-Plugins) 中的 **`y7nt-bot-onebot11`**（`bot` 分类 / `内核权限`），热重载时通过 RFC 6455 **`1012 Service Restart`** 关闭正向/反向 WebSocket 连接（禁用/关机保持 `1001`/`1000`），完整对接教程见 **[docs/onebot-v11-quickstart.md](docs/onebot-v11-quickstart.md)**（涵盖 NoneBot2 / Koishi / AstrBot 复制即用配置）。仓库内置的 **`@y7nt/bot-milky`**（Milky v1.3.0）作为可选兼容协议保留维护。
+- **零通配符 O(1) IPC 与懒加载预加载：** 按频道定向注册的 `compat-ipc` 监听器配合零分配 `IpcPacketPredicate`，三标签页设置面板通过 `y7nt://internal/settings-ui.js` 懒加载（经零依赖 ES2020 tokenizer 压缩后为 **`136,298 B`（`133.10 KiB`）raw / `40,543 B`（`39.59 KiB`）gz**，预算 `<= 140 KiB raw / <= 42 KiB gz`），主窗口空懒加载预加载 **`11,684 B`（`11.41 KiB`）raw**，零 `sendSync`、零同步 XHR、零 `setInterval` 轮询。
 - **零外部运行时依赖与合规红线：** 每个 `@y7nt/*` 包仅依赖 Node.js 22/24 标准库及工作区内部包，由 `npm run audit:compliance` 自动强制校验；仓库不含任何专有二进制文件或二进制补丁器。
 
 ---
@@ -105,9 +114,9 @@ flowchart TB
     Arbiter["预加载仲裁 / 零通配符 compat-ipc / 懒加载三标签页设置面板"]
   end
   subgraph L3["Layer 3 — Runtime, Market & CLI"]
-    Runtime["PluginManager / PermissionManager / HostRouter (127.0.0.1)"]
+    Runtime["PluginManager / HotReloadCoordinator / PermissionManager / HostRouter"]
     Market["@y7nt/plugin-market (双源 / 镜像回退 / SHA-256 Fail-Closed)"]
-    CLI["@y7nt/cli (setup / doctor / status / plugin / market)"]
+    CLI["@y7nt/cli (setup / doctor / status / plugin reload / dev --watch)"]
   end
   subgraph L4["Layer 4 — Plugins & Protocols"]
     Official["官方仓库 psenY/Y7NT-Plugins (OneBot v11 及 5 款桌面插件)"]
@@ -156,28 +165,28 @@ y7nt plugin update --all --mirror direct
 
 ## 官方插件仓库套件（`psenY/Y7NT-Plugins`）
 
-配套官方插件仓库 **[`psenY/Y7NT-Plugins`](https://github.com/psenY/Y7NT-Plugins)**（`v1.0.0`）提供 6 个净室 MIT **Manifest vNext** 插件：
+配套官方插件仓库 **[`psenY/Y7NT-Plugins`](https://github.com/psenY/Y7NT-Plugins)**（`v1.1.0`）提供 6 个净室 MIT **Manifest vNext** 插件（5 款 GUI 插件全面迁移至零预加载 `ipcChannels` 架构，共消除 **`26,857 B` / `26.23 KiB`** 的 `preload.cjs`；`y7nt-bot-onebot11` 支持重载时 RFC 6455 `1012 Service Restart`）：
 
 | 插件 ID | 分类 | 权限级别 | 定位 |
 | --- | --- | --- | --- |
-| **`y7nt-bot-onebot11`** | `bot` | `内核权限`（按需授权） | **主力首选 Bot 协议插件（OneBot v11）** |
-| `y7nt-essentials` | `essentials` | `扩展权限` | 日常桌面增强套件（直链、置顶、Markdown、精简、隐私模式） |
-| `y7nt-anti-recall` | `privacy` | `扩展权限` | 防撤回消息保护（LRU 有界缓存、灰条撤回兼容与历史弹窗） |
-| `y7nt-style-studio` | `theme` | `标准权限（无需额外授权）` | 主题、壁纸与热重载 CSS 片段工坊 |
-| `y7nt-devtools` | `devtools` | `标准权限（无需额外授权）` | 开发者调试、实时 `y7nt:perf` 性能瀑布与脱敏诊断导出 |
-| `y7nt-utilities` | `utility` | `扩展权限` | 本地二维码识别、按需划词翻译与安全快捷保存 |
+| **`y7nt-bot-onebot11`** | `bot` | `内核权限`（按需授权） | **主力首选 Bot 协议插件（OneBot v11，重载发送 `1012 Service Restart`）** |
+| `y7nt-essentials` | `essentials` | `扩展权限` | 日常桌面增强套件（零预加载、直链、置顶、Markdown、精简、隐私模式） |
+| `y7nt-anti-recall` | `privacy` | `扩展权限` | 防撤回消息保护（零预加载、LRU 有界缓存、灰条撤回兼容与历史弹窗） |
+| `y7nt-style-studio` | `theme` | `标准权限（无需额外授权）` | 主题、壁纸与热重载 CSS 片段工坊（零预加载） |
+| `y7nt-devtools` | `devtools` | `标准权限（无需额外授权）` | 开发者调试、实时 `y7nt:perf` 性能瀑布与脱敏诊断导出（零预加载） |
+| `y7nt-utilities` | `utility` | `扩展权限` | 本地二维码识别、按需划词翻译与安全快捷保存（零预加载） |
 
 ---
 
 ## 工作区包清单（7 个）
 
 - [`@y7nt/sdk`](packages/sdk) — 共享 TypeScript 契约、Manifest vNext Schema、三级权限辅助函数与 `@y7nt/sdk/testing` 模拟工具。
-- [`@y7nt/core`](packages/core) — 宿主运行时（Boot、Native Kernel Hook、Electron 40 仲裁、三级 `PermissionManager`、双轨加载器、`y7nt:perf` 宿主服务、三标签页设置面板、守护进程瘦桥）。
+- [`@y7nt/core`](packages/core) — 宿主运行时（Boot、Native Kernel Hook、Electron 40 仲裁、`y7nt://plugins/<id>/` 显式路由、`HotReloadCoordinator`、三级 `PermissionManager`、双轨加载器、`y7nt:perf` 宿主服务、三标签页设置面板、守护进程瘦桥）。
 - [`@y7nt/plugin-market`](packages/plugin-market) — 双源插件商店（官方插件仓库 + 社区 LLQQNT v4）、ETag 缓存、镜像预设与自动回退、每日静默更新检查、解包前清单校验、回滚与强制 SHA-256 校验。
 - [`@y7nt/compat-liteloader-v4`](packages/compat-liteloader-v4) — LiteLoaderQQNT `manifest_version: 4` 插件净室 MIT 适配层。
 - [`@y7nt/bot-milky`](packages/bot-milky) — 可选兼容 **Milky v1.3.0** Bot 协议插件（新 Bot 场景主力推荐官方插件仓库中的 **`y7nt-bot-onebot11`**）。
-- [`@y7nt/daemon`](packages/daemon) — 跨进程 Named-Pipe / UDS 守护进程，承载 Layer 3 运行时、多 QQ 实例路由、零 Base64 二进制帧与零 QQ 重启 HMR。
-- [`@y7nt/cli`](packages/cli) — 命令行工具（`setup`、`init`、`doctor [--fix|--strict]`、`status`、`config`、`logs`、`plugin`、`market list`、`link`、`unlink [--force]`、`migrate`、`launch --zero-disk`、`daemon`）。
+- [`@y7nt/daemon`](packages/daemon) — 跨进程 Named-Pipe / UDS 守护进程，承载 Layer 3 运行时、多 QQ 实例路由、零 Base64 二进制帧与结构化 `daemon.reloadPlugin`。
+- [`@y7nt/cli`](packages/cli) — 命令行工具（`setup`、`init`、`doctor [--fix|--strict]`、`status`、`config`、`logs`、`plugin`、`plugin reload`、`dev --watch`、`market list`、`link`、`unlink [--force]`、`migrate`、`launch --zero-disk`、`daemon`）。
 - [`examples/`](examples/README.md) — 3 个可运行零依赖示例工程（`hello-gui-plugin`、`echo-bot-milky`、`native-event-plugin`）。
 
 ---
@@ -193,6 +202,8 @@ y7nt init [dir] [--bot | --ui]                      # 创建目标版本 >=1.0.0
 y7nt config list|get|set|reset [--profile <dir>]    # 管理 configs/y7nt-config.json
 y7nt logs [--profile <dir>] [--lines N] [--level L] # 查看脱敏后的 logs/y7nt-boot.log 尾部
 y7nt plugin list|enable|disable|remove|audit        # 插件生命周期管理与风险扫描
+y7nt plugin reload <id> [--profile <dir>] [--json]  # 热重载插件（退出码 0 成功 / 2 待重启 / 1 失败；--hmr-url 仅限 Header Bearer）
+y7nt dev --watch <pluginDir> [--debounce-ms 250]    # 监听构建产物并防抖热重载（含稳态探测与 EBUSY 重试）
 y7nt plugin permissions <id> [--profile <dir>]      # 查看插件声明、已授与待授权权限
 y7nt plugin grant <id> [--all | --perm <p>]         # 授权扩展权限或内核权限
 y7nt plugin revoke <id> [--all | --perm <p>]        # 撤销已授予权限

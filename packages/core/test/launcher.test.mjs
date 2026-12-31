@@ -960,7 +960,10 @@ describe("launcher/settings-ipc-and-bundle", () => {
       assert.equal(/\.sendSync\s*\(/.test(bundleCode), false);
       assert.equal(/\bsetInterval\s*\(/.test(bundleCode), false);
       assert.equal(bundleCode.includes("__y7ntRendererRegistry"), true);
-      assert.equal(bundleCode.includes("y7nt:settings:getState"), true);
+      assert.equal(bundleCode.includes("y7nt:settings:"), true);
+      assert.equal(bundleCode.includes('_sf("getState")'), true);
+      assert.equal(bundleCode.includes('_sf("copyRouterToken")'), true);
+      assert.equal(bundleCode.includes("getRouterToken"), false);
 
       // 2. y7nt:settings:getState MUST NOT contain raw Bearer token
       const getState = mock.ipcHandlers.get("y7nt:settings:getState");
@@ -968,7 +971,7 @@ describe("launcher/settings-ipc-and-bundle", () => {
       const state = await getState({});
       const stateJson = JSON.stringify(state);
       assert.equal(stateJson.includes(readyState.router.token), false, "getState must NEVER leak raw Bearer token");
-      assert.equal(state.y7ntVersion, "1.0.0");
+      assert.equal(state.y7ntVersion, "1.1.0");
       assert.equal(state.wrapperLoaded, false);
       assert.equal(state.engineAttached, false);
       assert.equal(state.sessionAttached, false);
@@ -980,9 +983,19 @@ describe("launcher/settings-ipc-and-bundle", () => {
       assert.ok(state.plugins.some((p) => p.slug === "disabled-one" && p.disabled === true));
       assert.ok(state.plugins.some((p) => p.slug === "ipc_interceptor" && p.replacedByShim === true));
 
-      // 3. y7nt:settings:getRouterToken returns token explicitly
-      const getToken = mock.ipcHandlers.get("y7nt:settings:getRouterToken");
-      assert.equal(await getToken({}), readyState.router.token);
+      // 3. y7nt:settings:getRouterToken is removed; copyRouterToken writes to clipboard without returning raw token
+      assert.equal(mock.ipcHandlers.get("y7nt:settings:getRouterToken"), undefined);
+      let copiedToken = "";
+      mock.electronModule.clipboard = {
+        writeText: (text) => {
+          copiedToken = text;
+        },
+      };
+      const copyToken = mock.ipcHandlers.get("y7nt:settings:copyRouterToken");
+      assert.equal(typeof copyToken, "function");
+      const copyRes = await copyToken({});
+      assert.deepEqual(copyRes, { ok: true });
+      assert.equal(copiedToken, readyState.router.token);
 
       // 4. y7nt:settings:togglePlugin atomically updates config.json & rejects traversal
       const togglePlugin = mock.ipcHandlers.get("y7nt:settings:togglePlugin");
@@ -1132,7 +1145,7 @@ describe("launcher/v02-truthful-flags-and-vue-gating", () => {
       const bundleCode = readFileSync(handle.bundlePath, "utf8");
       assert.ok(bundleCode.includes("__y7ntBootMeta"));
       assert.ok(bundleCode.includes('"installVueHelper":false'));
-      assert.ok(bundleCode.includes('"version":"1.0.0"'));
+      assert.ok(bundleCode.includes('"version":"1.1.0"'));
       assert.equal(bundleCode.includes("__y7ntVueMountRegistry"), false);
       assert.equal(bundleCode.includes("y7nt.vue.hook.installed"), false, "vueHookSource must be omitted when installVueHelper is false");
       const bundleWithoutVueBytes = Buffer.byteLength(bundleCode, "utf8");
@@ -1465,7 +1478,7 @@ describe("launcher/v06-safe-mode-and-perf", () => {
       // y7nt:settings:getState includes securityProfile, config, perf, and zero raw token
       const getState = mock.ipcHandlers.get("y7nt:settings:getState");
       const state = await getState({});
-      assert.equal(state.y7ntVersion, "1.0.0");
+      assert.equal(state.y7ntVersion, "1.1.0");
       assert.equal(state.securityProfile, "safe");
       assert.equal(state.hasRouterToken, false);
       assert.deepEqual(state.config, {
@@ -1588,7 +1601,10 @@ describe("launcher/preload-slimming", () => {
       settingsUiUrl: "y7nt://internal/settings-ui.js",
     });
     const emptyBytes = Buffer.byteLength(empty, "utf8");
-    assert.ok(emptyBytes < 10_500, `expected empty lazy bundle < 10500 B, got ${emptyBytes} B`);
+    assert.ok(
+      emptyBytes < 12 * 1024,
+      `expected empty lazy bundle < 12 KiB (15 KiB hard cap), got ${emptyBytes} B`,
+    );
 
     const plugins = [];
     const llPlugins = {};
@@ -1638,8 +1654,8 @@ describe("launcher/preload-slimming", () => {
       settingsUiUrl: "y7nt://internal/settings-ui.js",
     });
     const sevenBytes = Buffer.byteLength(seven, "utf8");
-    // Un-slimmed baseline for this exact 7-plugin payload was ~22 KB+; assert meaningful slimming
-    assert.ok(sevenBytes < 20_000, `expected slimmed 7-plugin bundle < 20000 B, got ${sevenBytes} B`);
+    // Un-slimmed baseline for this exact 7-plugin payload was ~22 KB+; Phase 1 HMR/allowlist adds ~1.5 KB over 20 KB
+    assert.ok(sevenBytes < 22 * 1024, `expected slimmed 7-plugin bundle < 22 KiB, got ${sevenBytes} B`);
     assert.doesNotThrow(() => new Function(seven));
 
     // Hydrate in isolated VM and verify exact lossless restoration
@@ -2497,7 +2513,7 @@ describe("launcher/m1-dual-track-permissions-and-market", () => {
       assert.deepEqual(entry.missingPermissions, ["ipc:transform", "network:external"]);
       assert.deepEqual(entry.addedPermissions, []);
 
-      // grantPermissions updates pendingRestart plugin status immediately
+      // grantPermissions live-activates main-only Tier 1 vNext plugin (no restart required)
       const grantRes = await mock.ipcHandlers.get("y7nt:settings:grantPermissions")(
         {},
         "market-anti-recall",
@@ -2505,35 +2521,39 @@ describe("launcher/m1-dual-track-permissions-and-market", () => {
         "0.2.0",
       );
       assert.equal(grantRes.ok, true);
-      assert.equal(grantRes.requiresRestart, true);
+      assert.equal(grantRes.requiresRestart, false);
+      assert.equal(grantRes.restartRequired, false);
       entry = getState({}).plugins.find((p) => p.slug === "market-anti-recall");
-      assert.equal(entry.pendingRestart, true);
+      assert.equal(entry.pendingRestart, false);
       assert.equal(entry.permissionStatus, "approved");
       assert.deepEqual(entry.grantedPermissions, ["ipc:transform", "network:external"]);
       assert.deepEqual(entry.missingPermissions, []);
 
-      // revokePermissions updates pendingRestart plugin status immediately
+      // revokePermissions deactivates plugin live without restart
       const revokeRes = await mock.ipcHandlers.get("y7nt:settings:revokePermissions")(
         {},
         "market-anti-recall",
       );
       assert.equal(revokeRes.ok, true);
+      assert.equal(revokeRes.requiresRestart, false);
+      assert.equal(revokeRes.restartRequired, false);
       entry = getState({}).plugins.find((p) => p.slug === "market-anti-recall");
-      assert.equal(entry.pendingRestart, true);
+      assert.equal(entry.pendingRestart, false);
       assert.equal(entry.permissionStatus, "pending-approval");
       assert.deepEqual(entry.grantedPermissions, []);
       assert.deepEqual(entry.missingPermissions, ["ipc:transform", "network:external"]);
 
-      // Install local vNext plugin via y7nt:settings:installPlugin -> immediately visible with pendingRestart:true
-      const localInstallRes = mock.ipcHandlers.get("y7nt:settings:installPlugin")(
+      // Install local vNext plugin via y7nt:settings:installPlugin -> live-loaded without restart
+      const localInstallRes = await mock.ipcHandlers.get("y7nt:settings:installPlugin")(
         {},
         incomingVNextDir,
       );
       assert.equal(localInstallRes.ok, true);
+      assert.equal(localInstallRes.restartRequired, false);
       const localEntry = getState({}).plugins.find((p) => p.slug === "local-vnext-safe");
       assert.ok(localEntry, "locally installed vNext plugin must immediately appear in getState");
       assert.equal(localEntry.installed, true);
-      assert.equal(localEntry.pendingRestart, true);
+      assert.equal(localEntry.pendingRestart, false);
       assert.equal(localEntry.pluginFormat, "vnext");
       assert.equal(localEntry.version, "0.3.0");
       assert.equal(localEntry.permissionTier, "safe");

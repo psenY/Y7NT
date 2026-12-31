@@ -20,6 +20,41 @@ export type PluginCategory =
   | "utility"
   | "bot";
 
+export const FORBIDDEN_PLUGIN_IPC_PREFIXES = [
+  "y7nt:settings:",
+  "y7nt:market:",
+  "y7nt:ll:",
+  "y7nt:plugin:",
+  "y7nt:vnext:",
+] as const;
+
+export interface PluginIpcChannels {
+  /** IPC invoke channels this plugin is allowed to call from its renderer context. */
+  invoke?: string[];
+  /** Main-to-renderer IPC event channels this plugin is allowed to subscribe to. */
+  events?: string[];
+}
+
+/**
+ * Returns true if `channel` is a valid plugin-scoped IPC channel name
+ * (non-empty, <= 128 chars, no whitespace/control chars, and does not start
+ * with any forbidden host prefix).
+ */
+export function isAllowedPluginIpcChannel(channel: string): boolean {
+  if (typeof channel !== "string") return false;
+  if (channel.length === 0 || channel.length > 128) return false;
+  for (let i = 0; i < channel.length; i++) {
+    const code = channel.charCodeAt(i);
+    if (code <= 0x20 || code === 0x7f) return false;
+  }
+  if (/\s/.test(channel)) return false;
+  const lower = channel.toLowerCase();
+  for (const prefix of FORBIDDEN_PLUGIN_IPC_PREFIXES) {
+    if (lower.startsWith(prefix)) return false;
+  }
+  return true;
+}
+
 export type PermissionTier = "safe" | "elevated" | "kernel";
 
 export const SAFE_PERMISSIONS = [
@@ -319,6 +354,8 @@ export interface ManifestVNext {
   schemes?: ManifestSchemeSpec[];
   /** Requested host capabilities / permissions. */
   permissions?: PluginPermission[];
+  /** Declarative IPC channel allowlist for the host-managed scoped renderer bridge. */
+  ipcChannels?: PluginIpcChannels;
   /** Service dependency graph declarations. */
   services?: PluginServicesSpec;
   /** Declarative configuration schema rendered by the host settings UI. */
@@ -440,6 +477,23 @@ export const MANIFEST_VNEXT_JSON_SCHEMA = {
       type: "array",
       uniqueItems: true,
       items: { type: "string", minLength: 1 },
+    },
+    ipcChannels: {
+      type: "object",
+      additionalProperties: false,
+      description: "Declarative IPC channel allowlist for preload-free vNext renderer plugins.",
+      properties: {
+        invoke: {
+          type: "array",
+          uniqueItems: true,
+          items: { type: "string", minLength: 1, maxLength: 128 },
+        },
+        events: {
+          type: "array",
+          uniqueItems: true,
+          items: { type: "string", minLength: 1, maxLength: 128 },
+        },
+      },
     },
     services: {
       type: "object",

@@ -187,6 +187,7 @@ export interface MarketInstallOptions {
   maxUnwrapLevels?: number;
   onBeforeSwap?: InstallPluginPackageOptions["onBeforeSwap"];
   onAfterSwap?: InstallPluginPackageOptions["onAfterSwap"];
+  onRollback?: InstallPluginPackageOptions["onRollback"];
 }
 
 export interface MarketService {
@@ -340,6 +341,7 @@ export function createMarketService(options: MarketServiceOptions): MarketServic
       fetchImpl: options.fetchImpl,
       onBeforeSwap: installOptions?.onBeforeSwap,
       onAfterSwap: installOptions?.onAfterSwap,
+      onRollback: installOptions?.onRollback,
     });
 
     if (conflicts.length > 0) {
@@ -462,7 +464,7 @@ export const manifest: ManifestVNext = {
   manifestVersion: 2,
   id: "y7nt.plugin-market",
   name: "Y7NT Plugin Market",
-  version: "1.0.0",
+  version: "1.1.0",
   description:
     "Dual-source plugin market with ETag caching, mirror proxy support, daily official update checks, and safe ZIP installation.",
   license: "MIT",

@@ -34,7 +34,7 @@ if (files.length === 0) {
 }
 
 console.log(`[test] running ${files.length} test file(s)...`);
-const res = spawnSync(process.execPath, ["--test", ...files], {
+const res = spawnSync(process.execPath, ["--experimental-vm-modules", "--test", ...files], {
   cwd: ROOT,
   stdio: "inherit",
 });

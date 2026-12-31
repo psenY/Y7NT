@@ -553,12 +553,13 @@ describe("w2-runtime/launcher metadata, scheduleDailyCheck, updater-watch, setti
       assert.equal(delRes.deleteData, true);
 
       pm.reload();
-      assert.deepEqual(pm.getGrant("elev-del")?.granted ?? [], []);
+      assert.equal(pm.getGrant("elev-del"), undefined);
 
       // deleteGrant removes entry completely
-      assert.equal(pm.deleteGrant("elev-del"), true);
-      assert.equal(pm.getGrant("elev-del"), undefined);
-      assert.equal(pm.deleteGrant("elev-del"), false);
+      pm.grant("grant-del-test", ["fs:write"], "1.0.0");
+      assert.equal(pm.deleteGrant("grant-del-test"), true);
+      assert.equal(pm.getGrant("grant-del-test"), undefined);
+      assert.equal(pm.deleteGrant("grant-del-test"), false);
 
       // parseDeleteFlags honors revokePermissions option
       const parsed = parseDeleteFlags({ deleteSelf: true, deleteData: false, revokePermissions: true });

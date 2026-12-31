@@ -21,6 +21,7 @@ import {
 
 import {
   FRAMEWORK_BUNDLE_PRELOAD_ID,
+  HmrBridge,
   canAssignExports,
   compareVersionsConfig,
   createDaemonBridge,
@@ -41,6 +42,7 @@ import {
   type Y7NTHost,
   type Y7NTHostOptions,
 } from "./index";
+import { clearSafeAssetCache } from "./electron/scheme-registry";
 import { serializeVueHookSource } from "./electron/vue-hook";
 import {
   createLiveIpcInterceptor,
@@ -71,6 +73,12 @@ import {
   installElectronBridge,
   type LauncherElectronModuleLike,
 } from "./launcher/electron-bridge";
+import {
+  createHotReloadCoordinator,
+  type HotReloadCoordinator,
+  type RendererWindowLike,
+  type RestartReasonCode,
+} from "./launcher/hot-reload";
 import { buildLivePreloadBundleCode } from "./launcher/preload-bundle";
 import {
   AUTO_BOOT_SYMBOL,
@@ -107,6 +115,29 @@ export {
   parseDeleteFlags,
   sanitizeSettingsPages,
 } from "./launcher/compat-loader";
+export {
+  HotReloadCoordinator,
+  createHotReloadCoordinator,
+  buildRelaunchCommand,
+  isHostIpcSenderAllowed,
+  diffEntryHashes,
+  computePluginEntryHashes,
+  computeFileSha256,
+  buildRendererUrl,
+  renameWithRetry,
+  rmWithRetry,
+  type HotReloadCoordinatorOptions,
+  type HotReloadResult,
+  type RestartReasonCode,
+  type RendererManifestEntry,
+  type RendererLifecycleEvent,
+  type RendererAckPayload,
+  type RelaunchOptions,
+  type RelaunchCommandSpec,
+  type PluginEntryHashes,
+  type EntryHashDiff,
+  type SwapHooks,
+} from "./launcher/hot-reload";
 export type {
   LiveIpcCallback,
   LiveIpcCallbackInput,
@@ -531,6 +562,8 @@ export function startLiveLauncher(
   let offSessionInit: (() => unknown) | undefined;
   let liteLoaderGlobal: Record<string, unknown> | undefined;
   let daemonBridge: DaemonBridge | undefined;
+  let coordinator: HotReloadCoordinator | undefined;
+  let hmrInfo: { host: string; port: number; url: string; token: string } | undefined;
   let marketServiceCache:
     | (MarketIpcBridge & {
         scheduleDailyCheck?: (options?: MarketScheduleOptions) => (() => void) | void;
@@ -646,6 +679,7 @@ export function startLiveLauncher(
       vnextById.set(validation.manifest.id, nextEntry);
       pendingRestartVNextIds.add(validation.manifest.id);
       pendingRestartV4.delete(validation.manifest.id);
+      host.runtime?.plugins.discover();
       logBoot(
         "INFO",
         `Registered pending-restart vNext plugin "${validation.manifest.id}@${validation.manifest.version}"`,
@@ -1060,9 +1094,11 @@ export function startLiveLauncher(
       });
     }
 
-    let compatMod: CompatModuleExports | undefined;
+    let compatMod: (CompatModuleExports & { clearLocalProtocolCache?: (prefix?: string) => unknown }) | undefined;
     try {
-      compatMod = loadSiblingWorkspaceModule<CompatModuleExports>(
+      compatMod = loadSiblingWorkspaceModule<
+        CompatModuleExports & { clearLocalProtocolCache?: (prefix?: string) => unknown }
+      >(
         "@y7nt/compat-liteloader-v4",
         "../../compat-liteloader-v4/dist/index.cjs",
         reqFn,
@@ -1196,7 +1232,8 @@ export function startLiveLauncher(
           ...(manifest.description ? { description: manifest.description } : {}),
           disabled: disabledSlugs.has(manifest.id),
           pluginPath: pluginDir,
-          ...(isPendingRestart ? { installed: true, pendingRestart: true } : {}),
+          installed: true,
+          pendingRestart: isPendingRestart,
           ...(manifest.category ? { category: manifest.category } : {}),
           ...(manifest.replaces && manifest.replaces.length > 0
             ? { replaces: [...manifest.replaces] }
@@ -1314,6 +1351,135 @@ export function startLiveLauncher(
       return { kernelGrantsActive, grants };
     };
 
+    const collectLiveWindows = (): RendererWindowLike[] => {
+      const byId = new Map<number, RendererWindowLike>();
+      if (host.electron) {
+        for (const win of host.electron.windows.listWindows()) {
+          if (win.isDestroyed()) continue;
+          byId.set(win.id, {
+            id: win.id,
+            isDestroyed: () => win.isDestroyed(),
+            webContents: {
+              id: win.id,
+              isDestroyed: () => win.isDestroyed(),
+              getURL: () => win.url ?? "",
+              send: (channel: string, payload: unknown) => {
+                win.send(channel, payload);
+              },
+            },
+          });
+        }
+      }
+      const rawWins = rawElectron?.BrowserWindow?.getAllWindows?.() ?? [];
+      for (const win of rawWins) {
+        if (!win || byId.has(win.id) || win.isDestroyed()) continue;
+        byId.set(win.id, {
+          id: win.id,
+          isDestroyed: () => win.isDestroyed(),
+          webContents: win.webContents,
+        });
+      }
+      return [...byId.values()];
+    };
+
+    const getDisabledSlugsSafe = (): Set<string> => {
+      const cfg = readJsonFile<LiteLoaderConfigFile>(compat.llConfigPath, {
+        enable_plugins: true,
+        disabled_plugins: [],
+        deleting_plugins: {},
+      });
+      return new Set<string>(
+        Array.isArray(cfg.disabled_plugins) ? cfg.disabled_plugins : [],
+      );
+    };
+
+    const isEnablePluginsLive = (): boolean => {
+      const cfg = readJsonFile<LiteLoaderConfigFile>(compat.llConfigPath, {
+        enable_plugins: true,
+      });
+      return cfg.enable_plugins !== false;
+    };
+
+    const coordinatorInstance: HotReloadCoordinator = createHotReloadCoordinator({
+      profile: host.profile,
+      mode: host.mode,
+      hostVersion: Y7NT_VERSION,
+      platform: hostPlatform,
+      isSafeMode: () => isSafeMode,
+      isKernelActivated: () => activateKernel,
+      vnextById,
+      loadedVNextPlugins,
+      pendingRestartVNextIds,
+      permissionManager,
+      plugins: host.runtime?.plugins,
+      router: host.runtime?.router,
+      getWindows: collectLiveWindows,
+      getDisabledSlugs: () =>
+        compatBridgeRef ? compatBridgeRef.getDisabledSlugs() : getDisabledSlugsSafe(),
+      setPluginDisabled: (id, disabled, notifyDisable) =>
+        compatBridgeRef
+          ? compatBridgeRef.setPluginDisabled(id, disabled, notifyDisable)
+          : false,
+      isEnablePlugins: isEnablePluginsLive,
+      isV4Plugin: (id) =>
+        compatPluginsRef.some((rec) => rec.manifest.slug === id) ||
+        pendingRestartV4.has(id),
+      flushConfigsSync: () => {
+        compatBridgeRef?.flushConfigsSync();
+      },
+      persistRuntimeSnapshot: () => {
+        runtimeState.updateLoadedVNextPlugins(loadedVNextPlugins);
+      },
+      stopManagedDaemon: async () => {
+        if (daemonBridge && env.Y7NT_DAEMON_STANDALONE !== "1") {
+          daemonBridge.dispose();
+          daemonBridge = undefined;
+        }
+      },
+      exitApp: (code) => {
+        const appExit = (rawElectron?.app as { exit?: (c: number) => void } | undefined)?.exit;
+        if (typeof appExit === "function") {
+          appExit(code);
+        } else {
+          process.exit(code);
+        }
+      },
+      clearSafeAssetCache: (prefix) => clearSafeAssetCache(prefix),
+      clearLocalProtocolCache: (prefix) => compatMod?.clearLocalProtocolCache?.(prefix),
+      log: logBoot,
+      queueDeferredDeletion: (id, entry) => {
+        const cfg = readJsonFile<LiteLoaderConfigFile>(compat.llConfigPath, {
+          enable_plugins: true,
+          disabled_plugins: [],
+          deleting_plugins: {},
+        });
+        const nextDeleting =
+          cfg.deleting_plugins && typeof cfg.deleting_plugins === "object"
+            ? { ...cfg.deleting_plugins }
+            : {};
+        nextDeleting[id] = entry;
+        cfg.deleting_plugins = nextDeleting;
+        atomicWriteFile(compat.llConfigPath, JSON.stringify(cfg, null, 2));
+      },
+      removeDisabledEntry: (id) => {
+        const cfg = readJsonFile<LiteLoaderConfigFile>(compat.llConfigPath, {
+          enable_plugins: true,
+          disabled_plugins: [],
+          deleting_plugins: {},
+        });
+        const nextDisabled = (Array.isArray(cfg.disabled_plugins) ? cfg.disabled_plugins : []).filter(
+          (slug) => slug !== id,
+        );
+        cfg.disabled_plugins = nextDisabled;
+        atomicWriteFile(compat.llConfigPath, JSON.stringify(cfg, null, 2));
+      },
+    });
+    coordinator = coordinatorInstance;
+    addCleanup(() => {
+      coordinatorInstance.dispose();
+    });
+
+    let compatBridgeRef: ReturnType<typeof installCompatLoaderBridge> | undefined;
     const compatBridge = installCompatLoaderBridge({
       profile: host.profile,
       bootLogPath,
@@ -1351,6 +1517,7 @@ export function startLiveLauncher(
             await host.runtime!.plugins.disablePlugin(id, { suspendDependents: true });
             const idx = loadedVNextPlugins.indexOf(id);
             if (idx >= 0) loadedVNextPlugins.splice(idx, 1);
+            runtimeState.updateLoadedVNextPlugins(loadedVNextPlugins);
           } catch (err) {
             logBoot(
               "WARN",
@@ -1359,6 +1526,14 @@ export function startLiveLauncher(
           }
         }
       },
+      onTogglePlugin: (id, enabled) => coordinatorInstance.togglePlugin(id, enabled),
+      onReloadPlugin: (id) => coordinatorInstance.reloadPlugin(id, { autoReload: false }),
+      onDeletePlugin: (id, opts) => coordinatorInstance.deletePlugin(id, opts),
+      onRelaunchQQ: () => coordinatorInstance.relaunchQQ(),
+      getRendererManifest: () => coordinatorInstance.getRendererManifest(),
+      onRendererAck: (payload) => coordinatorInstance.handleRendererAck(payload),
+      createMarketSwapHooks: (pluginId) => coordinatorInstance.createSwapHooks(pluginId),
+      onDeleteGrant: (id) => permissionManager.deleteGrant(id),
       onPluginInstalled: registerPendingRestartPlugin,
       getPermissionsSummary: buildPermissionsSummary,
       onGrantPermissions: async (id, permissions, version) => {
@@ -1371,38 +1546,119 @@ export function startLiveLauncher(
         const grantsKernel = permissions.some(
           (p) => classifyPermissionTier(p) === "kernel",
         );
-        const needsBundleRebuild = Boolean(
-          entry &&
-            (entry.manifest.entry.preload || entry.manifest.entry.renderer) &&
-            !bundledVNextIds.has(id),
+        const isV4 = Boolean(pendingV4) || (!entry && compatPluginsRef.some((r) => r.manifest.slug === id));
+        const needsPreloadRestart = Boolean(
+          entry?.manifest.entry.preload && !bundledVNextIds.has(id),
         );
         const canActivateMain = activateKernel || !grantsKernel;
-        const requiresRestart = isPendingRestart || !canActivateMain || needsBundleRebuild;
-        if (!isPendingRestart && canActivateMain && entry && host.runtime?.plugins) {
+        const requiresRestart = isV4 || !canActivateMain || needsPreloadRestart;
+        let restartReason: RestartReasonCode | undefined;
+        if (isV4) restartReason = "v4_compat";
+        else if (!canActivateMain) restartReason = "tier2_first_activation";
+        else if (needsPreloadRestart) restartReason = "preload_changed";
+
+        let finalRequiresRestart = requiresRestart;
+        let finalRestartReason = restartReason;
+
+        if (canActivateMain && !isV4 && entry && host.runtime?.plugins) {
           const disabledSlugs = compatBridge.getDisabledSlugs();
           if (!disabledSlugs.has(id)) {
             const evalRes = permissionManager.evaluate(entry.manifest);
             if (evalRes.status === "approved") {
-              try {
-                await host.runtime.plugins.loadPlugin(id);
-                if (!loadedVNextPlugins.includes(id)) {
-                  loadedVNextPlugins.push(id);
+              if (isPendingRestart) {
+                const reloadRes = await coordinatorInstance.reloadPlugin(id, {
+                  autoReload: false,
+                });
+                if (!reloadRes.ok) {
+                  const errMsg = reloadRes.error ?? `Failed to reload plugin "${id}"`;
+                  logBoot(
+                    "ERROR",
+                    `Failed to activate pending-restart vNext plugin "${id}" after grant: ${errMsg}`,
+                  );
+                  return {
+                    ok: false,
+                    requiresRestart: true,
+                    restartRequired: true,
+                    restartReason: reloadRes.restartReason ?? "reload_failed",
+                    error: errMsg,
+                    record,
+                  };
                 }
-                await host.runtime.plugins.restoreSuspendedDependents(id);
-              } catch (err) {
-                logBoot(
-                  "ERROR",
-                  `Failed to activate vNext plugin "${id}" after grant: ${formatErrorDetail(err)}`,
-                );
+                if (reloadRes.restartRequired) {
+                  finalRequiresRestart = true;
+                  if (!finalRestartReason) {
+                    finalRestartReason = reloadRes.restartReason;
+                  }
+                }
+                if (needsPreloadRestart) {
+                  pendingRestartVNextIds.add(id);
+                }
+              } else {
+                try {
+                  await host.runtime.plugins.loadPlugin(id);
+                  if (!loadedVNextPlugins.includes(id)) {
+                    loadedVNextPlugins.push(id);
+                  }
+                  await host.runtime.plugins.restoreSuspendedDependents(id);
+                  if (entry.manifest.entry.renderer) {
+                    const reloadRes = await coordinatorInstance.reloadPlugin(id, {
+                      autoReload: false,
+                    });
+                    if (!reloadRes.ok) {
+                      const errMsg =
+                        reloadRes.error ??
+                        `Failed to reload renderer for plugin "${id}"`;
+                      logBoot(
+                        "ERROR",
+                        `Failed to activate renderer for vNext plugin "${id}" after grant: ${errMsg}`,
+                      );
+                      return {
+                        ok: false,
+                        requiresRestart: true,
+                        restartRequired: true,
+                        restartReason: reloadRes.restartReason ?? "reload_failed",
+                        error: errMsg,
+                        record,
+                      };
+                    }
+                    if (reloadRes.restartRequired) {
+                      finalRequiresRestart = true;
+                      if (!finalRestartReason) {
+                        finalRestartReason = reloadRes.restartReason;
+                      }
+                    }
+                  }
+                  runtimeState.updateLoadedVNextPlugins(loadedVNextPlugins);
+                } catch (err) {
+                  const errMsg = formatErrorDetail(err);
+                  logBoot(
+                    "ERROR",
+                    `Failed to activate vNext plugin "${id}" after grant: ${errMsg}`,
+                  );
+                  return {
+                    ok: false,
+                    requiresRestart: true,
+                    restartRequired: true,
+                    restartReason: "reload_failed",
+                    error: errMsg,
+                    record,
+                  };
+                }
               }
             }
           }
         }
         logBoot(
           "INFO",
-          `Granted permissions for "${id}" (${permissions.join(", ")}, requiresRestart=${requiresRestart})`,
+          `Granted permissions for "${id}" (${permissions.join(", ")}, requiresRestart=${finalRequiresRestart}${finalRestartReason ? `, reason=${finalRestartReason}` : ""})`,
         );
-        return { ok: true, requiresRestart, record };
+        return {
+          ok: true,
+          requiresRestart: finalRequiresRestart,
+          restartRequired: finalRequiresRestart,
+          ...(finalRestartReason ? { restartReason: finalRestartReason } : {}),
+          record,
+        };
       },
       onRevokePermissions: async (id, permissions) => {
         const prior = permissionManager.getGrant(id);
@@ -1412,16 +1668,17 @@ export function startLiveLauncher(
           (p) => classifyPermissionTier(p) === "kernel",
         );
         const record = permissionManager.revoke(id, permissions);
-        let requiresRestart = false;
-        if (revokedKernel && kernelGrantsActive) {
-          requiresRestart = true;
-        }
+        const requiresRestart = revokedKernel && kernelGrantsActive;
+        const restartReason: RestartReasonCode | undefined = requiresRestart
+          ? "tier2_first_activation"
+          : undefined;
         const status = host.runtime?.plugins.getStatus(id);
         if (status && status.state === "active") {
           try {
             await host.runtime!.plugins.disablePlugin(id, { suspendDependents: true });
             const idx = loadedVNextPlugins.indexOf(id);
             if (idx >= 0) loadedVNextPlugins.splice(idx, 1);
+            runtimeState.updateLoadedVNextPlugins(loadedVNextPlugins);
           } catch (err) {
             logBoot(
               "WARN",
@@ -1433,7 +1690,13 @@ export function startLiveLauncher(
           "INFO",
           `Revoked permissions for "${id}" (${permissions ? permissions.join(", ") : "ALL"}, requiresRestart=${requiresRestart})`,
         );
-        return { ok: true, requiresRestart, record };
+        return {
+          ok: true,
+          requiresRestart,
+          restartRequired: requiresRestart,
+          ...(restartReason ? { restartReason } : {}),
+          record,
+        };
       },
       onSetPluginConfig: async (id, key, value) => {
         const entry = vnextById.get(id);
@@ -1457,6 +1720,7 @@ export function startLiveLauncher(
       },
       getMarketBridge: resolveMarketBridge,
     });
+    compatBridgeRef = compatBridge;
     liteLoaderGlobal = compatBridge.liteLoaderGlobal;
 
     // Register enabled & permission-approved vNext plugins' preload/renderer entries into the preload bundle.
@@ -1466,6 +1730,7 @@ export function startLiveLauncher(
         if (disabledSetPreview.has(manifest.id)) continue;
         const evalRes = permissionManager.evaluate(manifest);
         if (evalRes.status !== "approved") continue;
+        coordinatorInstance.recordInitialHashes(manifest.id, manifest, pluginDir);
         let preloadSource: string | undefined;
         let preloadAbs: string | undefined;
         if (manifest.entry.preload) {
@@ -1511,6 +1776,9 @@ export function startLiveLauncher(
         }
         if (preloadSource !== undefined || rendererUrl !== undefined) {
           bundledVNextIds.add(manifest.id);
+          if (manifest.entry.renderer) {
+            coordinatorInstance.registerInitialRenderer(manifest.id, manifest, pluginDir);
+          }
           let thumbUrl: string | undefined;
           if (manifest.icon) {
             const candidateThumb = resolve(pluginDir, manifest.icon);
@@ -1529,7 +1797,7 @@ export function startLiveLauncher(
             filename: preloadAbs,
             dirname: preloadAbs ? dirname(preloadAbs) : undefined,
             preloadSource,
-            rendererUrl,
+            rendererUrl: manifest.entry.renderer ? undefined : rendererUrl,
           });
         }
       }
@@ -1644,6 +1912,8 @@ export function startLiveLauncher(
         allowMediaOutsideRoots: true,
         lazyVirtualAssets,
         localVirtualAssets,
+        resolveVNextPluginDir: (pluginId) => coordinatorInstance.resolveVNextPluginDir(pluginId),
+        isPluginSwapping: (pluginId) => coordinatorInstance.isSwapping(pluginId),
         perfBoost: effectiveUserConfig.perfBoost,
         rendererCssBoost: effectiveUserConfig.rendererCssBoost,
         perfProfiler,
@@ -1801,6 +2071,30 @@ export function startLiveLauncher(
         }
       }
 
+      // Strictly opt-in HMR WebSocket bridge: OFF in default safe GUI mode (0 TCP ports).
+      if (env.Y7NT_HMR === "1" && host.runtime && coordinator) {
+        const activeCoordinator = coordinator;
+        const hmrPort =
+          env.Y7NT_HMR_PORT && Number.isFinite(Number(env.Y7NT_HMR_PORT))
+            ? Number(env.Y7NT_HMR_PORT)
+            : 0;
+        const bridge = new HmrBridge({
+          host: "127.0.0.1",
+          port: hmrPort,
+          token: env.Y7NT_HMR_TOKEN || undefined,
+          controller: {
+            list: () => host.runtime!.plugins.list(),
+            getStatus: (id) => host.runtime!.plugins.getStatus(id),
+            reloadPlugin: (id) => activeCoordinator.reloadPlugin(id, { autoReload: true }),
+          },
+        });
+        hmrInfo = await bridge.start();
+        addCleanup(() => {
+          void bridge.stop();
+        });
+        logBoot("INFO", `Opt-in HMR bridge listening at ${hmrInfo.url}`);
+      }
+
       const milkyLoaded =
         !isSafeMode && !daemonModeActive && options.enableMilky !== false && host.runtime
           ? await mountMilkyPlugin({
@@ -1825,6 +2119,7 @@ export function startLiveLauncher(
           port: startResult.router?.port ?? 0,
           token: startResult.router?.token ?? "",
         },
+        ...(hmrInfo ? { hmr: { url: hmrInfo.url, port: hmrInfo.port } } : {}),
         loadedCompatPlugins: [...loadedCompatPlugins],
         loadedVNextPlugins: [...loadedVNextPlugins],
         skippedPlugins: [...skippedPlugins],

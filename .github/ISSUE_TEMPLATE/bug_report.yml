@@ -14,7 +14,7 @@ body:
     attributes:
       label: Y7NT 版本
       description: 运行 `y7nt --version` 的输出
-      placeholder: "1.0.0"
+      placeholder: "1.1.0"
     validations:
       required: true
 

@@ -1,6 +1,6 @@
 # 兼容性矩阵
 
-> 对应 Y7NT **`v1.0.0`**：**7 个工作区包**（含 `@y7nt/plugin-market`）、**零二进制便携发布包与一键安装脚本**、**`y7nt setup` / `doctor --fix --strict` / `status` 引导闭环**、**三级权限管理器**、**vNext + v4 双轨加载器**、**三标签页设置面板（`130,669 B` raw / `38,722 B` gz，预算 `< 140 KB raw / < 42 KB gz`）**、配套官方插件仓库 **`psenY/Y7NT-Plugins`**（**6 个 Manifest vNext 插件 `1.0.0`**，以 **`y7nt-bot-onebot11`** 为主力首选）、89 款官方插件列表审计、3 个可运行 `examples/` 示例以及 **Node 22+24 × Ubuntu+Windows 四矩阵 CI**。
+> 对应 Y7NT **`v1.1.0`（插件热重载正式版）**：**7 个工作区包**（含 `@y7nt/plugin-market`）、**`HotReloadCoordinator` 原子热重载协调器**、**零预加载 Manifest vNext 架构**（`ipcChannels` + 隔离世界能力注入 + `y7nt://plugins/<id>/`，官方 5 款 GUI 插件精简 **`26,857 B` / `26.23 KiB`** `preload.cjs`）、**4 码 `待重启` 分类与逐卡片「热重载」**、`y7nt plugin reload` / `y7nt dev --watch`、**三标签页设置面板（`136,298 B` / `133.10 KiB` raw，`40,543 B` / `39.59 KiB` gz；空懒加载 `preload` `11,684 B` / `11.41 KiB` raw）**、配套官方插件仓库 **`psenY/Y7NT-Plugins`**（**6 个 Manifest vNext 插件 `1.1.0`**，以 **`y7nt-bot-onebot11`** 为主力首选）；经 **301/301** Y7NT 测试、**91/91** `Y7NT-Plugins` 测试、**9/9** 50 周期浸泡泄漏门禁（`.cjs +997.7 KiB`、`.mjs +1,141.4 KiB`、监听器/句柄/定时器净增 `0`）与 **`39.1 ms`** 6 插件批量热重载实测验证。
 
 ## 运行时与平台支持
 
@@ -18,12 +18,12 @@
 | 包名 | 许可证 | 外部运行时依赖 | 核心能力 |
 | --- | --- | --- | --- |
 | `@y7nt/sdk` | MIT | `0` | Manifest vNext Schema（`category`、`replaces`、`securityProfile`）、三级权限辅助函数、`SseConnection`/`SseRouteOptions`/可选 `sse?`、守护进程线协议类型、Mock 测试工具 |
-| `@y7nt/core` | MIT | `0` | 启动层、`safe`/`bot` 模式、三级 `PermissionManager`（含 `deleteGrant`）、`registerHostService` 与 `y7nt:perf` 宿主服务、vNext+v4 双轨加载器、选择性内核激活、`replaces` 冲突检测、声明式 `configSchema` 与 `settingsPages` 渲染、零通配符 IPC + `IpcPacketPredicate`、HTTP/SSE/WS 路由、压缩**三标签页设置面板（`130,669 B` raw / `38,722 B` gz）**、守护进程瘦桥 |
+| `@y7nt/core` | MIT | `0` | 启动层、`safe`/`bot` 模式（`safe` 0 TCP / 0 `wrapper.node`）、`HotReloadCoordinator`、零预加载 `y7nt://plugins/<id>/` 显式路由（`realpath`/ADS/`no-store`/`?hmr=`）、`copyRouterToken`、三级 `PermissionManager`（含 `deleteGrant`）、`registerHostService` 与 `y7nt:perf`、vNext+v4 双轨加载器、4 码 `待重启` 与 `relaunchQQ`、零通配符 IPC + `IpcPacketPredicate`、压缩**三标签页设置面板（`133.10 KiB` raw / `39.59 KiB` gz）**、空懒加载 `preload`（**`11.41 KiB` raw**） |
 | `@y7nt/plugin-market` | MIT | `0` | 双源注册表（官方插件仓库 `psenY/Y7NT-Plugins` + 社区 LLQQNT v4）、15 分钟 ETag/TTL 缓存与 `no-store` 强制刷新、GitHub 加速镜像预设/自动回退、`main`→`master` 404 回退、`ERR_NOT_ZIP` 代理错误页识别、解包前 `manifest.json` 校验与回滚、每日静默更新检查、强制 SHA-256 校验 |
 | `@y7nt/compat-liteloader-v4` | MIT | `0` | Manifest v4、`isSafePluginSlug`、`compareSemver` 去重、拓扑警告、`Range`/`HEAD`/扩展 MIME `local://`、`ipc_interceptor`、`ShadowRoot` `vue-hook` |
 | `@y7nt/bot-milky` | MIT | `0` | 可选兼容协议 **Milky v1.3.0**：5 大分类 **42 个 action**、10 种消息段、**12 类去重事件**、**SSE `/event`**、WS ping/pong/背压、UIN→`uid` 解析、加固 Webhooks |
-| `@y7nt/daemon` | MIT | `0` | Named-Pipe/UDS（`0o700`/`0o600`）、`timingSafeEqual` 鉴权、`maxMetaBytes`/`maxConnections`、`FRAME_BINARY`/`FRAME_FILE_REF`、多 QQ 路由、HMR |
-| `@y7nt/cli` | MIT | `0` | `setup`、`init`、`doctor [--fix|--strict|--profile]`、`status`（含 `loadedVNextPlugins`/`kernelGrantsActive`）、`config`、`logs`（脱敏）、`plugin list\|enable\|disable\|permissions\|grant\|revoke\|install [official/<id>]\|update\|remove\|audit`、`market list`、`link`/`unlink [--force]`、`migrate`、`launch --zero-disk`、`daemon start\|status\|stop` |
+| `@y7nt/daemon` | MIT | `0` | Named-Pipe/UDS（`0o700`/`0o600`）、`timingSafeEqual` 鉴权、`maxMetaBytes`/`maxConnections`、`FRAME_BINARY`/`FRAME_FILE_REF`、多 QQ 路由、结构化 `daemon.reloadPlugin` |
+| `@y7nt/cli` | MIT | `0` | `setup`、`init`、`doctor [--fix|--strict|--profile]`、`status`、`config`、`logs`（脱敏）、`plugin list\|enable\|disable\|reload\|permissions\|grant\|revoke\|install [official/<id>]\|update\|remove\|audit`、`dev --watch`、`market list`、`link`/`unlink [--force]`、`migrate`、`launch --zero-disk`、`daemon start\|status\|stop` |
 | `examples/` | MIT | `0` | 3 个可运行示例（`hello-gui-plugin`、`echo-bot-milky`、`native-event-plugin`）+ `npm run test:examples` |
 
 ## GitHub 访问方式与镜像预设兼容性
@@ -86,16 +86,16 @@ node scripts/compat-ecosystem-audit.mjs <pluginsDir>
 | 传统 `sendSync` / 同步 XHR 调用方 | 已拦截 | 预加载仅暴露冻结的异步 API；需迁移至 `await LiteLoader.api.*` |
 | 传染性协议依赖（`qwqnt-ipc-interceptor`） | 已替代 | 宿主内置净室 MIT `ipc_interceptor` 服务 |
 
-## 官方插件仓库兼容性（`psenY/Y7NT-Plugins` `v1.0.0`）
+## 官方插件仓库兼容性（`psenY/Y7NT-Plugins` `v1.1.0`）
 
 | 插件 ID | 分类 | 目标版本 | 权限级别 | 状态 |
 | --- | --- | --- | --- | --- |
-| **`y7nt-bot-onebot11`** | `bot` | `1.0.0` | `内核权限`（Tier 2，按需授权） | 主力首选 **OneBot v11** Bot 插件（已针对 QQNT `9.9.33` 加固；详见 [onebot-v11-quickstart.md](onebot-v11-quickstart.md)） |
-| `y7nt-essentials` | `essentials` | `1.0.0` | `扩展权限`（Tier 1） | 串行 `onChange` 重载、有界容器观察器、拒绝 UNC 路径 |
-| `y7nt-anti-recall` | `privacy` | `1.0.0` | `扩展权限`（Tier 1） | 兼容灰条撤回（`msgType: 5, subMsgType: 12`）与深浅色主题自适应 |
-| `y7nt-style-studio` | `theme` | `1.0.0` | `标准权限（无需额外授权）`（Tier 0） | 扩展设置页原生渲染、卸载清空样式、加固 CSS 消毒 |
-| `y7nt-devtools` | `devtools` | `1.0.0` | `标准权限（无需额外授权）`（Tier 0） | 完整对接 `y7nt:perf` 宿主服务、Sender 校验与增强脱敏 |
-| `y7nt-utilities` | `utility` | `1.0.0` | `扩展权限`（Tier 1） | `lstat` 符号链接防护与深浅色主题自适应 |
+| **`y7nt-bot-onebot11`** | `bot` | `1.1.0` | `内核权限`（Tier 2，按需授权） | 主力首选 **OneBot v11** Bot 插件（重载发送 RFC 6455 `1012 Service Restart`，禁用/关机保持 `1001`/`1000`；详见 [onebot-v11-quickstart.md](onebot-v11-quickstart.md)） |
+| `y7nt-essentials` | `essentials` | `1.1.0` | `扩展权限`（Tier 1） | 零预加载 `ipcChannels`（4 invoke / 1 event）、`data-y7nt-plugin` 3 样式清理、`{ signal }` |
+| `y7nt-anti-recall` | `privacy` | `1.1.0` | `扩展权限`（Tier 1） | 零预加载 `ipcChannels`（3 invoke / 2 events）、`data-y7nt-plugin`、防御式 `removeHandler` |
+| `y7nt-style-studio` | `theme` | `1.1.0` | `标准权限（无需额外授权）`（Tier 0） | 零预加载 `ipcChannels`（7 invoke / 1 event）、扩展设置页原生渲染、卸载清空样式 |
+| `y7nt-devtools` | `devtools` | `1.1.0` | `标准权限（无需额外授权）`（Tier 0） | 零预加载 `ipcChannels`（10 invoke / 0 events）、完整对接 `y7nt:perf`、防御式 `removeHandler` |
+| `y7nt-utilities` | `utility` | `1.1.0` | `扩展权限`（Tier 1） | 零预加载 `ipcChannels`（4 invoke / 1 event）、`lstat` 符号链接防护与 `{ signal }` |
 
 > 第三方 LLQQNT v4 插件与普通插件在界面中默认**不会**获得绿色「安全」背书徽标；仅当需要额外权限（`扩展权限` / `内核权限` / `待授权` / `需重审`）或检测到问题/风险（`已归档`、`setInterval`、`sendSync`、`.node`、`冲突`、`慢调用`）时展示提示徽标。
 
@@ -103,12 +103,15 @@ node scripts/compat-ecosystem-audit.mjs <pluginsDir>
 
 | 协议 | 版本 | 状态 | 说明 |
 | --- | --- | --- | --- |
-| **OneBot** | `v11` | **主力首选（`y7nt-bot-onebot11` `1.0.0`）** | 官方插件仓库 `psenY/Y7NT-Plugins` 提供；`内核权限` 按需授权，强制 SHA-256 校验；路径 `/plugins/y7nt-bot-onebot11/api/onebot/v11/:action` 与 `/ws/plugins/y7nt-bot-onebot11/ws` |
+| **OneBot** | `v11` | **主力首选（`y7nt-bot-onebot11` `1.1.0`）** | 官方插件仓库 `psenY/Y7NT-Plugins` 提供；`内核权限` 按需授权，强制 SHA-256 校验，重载发送 `1012 Service Restart`；路径 `/plugins/y7nt-bot-onebot11/api/onebot/v11/:action` 与 `/ws/plugins/y7nt-bot-onebot11/ws` |
 | **Milky** | `v1.3.0` | 可选兼容协议（`@y7nt/bot-milky`） | 5 大分类 **42 个 action**；10 种消息段；**12 类去重事件**；**SSE `/event`** + 加固 WS ping/pong/背压；Bearer 鉴权；加固 Webhooks |
 | **自定义协议** | 任意 | 通过 `@y7nt/sdk` 支持 | 直接基于 `ctx.native.hub` 与 `ctx.router` 构建 |
 
-## 已知限制（`v1.0.0`）
+## 已知限制（`v1.1.0`）
 
+- **LLQQNT v4 热重载边界：** 传统 `manifest_version: 4` 插件受限于自身全局副作用与无隔离契约，暂不支持热重载，变更时统一标记为 `待重启 · v4`（`v4_compat`），需重启 QQ 生效。
+- **需重启的 vNext 变更：** 插件变更 `entry.preload`（`preload_changed`）、首次激活 Tier 2 内核权限（`tier2_first_activation`）或热重载回退失败（`reload_failed`）时需重启 QQ。
+- **`.mjs` 连续热重载提示：** Node.js/V8 ESM 模块图无法主动驱逐缓存；`y7nt dev --watch` 在单会话连续 50 次 `.mjs` 重载后会提示刷新窗口或重启进程（50 周期浸泡实测 `.mjs +1,141.4 KiB`、`.cjs +997.7 KiB`，均通过泄漏门禁）。
 - 原生 `wrapper.node` 方法签名可能因 QQNT 构建版本而异；`y7nt-bot-onebot11` 已针对 `9.9.33` 做参数回退与 `{ result }` 校验，`@y7nt/bot-milky` 在缺少底层方法时会返回类型化 `MilkyError(-501, 501)`，不会导致宿主崩溃。
 - `y7nt launch --zero-disk` 仍处于**实验阶段**：仅向子进程注入 `NODE_OPTIONS`，绝不修改全局环境变量或 `app_launcher/index.js`。
 - `scripts/compat-ecosystem-audit.mjs` 需要显式传入 `<pluginsDir>` 参数。

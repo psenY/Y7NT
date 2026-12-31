@@ -301,6 +301,16 @@ const VALID_CONFIG_TYPES = new Set<string>([
 
 const UNSAFE_OBJECT_KEYS = new Set<string>(["__proto__", "constructor", "prototype"]);
 const MAX_CONFIG_SCHEMA_DEPTH = 16;
+const MAX_IPC_CHANNEL_LENGTH = 128;
+const UNSAFE_IPC_CHANNEL_CHARS_RE = /[\s\u0000-\u001f\u007f]/;
+const FORBIDDEN_PLUGIN_IPC_PREFIXES = [
+  "y7nt:settings:",
+  "y7nt:market:",
+  "y7nt:ll:",
+  "y7nt:plugin:",
+  "y7nt:vnext:",
+] as const;
+const VALID_IPC_CHANNEL_BUCKETS = new Set<string>(["invoke", "events"]);
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -744,6 +754,73 @@ export function validateManifest(
         field: "icon",
         message: "icon must be a safe relative path inside the plugin directory",
       });
+    }
+  }
+
+  // ipcChannels (optional)
+  if (raw.ipcChannels !== undefined) {
+    if (!isPlainObject(raw.ipcChannels)) {
+      errors.push({ field: "ipcChannels", message: "ipcChannels must be an object" });
+    } else {
+      for (const key of Object.keys(raw.ipcChannels)) {
+        if (!VALID_IPC_CHANNEL_BUCKETS.has(key)) {
+          errors.push({
+            field: `ipcChannels.${key}`,
+            message: `unknown ipcChannels key "${key}" (expected "invoke" or "events")`,
+          });
+        }
+      }
+      for (const bucket of ["invoke", "events"] as const) {
+        const list = raw.ipcChannels[bucket];
+        if (list === undefined) continue;
+        if (!Array.isArray(list)) {
+          errors.push({
+            field: `ipcChannels.${bucket}`,
+            message: `ipcChannels.${bucket} must be an array`,
+          });
+          continue;
+        }
+        const seen = new Set<string>();
+        for (const ch of list) {
+          if (typeof ch !== "string") {
+            errors.push({
+              field: `ipcChannels.${bucket}`,
+              message: "IPC channel must be a non-empty string",
+            });
+            continue;
+          }
+          if (ch.length === 0 || ch.length > MAX_IPC_CHANNEL_LENGTH) {
+            errors.push({
+              field: `ipcChannels.${bucket}`,
+              message: `IPC channel "${ch}" length must be between 1 and ${MAX_IPC_CHANNEL_LENGTH}`,
+            });
+            continue;
+          }
+          if (UNSAFE_IPC_CHANNEL_CHARS_RE.test(ch)) {
+            errors.push({
+              field: `ipcChannels.${bucket}`,
+              message: `IPC channel "${ch}" must not contain whitespace or control characters`,
+            });
+            continue;
+          }
+          const lower = ch.toLowerCase();
+          if (FORBIDDEN_PLUGIN_IPC_PREFIXES.some((prefix) => lower.startsWith(prefix))) {
+            errors.push({
+              field: `ipcChannels.${bucket}`,
+              message: `IPC channel "${ch}" uses a forbidden host prefix`,
+            });
+            continue;
+          }
+          if (seen.has(ch)) {
+            errors.push({
+              field: `ipcChannels.${bucket}`,
+              message: `duplicate IPC channel "${ch}"`,
+            });
+            continue;
+          }
+          seen.add(ch);
+        }
+      }
     }
   }
 

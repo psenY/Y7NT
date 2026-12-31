@@ -1127,12 +1127,12 @@ describe("llqqnt-v4-parity/wave2-security-install-cache-and-shadow", () => {
       const installIpc = mock.ipcHandlers.get("y7nt:settings:installPlugin");
 
       // 1. Invalid manifest v4 rejected & existing v1 preserved
-      const badRes = installIpc({}, invalidDir);
+      const badRes = await installIpc({}, invalidDir);
       assert.equal(badRes.ok, false);
       assert.equal(existsSync(join(pluginsDir, "atomic-demo", "stale.txt")), true);
 
       // 2. Atomic v2 install cleans stale.txt, skips symlink, updates LiteLoader.plugins
-      const okRes = installIpc({}, v2Dir);
+      const okRes = await installIpc({}, v2Dir);
       assert.equal(okRes.ok, true);
       assert.equal(okRes.version, "2.0.0");
       assert.equal(existsSync(join(pluginsDir, "atomic-demo", "stale.txt")), false);
@@ -1161,7 +1161,7 @@ describe("llqqnt-v4-parity/wave2-security-install-cache-and-shadow", () => {
           platform: ["win32", "linux", "darwin"],
         });
       };
-      const zipOk = installIpc({}, dummyZip);
+      const zipOk = await installIpc({}, dummyZip);
       assert.equal(zipOk.ok, true);
       assert.equal(zipOk.slug, "two-level-plug");
 
@@ -1174,7 +1174,7 @@ describe("llqqnt-v4-parity/wave2-security-install-cache-and-shadow", () => {
         writePlugin(dest, "a", { manifest_version: 4, slug: "a", name: "A", version: "1.0.0", platform: ["win32"] });
         writePlugin(dest, "b", { manifest_version: 4, slug: "b", name: "B", version: "1.0.0", platform: ["win32"] });
       };
-      const ambRes = installIpc({}, dummyZip);
+      const ambRes = await installIpc({}, dummyZip);
       assert.equal(ambRes.ok, false);
       assert.match(ambRes.error, /ambiguous/i);
 
@@ -1182,7 +1182,7 @@ describe("llqqnt-v4-parity/wave2-security-install-cache-and-shadow", () => {
       mockZipEntries = [
         { entryName: "link.txt", header: { size: 10, attr: (0o120777 << 16) >>> 0 } },
       ];
-      const symZipRes = installIpc({}, dummyZip);
+      const symZipRes = await installIpc({}, dummyZip);
       assert.equal(symZipRes.ok, false);
       assert.match(symZipRes.error, /symlink/i);
 
@@ -1190,7 +1190,7 @@ describe("llqqnt-v4-parity/wave2-security-install-cache-and-shadow", () => {
       mockZipEntries = [
         { entryName: "huge.bin", header: { size: 300 * 1024 * 1024, attr: 0 } },
       ];
-      const bombRes = installIpc({}, dummyZip);
+      const bombRes = await installIpc({}, dummyZip);
       assert.equal(bombRes.ok, false);
       assert.match(bombRes.error, /max uncompressed size/i);
     } finally {

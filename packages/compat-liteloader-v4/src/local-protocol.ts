@@ -85,11 +85,50 @@ function evictCachedRealpath(filePath: string): void {
   }
 }
 
-export function clearLocalProtocolCache(): void {
-  realpathCache.clear();
-  cacheHits = 0;
-  cacheMisses = 0;
-  cacheEvictions = 0;
+function matchesCachePrefix(
+  candidate: string,
+  normalizedPrefix: string,
+  caseInsensitive: boolean,
+): boolean {
+  const resolvedCandidate = resolve(candidate);
+  const normCandidate = caseInsensitive
+    ? resolvedCandidate.toLowerCase()
+    : resolvedCandidate;
+  if (normCandidate === normalizedPrefix) {
+    return true;
+  }
+  const sep = process.platform === "win32" ? "\\" : "/";
+  const prefixWithSep = normalizedPrefix.endsWith(sep)
+    ? normalizedPrefix
+    : normalizedPrefix + sep;
+  return normCandidate.startsWith(prefixWithSep);
+}
+
+export function clearLocalProtocolCache(prefix?: string): number {
+  if (prefix === undefined || prefix === "") {
+    const cleared = realpathCache.size;
+    realpathCache.clear();
+    cacheHits = 0;
+    cacheMisses = 0;
+    cacheEvictions = 0;
+    return cleared;
+  }
+  const caseInsensitive = process.platform === "win32";
+  const resolvedPrefix = resolve(prefix);
+  const normPrefix = caseInsensitive
+    ? resolvedPrefix.toLowerCase()
+    : resolvedPrefix;
+  let cleared = 0;
+  for (const [key, entry] of realpathCache.entries()) {
+    if (
+      matchesCachePrefix(key, normPrefix, caseInsensitive) ||
+      matchesCachePrefix(entry.realPath, normPrefix, caseInsensitive)
+    ) {
+      realpathCache.delete(key);
+      cleared += 1;
+    }
+  }
+  return cleared;
 }
 
 export function getLocalProtocolCacheStats(): LocalProtocolCacheStats {
@@ -214,6 +253,56 @@ function hasAnyDotDotSegment(decodedPath: string): boolean {
   return decodedPath.split(/[\\/]+/).some((seg) => seg === "..");
 }
 
+const NO_STORE_EXTENSIONS = new Set<string>([
+  ".js",
+  ".mjs",
+  ".cjs",
+  ".wasm",
+  ".css",
+  ".html",
+  ".htm",
+  ".json",
+]);
+
+function shouldEmitNoStoreForPath(
+  filePath: string,
+  platform: NodeJS.Platform,
+): boolean {
+  return NO_STORE_EXTENSIONS.has(getExtname(filePath, platform));
+}
+
+function shouldEmitNoStoreForContentType(contentType: string): boolean {
+  const lower = contentType.toLowerCase();
+  return (
+    lower.includes("javascript") ||
+    lower.includes("wasm") ||
+    lower.includes("text/css") ||
+    lower.includes("text/html") ||
+    lower.includes("application/json")
+  );
+}
+
+function validateHmrQueryParam(
+  rawUrl: string,
+): { ok: true; hasHmr: boolean } | { ok: false; reason: string } {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return { ok: false, reason: `Invalid URL: ${rawUrl}` };
+  }
+  if (!parsed.searchParams.has("hmr")) {
+    return { ok: true, hasHmr: false };
+  }
+  const values = parsed.searchParams.getAll("hmr");
+  for (const val of values) {
+    if (!/^\d+$/.test(val)) {
+      return { ok: false, reason: `Invalid hmr query parameter: ${val}` };
+    }
+  }
+  return { ok: true, hasHmr: true };
+}
+
 function getExtname(filePath: string, platform: NodeJS.Platform): string {
   const pathImpl = platform === "win32" ? win32 : posix;
   return pathImpl.extname(filePath).toLowerCase();
@@ -315,6 +404,11 @@ export function resolveLocalProtocolUrl(
 
   if (parsed.protocol !== "local:") {
     throw new LocalProtocolError("INVALID_SCHEME", `Unexpected protocol: ${parsed.protocol}`, 400);
+  }
+
+  const hmrCheck = validateHmrQueryParam(rawUrl);
+  if (!hmrCheck.ok) {
+    throw new LocalProtocolError("INVALID_URL", hmrCheck.reason, 400);
   }
 
   const hostname = parsed.hostname.toLowerCase();
@@ -537,6 +631,15 @@ export function createLocalProtocolHandler(options: LocalProtocolOptions) {
         ? request.headers.get("range")
         : null;
 
+    const hmrCheck = validateHmrQueryParam(request.url);
+    if (!hmrCheck.ok) {
+      return new Response(hmrCheck.reason, {
+        status: 400,
+        headers: { "content-type": "text/plain; charset=utf-8" },
+      });
+    }
+    const forceNoStore = hmrCheck.hasHmr;
+
     if (options.virtualAssets && options.virtualAssets.size > 0) {
       const rawAfterScheme = request.url.replace(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//, "");
       const rawNoQueryHash = rawAfterScheme.split(/[?#]/)[0] ?? "";
@@ -609,6 +712,12 @@ export function createLocalProtocolHandler(options: LocalProtocolOptions) {
                 virtualAsset.body.byteLength,
               );
         const totalSize = buf.byteLength;
+        const noStoreHeaders: Record<string, string> =
+          forceNoStore ||
+          shouldEmitNoStoreForPath(decodedPathname, platform) ||
+          shouldEmitNoStoreForContentType(virtualAsset.contentType)
+            ? { "cache-control": "no-store" }
+            : {};
         if (rangeHeader) {
           const parsedRange = parseByteRange(rangeHeader, totalSize);
           if (parsedRange === "unsatisfiable") {
@@ -618,6 +727,7 @@ export function createLocalProtocolHandler(options: LocalProtocolOptions) {
                 "content-range": `bytes */${totalSize}`,
                 "accept-ranges": "bytes",
                 "access-control-allow-origin": "*",
+                ...noStoreHeaders,
               },
             });
           }
@@ -632,6 +742,7 @@ export function createLocalProtocolHandler(options: LocalProtocolOptions) {
                 "content-range": `bytes ${start}-${end}/${totalSize}`,
                 "accept-ranges": "bytes",
                 "access-control-allow-origin": "*",
+                ...noStoreHeaders,
               },
             });
           }
@@ -643,6 +754,7 @@ export function createLocalProtocolHandler(options: LocalProtocolOptions) {
             "content-length": String(totalSize),
             "accept-ranges": "bytes",
             "access-control-allow-origin": "*",
+            ...noStoreHeaders,
           },
         });
       }
@@ -678,6 +790,10 @@ export function createLocalProtocolHandler(options: LocalProtocolOptions) {
 
       const contentType = getMimeType(filePath, platform);
       const totalSize = fileStat.size;
+      const noStoreHeaders: Record<string, string> =
+        forceNoStore || shouldEmitNoStoreForPath(filePath, platform)
+          ? { "cache-control": "no-store" }
+          : {};
 
       if (rangeHeader) {
         const parsedRange = parseByteRange(rangeHeader, totalSize);
@@ -688,6 +804,7 @@ export function createLocalProtocolHandler(options: LocalProtocolOptions) {
               "content-range": `bytes */${totalSize}`,
               "accept-ranges": "bytes",
               "access-control-allow-origin": "*",
+              ...noStoreHeaders,
             },
           });
         }
@@ -700,6 +817,7 @@ export function createLocalProtocolHandler(options: LocalProtocolOptions) {
             "content-range": `bytes ${start}-${end}/${totalSize}`,
             "accept-ranges": "bytes",
             "access-control-allow-origin": "*",
+            ...noStoreHeaders,
           };
           if (isHead) {
             return new Response(null, { status: 206, headers });
@@ -719,6 +837,7 @@ export function createLocalProtocolHandler(options: LocalProtocolOptions) {
         "content-length": String(totalSize),
         "accept-ranges": "bytes",
         "access-control-allow-origin": "*",
+        ...noStoreHeaders,
       };
       if (isHead) {
         return new Response(null, { status: 200, headers: baseHeaders });

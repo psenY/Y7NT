@@ -49,6 +49,12 @@ import {
   type Y7NTUserConfig,
 } from "./runtime-state";
 import type { PerfSnapshot } from "../runtime/perf-profiler";
+import {
+  isHostIpcSenderAllowed,
+  type HotReloadResult,
+  type RestartReasonCode,
+  type SwapHooks,
+} from "./hot-reload";
 
 const SAFE_SLUG_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
 const UNSAFE_PLUGIN_IDS = new Set(["__proto__", "constructor", "prototype"]);
@@ -470,7 +476,11 @@ export interface PluginInstallResult {
   slug?: string;
   name?: string;
   version?: string;
+  format?: "vnext" | "v4";
   restartRequired?: boolean;
+  restartReason?: RestartReasonCode;
+  pendingApproval?: boolean;
+  pendingReapproval?: boolean;
   error?: string;
 }
 
@@ -1559,15 +1569,60 @@ export interface CompatLoaderBridgeOptions {
     v4Plugins: readonly CompatPluginRecord[],
   ) => SettingsPermissionsSummary;
   onDisablePlugin?: (id: string) => Promise<void> | void;
+  onTogglePlugin?: (
+    id: string,
+    enabled: boolean,
+  ) => Promise<{
+    ok: boolean;
+    slug: string;
+    enabled: boolean;
+    restartRequired: boolean;
+    restartReason?: RestartReasonCode;
+    error?: string;
+  }>;
+  onReloadPlugin?: (id: string) => Promise<HotReloadResult>;
+  onDeletePlugin?: (
+    id: string,
+    opts: { deleteSelf: boolean; deleteData: boolean; revokePermissions: boolean },
+  ) => Promise<{
+    ok: boolean;
+    slug: string;
+    deleteSelf: boolean;
+    deleteData: boolean;
+    deletedNow: boolean;
+    restartRequired: boolean;
+    restartReason?: RestartReasonCode;
+    deferred?: boolean;
+    error?: string;
+  }>;
+  onRelaunchQQ?: () => Promise<{ ok: boolean; error?: string }>;
+  getRendererManifest?: () => unknown[];
+  onRendererAck?: (payload: unknown) => { ok: boolean };
+  createMarketSwapHooks?: (pluginId: string) => SwapHooks | undefined;
   onGrantPermissions?: (
     id: string,
     permissions: string[],
     version?: string,
-  ) => Promise<{ ok: boolean; requiresRestart?: boolean; error?: string; record?: unknown }>;
+  ) => Promise<{
+    ok: boolean;
+    requiresRestart?: boolean;
+    restartRequired?: boolean;
+    restartReason?: RestartReasonCode;
+    error?: string;
+    record?: unknown;
+  }>;
   onRevokePermissions?: (
     id: string,
     permissions?: string[],
-  ) => Promise<{ ok: boolean; requiresRestart?: boolean; error?: string; record?: unknown }>;
+  ) => Promise<{
+    ok: boolean;
+    requiresRestart?: boolean;
+    restartRequired?: boolean;
+    restartReason?: RestartReasonCode;
+    error?: string;
+    record?: unknown;
+  }>;
+  onDeleteGrant?: (id: string) => boolean;
   onSetPluginConfig?: (
     id: string,
     key: string,
@@ -1579,8 +1634,9 @@ export interface CompatLoaderBridgeOptions {
 export interface CompatLoaderBridge {
   liteLoaderGlobal: Record<string, unknown>;
   installPluginFromFile(rawFilePath: string): PluginInstallResult;
-  setPluginDisabled(slug: string, disabled: boolean): boolean;
+  setPluginDisabled(slug: string, disabled: boolean, notifyDisable?: boolean): boolean;
   getDisabledSlugs(): Set<string>;
+  flushConfigsSync(): void;
   registeredIpcHandlers: string[];
 }
 
@@ -1846,7 +1902,13 @@ export function installCompatLoaderBridge(
           }),
         );
       }
-      if (revokePermissions && options.onRevokePermissions) {
+      if (revokePermissions && options.onDeleteGrant) {
+        try {
+          options.onDeleteGrant(slug);
+        } catch {
+          // Non-fatal permission grant cleanup failure during deletion
+        }
+      } else if (revokePermissions && options.onRevokePermissions) {
         tasks.push(
           Promise.resolve(options.onRevokePermissions(slug)).catch(() => {
             // Non-fatal permission revocation failure during deletion
@@ -2079,8 +2141,8 @@ export function installCompatLoaderBridge(
         pendingDelete: Object.prototype.hasOwnProperty.call(liveDeleting, vnext.id),
         pluginPath: vnext.pluginPath,
         pluginFormat: "vnext" as const,
-        ...(vnext.installed ? { installed: true } : {}),
-        ...(vnext.pendingRestart ? { pendingRestart: true } : {}),
+        installed: vnext.installed ?? true,
+        pendingRestart: Boolean(vnext.pendingRestart),
         permissionTier: vnext.permissionTier,
         permissionStatus: vnext.permissionStatus,
         ...(vnext.requestedPermissions ? { requestedPermissions: [...vnext.requestedPermissions] } : {}),
@@ -2313,6 +2375,7 @@ export function installCompatLoaderBridge(
           slug: id,
           name,
           version,
+          format: "vnext",
           restartRequired: true,
         };
       }
@@ -2386,7 +2449,9 @@ export function installCompatLoaderBridge(
         slug,
         name: manifest.name,
         version: manifest.version,
+        format: "v4",
         restartRequired: true,
+        restartReason: "v4_compat",
       };
     } catch (err) {
       if (movedToBackup && backupDir && existsSync(backupDir)) {
@@ -2514,6 +2579,17 @@ export function installCompatLoaderBridge(
         // Ignore duplicate/unsupported handler registration
       }
     };
+    const addHostHandle = (
+      channel: string,
+      fn: (event: unknown, ...args: unknown[]) => unknown,
+    ) => {
+      addHandle(channel, (ev, ...args) => {
+        if (!isHostIpcSenderAllowed(ev)) {
+          return { ok: false, error: "forbidden-sender" };
+        }
+        return fn(ev, ...args);
+      });
+    };
     addHandle("y7nt:ll:config:get", (_ev, slug, def) =>
       getPluginConfig(String(slug ?? ""), def),
     );
@@ -2543,7 +2619,7 @@ export function installCompatLoaderBridge(
     );
 
     // NOTE: `y7nt:settings:getState` MUST NEVER include the raw Bearer token.
-    addHandle("y7nt:settings:getState", () => {
+    addHostHandle("y7nt:settings:getState", () => {
       const perfSnapshot = options.getPerfSnapshot?.() ?? null;
       const { enablePlugins: liveEnable, plugins, conflicts } =
         buildSettingsPluginList(perfSnapshot);
@@ -2597,7 +2673,7 @@ export function installCompatLoaderBridge(
         conflicts,
       };
     });
-    addHandle("y7nt:settings:updateConfig", async (_ev, patch) => {
+    addHostHandle("y7nt:settings:updateConfig", async (_ev, patch) => {
       try {
         const prev = currentUserConfig;
         const next = await saveUserConfigAsync(userConfigPath, patch);
@@ -2611,16 +2687,73 @@ export function installCompatLoaderBridge(
         return { ok: false, error: err instanceof Error ? err.message : String(err) };
       }
     });
-    addHandle("y7nt:settings:getPerfMetrics", () => {
+    addHostHandle("y7nt:settings:getPerfMetrics", () => {
       return options.getPerfSnapshot?.() ?? null;
     });
-    addHandle("y7nt:settings:getRouterToken", () => getRouterToken() ?? "");
-    addHandle("y7nt:settings:togglePlugin", async (_ev, slug, enabled) => {
+    addHostHandle("y7nt:settings:copyRouterToken", () => {
+      const token = getRouterToken();
+      if (!token) {
+        return { ok: false, error: "no-token" };
+      }
+      const clipboard = (
+        rawElectron as { clipboard?: { writeText?: (text: string) => void } } | undefined
+      )?.clipboard;
+      if (!clipboard || typeof clipboard.writeText !== "function") {
+        return { ok: false, error: "clipboard-unavailable" };
+      }
+      try {
+        clipboard.writeText(token);
+        return { ok: true };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    });
+    addHostHandle("y7nt:settings:reloadPlugin", async (_ev, id) => {
+      const safeId = typeof id === "string" ? id.trim() : "";
+      if (!isSafePluginSlug(safeId)) {
+        return {
+          ok: false,
+          id: safeId,
+          reloaded: false,
+          restartRequired: false,
+          durationMs: 0,
+          error: "Invalid plugin id",
+        };
+      }
+      if (!options.onReloadPlugin) {
+        return {
+          ok: false,
+          id: safeId,
+          reloaded: false,
+          restartRequired: true,
+          restartReason: "reload_failed" as const,
+          durationMs: 0,
+          error: "Hot-reload coordinator unavailable",
+        };
+      }
+      return options.onReloadPlugin(safeId);
+    });
+    addHostHandle("y7nt:settings:relaunchQQ", async () => {
+      if (!options.onRelaunchQQ) {
+        return { ok: false, error: "Relaunch handler unavailable" };
+      }
+      return options.onRelaunchQQ();
+    });
+    addHostHandle("y7nt:vnext:renderer-manifest", () => {
+      return options.getRendererManifest?.() ?? [];
+    });
+    addHostHandle("y7nt:vnext:renderer-ack", (_ev, payload) => {
+      return options.onRendererAck?.(payload) ?? { ok: true };
+    });
+    addHostHandle("y7nt:settings:togglePlugin", async (_ev, slug, enabled) => {
       const safeSlug = String(slug ?? "");
       if (!isSafePluginSlug(safeSlug)) {
         return { ok: false, error: "Invalid plugin slug" };
       }
       const nextEnabled = Boolean(enabled);
+      if (options.onTogglePlugin) {
+        return options.onTogglePlugin(safeSlug, nextEnabled);
+      }
       const ok = setPluginDisabled(safeSlug, !nextEnabled, false);
       if (ok && !nextEnabled && options.onDisablePlugin) {
         try {
@@ -2630,10 +2763,16 @@ export function installCompatLoaderBridge(
         }
       }
       return ok
-        ? { ok: true, slug: safeSlug, enabled: nextEnabled, restartRequired: true }
+        ? {
+            ok: true,
+            slug: safeSlug,
+            enabled: nextEnabled,
+            restartRequired: true,
+            restartReason: "v4_compat" as const,
+          }
         : { ok: false, error: "Failed to persist plugin state" };
     });
-    addHandle("y7nt:settings:openPath", async (_ev, kindOrPath) => {
+    addHostHandle("y7nt:settings:openPath", async (_ev, kindOrPath) => {
       const resolved = resolveSettingsOpenPath(String(kindOrPath ?? ""));
       if (!resolved) {
         return { ok: false, error: "Path outside allowed Y7NT directories" };
@@ -2644,23 +2783,58 @@ export function installCompatLoaderBridge(
       }
       return { ok: true, path: resolved };
     });
-    addHandle("y7nt:settings:installPlugin", (_ev, filePath) =>
-      installPluginFromFile(String(filePath ?? "")),
-    );
-    addHandle("y7nt:settings:deletePlugin", async (_ev, slug, deleteDataOrOpts) => {
+    addHostHandle("y7nt:settings:installPlugin", async (_ev, filePath) => {
+      const installRes = installPluginFromFile(String(filePath ?? ""));
+      if (!installRes.ok || !installRes.slug) {
+        return installRes;
+      }
+      if (installRes.format === "v4") {
+        return {
+          ...installRes,
+          restartRequired: true,
+          restartReason: "v4_compat" as const,
+        };
+      }
+      if (installRes.format === "vnext" && options.onReloadPlugin) {
+        const reloadRes = await options.onReloadPlugin(installRes.slug);
+        return {
+          ...installRes,
+          restartRequired: reloadRes.restartRequired,
+          ...(reloadRes.restartReason ? { restartReason: reloadRes.restartReason } : {}),
+          ...(reloadRes.pendingApproval ? { pendingApproval: true } : {}),
+          ...(reloadRes.pendingReapproval ? { pendingReapproval: true } : {}),
+        };
+      }
+      return installRes;
+    });
+    addHostHandle("y7nt:settings:deletePlugin", async (_ev, slug, deleteDataOrOpts) => {
+      const safeSlug = String(slug ?? "");
+      if (!isSafePluginSlug(safeSlug)) {
+        return { ok: false, error: "Invalid plugin slug" };
+      }
       const flags =
         deleteDataOrOpts &&
         typeof deleteDataOrOpts === "object" &&
         !Array.isArray(deleteDataOrOpts)
           ? deleteDataOrOpts
           : Boolean(deleteDataOrOpts);
-      const { __asyncWork, ...result } = queueDeletePlugin(String(slug ?? ""), flags, false);
+      const parsedFlags = parseDeleteFlags(flags);
+      if (options.onDeletePlugin && (parsedFlags.deleteSelf || parsedFlags.deleteData || parsedFlags.revokePermissions)) {
+        const liveRes = await options.onDeletePlugin(safeSlug, parsedFlags);
+        if (liveRes.ok || liveRes.restartReason !== "v4_compat") {
+          return liveRes;
+        }
+      }
+      const { __asyncWork, ...result } = queueDeletePlugin(safeSlug, flags, false);
       if (__asyncWork) {
         await __asyncWork;
       }
-      return result;
+      return {
+        ...result,
+        ...(result.restartRequired ? { restartReason: "v4_compat" as const } : {}),
+      };
     });
-    addHandle("y7nt:settings:grantPermissions", async (_ev, id, permissions, version) => {
+    addHostHandle("y7nt:settings:grantPermissions", async (_ev, id, permissions, version) => {
       const safeId = typeof id === "string" ? id.trim() : "";
       if (!isSafePluginSlug(safeId)) {
         return { ok: false, error: "Invalid plugin id" };
@@ -2679,7 +2853,7 @@ export function installCompatLoaderBridge(
         return { ok: false, error: err instanceof Error ? err.message : String(err) };
       }
     });
-    addHandle("y7nt:settings:revokePermissions", async (_ev, id, permissions) => {
+    addHostHandle("y7nt:settings:revokePermissions", async (_ev, id, permissions) => {
       const safeId = typeof id === "string" ? id.trim() : "";
       if (!isSafePluginSlug(safeId)) {
         return { ok: false, error: "Invalid plugin id" };
@@ -2700,7 +2874,7 @@ export function installCompatLoaderBridge(
         return { ok: false, error: err instanceof Error ? err.message : String(err) };
       }
     });
-    addHandle("y7nt:settings:setPluginConfig", async (_ev, id, key, value) => {
+    addHostHandle("y7nt:settings:setPluginConfig", async (_ev, id, key, value) => {
       const safeId = typeof id === "string" ? id.trim() : "";
       if (!isSafePluginSlug(safeId)) {
         return { ok: false, error: "Invalid plugin id" };
@@ -2718,7 +2892,7 @@ export function installCompatLoaderBridge(
         return { ok: false, error: err instanceof Error ? err.message : String(err) };
       }
     });
-    addHandle("y7nt:settings:disableConflicts", (_ev, vnextId) => {
+    addHostHandle("y7nt:settings:disableConflicts", (_ev, vnextId) => {
       const safeId = typeof vnextId === "string" ? vnextId.trim() : "";
       if (!isSafePluginSlug(safeId)) {
         return { ok: false, error: "Invalid plugin id" };
@@ -2850,13 +3024,13 @@ export function installCompatLoaderBridge(
       };
     };
 
-    addHandle("y7nt:market:list", (_ev, opts) =>
+    addHostHandle("y7nt:market:list", (_ev, opts) =>
       callMarket(async (m) => normalizeMarketListResult(await m.list(opts), m)),
     );
-    addHandle("y7nt:market:refresh", (_ev, opts) =>
+    addHostHandle("y7nt:market:refresh", (_ev, opts) =>
       callMarket(async (m) => normalizeMarketListResult(await m.refresh(opts), m)),
     );
-    addHandle("y7nt:market:install", (_ev, idOrEntry, opts) =>
+    addHostHandle("y7nt:market:install", (_ev, idOrEntry, opts) =>
       callMarket(async (m) => {
         const canonicalId =
           typeof idOrEntry === "string"
@@ -2870,7 +3044,32 @@ export function installCompatLoaderBridge(
         if (!canonicalId || !isSafePluginSlug(canonicalId)) {
           return { ok: false, error: "Invalid plugin id" };
         }
-        const res = await m.install(canonicalId, opts);
+        const swapHooks = options.createMarketSwapHooks?.(canonicalId);
+        let afterSwapResult: HotReloadResult | undefined;
+        let rollbackResult: HotReloadResult | undefined;
+        const baseOpts =
+          opts && typeof opts === "object" && !Array.isArray(opts)
+            ? { ...(opts as Record<string, unknown>) }
+            : {};
+        const mergedOpts: Record<string, unknown> = swapHooks
+          ? {
+              ...baseOpts,
+              onBeforeSwap: async (stagingDir: string, entry?: { id?: string; version?: string; source?: string }) => {
+                await swapHooks.onBeforeSwap(stagingDir, entry);
+              },
+              onAfterSwap: async (targetDir: string, entry?: { id?: string; version?: string; source?: string }) => {
+                afterSwapResult = await swapHooks.onAfterSwap(targetDir, entry);
+              },
+              onRollback: async (
+                targetDir: string,
+                entry?: { id?: string; version?: string; source?: string },
+                err?: unknown,
+              ) => {
+                rollbackResult = await swapHooks.onRollback(targetDir, entry, err);
+              },
+            }
+          : baseOpts;
+        const res = await m.install(canonicalId, mergedOpts);
         if (
           res &&
           typeof res === "object" &&
@@ -2887,22 +3086,67 @@ export function installCompatLoaderBridge(
               ? rec.installDir.trim()
               : undefined;
           const source = typeof rec.source === "string" ? rec.source : undefined;
-          try {
-            options.onPluginInstalled?.({ id: installedId, installDir, source });
-          } catch {
-            // Non-fatal pending-restart registry refresh error
+          if (source === "community-v4") {
+            try {
+              options.onPluginInstalled?.({ id: installedId, installDir, source, format: "v4" });
+            } catch {
+              // Non-fatal pending-restart registry refresh error
+            }
+            return {
+              ...rec,
+              restartRequired: true,
+              restartReason: "v4_compat" as const,
+            };
           }
+          if (!afterSwapResult) {
+            try {
+              options.onPluginInstalled?.({ id: installedId, installDir, source });
+            } catch {
+              // Non-fatal pending-restart registry refresh error
+            }
+            if (options.onReloadPlugin) {
+              const reloadRes = await options.onReloadPlugin(installedId);
+              return {
+                ...rec,
+                restartRequired: reloadRes.restartRequired,
+                ...(reloadRes.restartReason ? { restartReason: reloadRes.restartReason } : {}),
+                ...(reloadRes.pendingApproval ? { pendingApproval: true } : {}),
+                ...(reloadRes.pendingReapproval ? { pendingReapproval: true } : {}),
+              };
+            }
+          }
+          if (afterSwapResult) {
+            return {
+              ...rec,
+              restartRequired: afterSwapResult.restartRequired,
+              ...(afterSwapResult.restartReason
+                ? { restartReason: afterSwapResult.restartReason }
+                : {}),
+              ...(afterSwapResult.pendingApproval ? { pendingApproval: true } : {}),
+              ...(afterSwapResult.pendingReapproval ? { pendingReapproval: true } : {}),
+              reloaded: afterSwapResult.reloaded,
+            };
+          }
+        }
+        if (rollbackResult) {
+          return {
+            ...(res && typeof res === "object" && !Array.isArray(res) ? res : {}),
+            ok: false,
+            restartRequired: rollbackResult.restartRequired,
+            restartReason: rollbackResult.restartReason ?? "reload_failed",
+            error: rollbackResult.error,
+          };
         }
         return res;
       }),
     );
-    addHandle("y7nt:market:checkUpdates", (_ev, opts) =>
+    addHostHandle("y7nt:market:checkUpdates", (_ev, opts) =>
       callMarket((m) => m.checkUpdates(opts)),
     );
-    addHandle("y7nt:market:getSettings", () =>
+    addHostHandle("y7nt:market:getSettings", () =>
       callMarket((m) => m.getSettings()),
     );
-    addHandle("y7nt:market:setSettings", (_ev, patch) =>
+    addHostHandle("y7nt:market:setSettings", (_ev, patch) =>
       callMarket((m) => m.setSettings(patch)),
     );
   }
@@ -2918,6 +3162,7 @@ export function installCompatLoaderBridge(
     installPluginFromFile,
     setPluginDisabled,
     getDisabledSlugs,
+    flushConfigsSync,
     registeredIpcHandlers,
   };
 }

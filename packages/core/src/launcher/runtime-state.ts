@@ -22,7 +22,7 @@ import type {
 } from "@y7nt/sdk";
 import type { VersionsConfigSnapshot } from "../boot/updater-watch";
 
-export const Y7NT_VERSION = "1.0.0";
+export const Y7NT_VERSION = "1.1.0";
 export const AUTO_BOOT_SYMBOL = Symbol.for("y7nt.launcher.booted");
 export const TESTING_SYMBOL = Symbol.for("y7nt.launcher.testing");
 export const PRELOAD_GUARD_SYMBOL_KEY = "y7nt.preload.bundle.loaded";
@@ -74,6 +74,10 @@ export interface RuntimeMetadataSnapshot extends TruthfulNativeFlags {
     url: string;
     port: number;
     token: string;
+  };
+  hmr?: {
+    url: string;
+    port: number;
   };
   loadedCompatPlugins: string[];
   loadedVNextPlugins?: string[];
@@ -506,6 +510,7 @@ export interface RuntimeStateController {
   writeSnapshot(
     partial: Omit<RuntimeMetadataSnapshot, keyof TruthfulNativeFlags>,
   ): RuntimeMetadataSnapshot;
+  updateLoadedVNextPlugins(pluginIds: readonly string[]): void;
   refresh(): void;
   /** Waits for any coalesced async snapshot write to finish. */
   flush(): Promise<void>;
@@ -588,6 +593,27 @@ export function createRuntimeStateController(options: {
       };
       persistSync(snapshot);
       return snapshot;
+    },
+    updateLoadedVNextPlugins(pluginIds) {
+      if (!lastSnapshot) return;
+      const flags = getFlags();
+      const nextLoaded = [...pluginIds];
+      const prevLoaded = lastSnapshot.loadedVNextPlugins ?? [];
+      if (
+        prevLoaded.length === nextLoaded.length &&
+        prevLoaded.every((id, i) => id === nextLoaded[i]) &&
+        lastSnapshot.wrapperLoaded === flags.wrapperLoaded &&
+        lastSnapshot.engineAttached === flags.engineAttached &&
+        lastSnapshot.sessionAttached === flags.sessionAttached &&
+        lastSnapshot.wrapperHooked === flags.wrapperHooked
+      ) {
+        return;
+      }
+      schedulePersistAsync({
+        ...lastSnapshot,
+        ...flags,
+        loadedVNextPlugins: nextLoaded,
+      });
     },
     refresh() {
       if (!lastSnapshot) return;

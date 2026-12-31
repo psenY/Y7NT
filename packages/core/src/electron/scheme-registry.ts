@@ -434,11 +434,43 @@ function evictRealpath(filePath: string): void {
   }
 }
 
-export function clearSafeAssetCache(): void {
-  realpathCache.clear();
-  realpathCacheHits = 0;
-  realpathCacheMisses = 0;
-  realpathCacheEvictions = 0;
+function matchesCachePrefix(
+  candidate: string,
+  normalizedPrefix: string,
+  caseInsensitive: boolean,
+): boolean {
+  const normCandidate = normalizeForCompare(candidate, caseInsensitive);
+  if (normCandidate === normalizedPrefix) {
+    return true;
+  }
+  const prefixWithSep = normalizedPrefix.endsWith(sep)
+    ? normalizedPrefix
+    : normalizedPrefix + sep;
+  return normCandidate.startsWith(prefixWithSep);
+}
+
+export function clearSafeAssetCache(prefix?: string): number {
+  if (prefix === undefined || prefix === "") {
+    const cleared = realpathCache.size;
+    realpathCache.clear();
+    realpathCacheHits = 0;
+    realpathCacheMisses = 0;
+    realpathCacheEvictions = 0;
+    return cleared;
+  }
+  const caseInsensitive = process.platform === "win32";
+  const normPrefix = normalizeForCompare(prefix, caseInsensitive);
+  let cleared = 0;
+  for (const [key, entry] of realpathCache.entries()) {
+    if (
+      matchesCachePrefix(key, normPrefix, caseInsensitive) ||
+      matchesCachePrefix(entry.realPath, normPrefix, caseInsensitive)
+    ) {
+      realpathCache.delete(key);
+      cleared += 1;
+    }
+  }
+  return cleared;
 }
 
 export function getSafeAssetCacheStats(): SafeAssetCacheStats {

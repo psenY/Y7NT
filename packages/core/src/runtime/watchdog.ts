@@ -426,6 +426,30 @@ export class PluginWatchdog {
     };
   }
 
+  /**
+   * Forces the plugin's circuit breaker into the OPEN state (e.g. after
+   * repeated auto-reload crash-loop failures inside the rolling window).
+   */
+  tripCircuit(pluginId: string, reason?: string): void {
+    const state = this.getOrCreate(pluginId);
+    const openedAt = this.now();
+    const wasOpen = state.state === "open";
+    state.state = "open";
+    state.circuitOpenedAt = openedAt;
+    if (!wasOpen) {
+      this.emitWarning({
+        kind: "circuit-open",
+        pluginId: state.pluginId,
+        message:
+          reason ??
+          `Circuit breaker tripped OPEN for "${state.pluginId}"`,
+        timestamp: openedAt,
+        value: state.consecutiveErrors,
+        threshold: this.errorThreshold,
+      });
+    }
+  }
+
   reset(pluginId: string): void {
     this.states.delete(pluginId);
   }

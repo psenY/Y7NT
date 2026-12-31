@@ -4,8 +4,12 @@
  * `Module._load`, and `require.cache` entry proxy).
  */
 
+import { createReadStream, realpathSync } from "node:fs";
+import { readFile, stat } from "node:fs/promises";
 import Module from "node:module";
+import { extname, resolve as resolvePath, sep } from "node:path";
 import { performance } from "node:perf_hooks";
+import { Readable } from "node:stream";
 import type { SchemeDefinition } from "@y7nt/sdk";
 
 import {
@@ -25,6 +29,258 @@ import type { LiveIpcInterceptor } from "./compat-ipc";
 import { formatErrorDetail, type BootLogger } from "./runtime-state";
 
 const SAFE_CSS_BOOST = "/* y7nt safe css boost */\n.vue-component { contain: style; }\n";
+const VNEXT_PLUGIN_STREAM_THRESHOLD_BYTES = 256 * 1024;
+const PLUGIN_SLUG_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
+const RESERVED_PLUGIN_SLUGS = new Set<string>([
+  ".",
+  "..",
+  "__proto__",
+  "constructor",
+  "prototype",
+  "con",
+  "prn",
+  "aux",
+  "nul",
+]);
+const RESERVED_WINDOWS_DEVICE_RE = /^(?:com|lpt)[1-9]$/i;
+const VNEXT_PLUGIN_MIME_BY_EXT: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".htm": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".mjs": "text/javascript; charset=utf-8",
+  ".cjs": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".gif": "image/gif",
+  ".webp": "image/webp",
+  ".woff": "font/woff",
+  ".woff2": "font/woff2",
+  ".txt": "text/plain; charset=utf-8",
+  ".wasm": "application/wasm",
+};
+
+function isSafeVNextPluginSlug(pluginId: string): boolean {
+  if (!PLUGIN_SLUG_RE.test(pluginId)) return false;
+  const lower = pluginId.toLowerCase();
+  if (RESERVED_PLUGIN_SLUGS.has(lower)) return false;
+  if (RESERVED_WINDOWS_DEVICE_RE.test(lower)) return false;
+  return true;
+}
+
+function isStrictlyInsideDir(
+  candidatePath: string,
+  rootDir: string,
+  caseInsensitive: boolean,
+): boolean {
+  const normCandidate = caseInsensitive
+    ? resolvePath(candidatePath).toLowerCase()
+    : resolvePath(candidatePath);
+  const normRoot = caseInsensitive
+    ? resolvePath(rootDir).toLowerCase()
+    : resolvePath(rootDir);
+  const rootWithSep = normRoot.endsWith(sep) ? normRoot : normRoot + sep;
+  return normCandidate.startsWith(rootWithSep);
+}
+
+function textErrorResponse(
+  status: number,
+  message: string,
+  extraHeaders?: Record<string, string>,
+): Response {
+  return new Response(message, {
+    status,
+    headers: {
+      "content-type": "text/plain; charset=utf-8",
+      "cache-control": "no-store",
+      ...extraHeaders,
+    },
+  });
+}
+
+export interface VNextPluginsHandlerOptions {
+  resolveVNextPluginDir?: (pluginId: string) => string | undefined;
+  isPluginSwapping?: (pluginId: string) => boolean;
+  caseInsensitivePaths?: boolean;
+}
+
+/**
+ * Handles `y7nt://plugins/<pluginId>/<relPath...>` strictly pinned to the
+ * resolved `realpathSync(resolveVNextPluginDir(pluginId))`.
+ *
+ * Always emits `cache-control: no-store` so HMR updates never hit stale caches
+ * or V8 code cache. Validates raw path before WHATWG URL normalization so
+ * `..`, backslash, `%00`, drive letters, and symlink escapes fail closed.
+ */
+export function createVNextPluginsHandler(
+  options: VNextPluginsHandlerOptions,
+): (request: { url: string }) => Promise<Response> {
+  const caseInsensitive =
+    options.caseInsensitivePaths ?? process.platform === "win32";
+
+  return async (request: { url: string }): Promise<Response> => {
+    const rawUrl = request.url;
+    if (typeof rawUrl !== "string") {
+      return textErrorResponse(400, "Invalid plugin asset URL");
+    }
+    if (rawUrl.includes("\0") || rawUrl.toLowerCase().includes("%00")) {
+      return textErrorResponse(403, "Null byte in plugin asset URL");
+    }
+
+    const rawAfterScheme = rawUrl.replace(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//, "");
+    const rawNoQueryHash = rawAfterScheme.split(/[?#]/)[0] ?? "";
+    const rawSlashIdx = rawNoQueryHash.indexOf("/");
+    const rawPathPart = rawSlashIdx >= 0 ? rawNoQueryHash.slice(rawSlashIdx) : "";
+
+    let decodedRawPath: string;
+    try {
+      decodedRawPath = decodeURIComponent(rawPathPart);
+    } catch {
+      return textErrorResponse(400, "Malformed percent-encoding in plugin URL");
+    }
+    if (decodedRawPath.includes("\0")) {
+      return textErrorResponse(403, "Null byte in plugin asset URL");
+    }
+
+    let parsed: URL;
+    try {
+      parsed = new URL(rawUrl);
+    } catch {
+      return textErrorResponse(400, `Invalid URL: ${rawUrl}`);
+    }
+
+    let hasHmr = false;
+    if (parsed.searchParams.has("hmr")) {
+      const hmrValues = parsed.searchParams.getAll("hmr");
+      for (const val of hmrValues) {
+        if (!/^\d+$/.test(val)) {
+          return textErrorResponse(400, `Invalid hmr query parameter: ${val}`);
+        }
+      }
+      hasHmr = true;
+    }
+
+    const rawTrimmed = decodedRawPath.startsWith("/")
+      ? decodedRawPath.slice(1)
+      : decodedRawPath;
+    if (!rawTrimmed) {
+      return textErrorResponse(404, "Plugin asset not found");
+    }
+
+    const firstSlash = rawTrimmed.indexOf("/");
+    const pluginId = firstSlash >= 0 ? rawTrimmed.slice(0, firstSlash) : rawTrimmed;
+    const relPath = firstSlash >= 0 ? rawTrimmed.slice(firstSlash + 1) : "";
+
+    if (!isSafeVNextPluginSlug(pluginId)) {
+      return textErrorResponse(403, "Invalid or reserved plugin identifier");
+    }
+    if (!relPath) {
+      return textErrorResponse(404, "Plugin asset not found");
+    }
+
+    // Reject backslash, absolute paths, drive letters, and `..` traversal before resolving.
+    if (
+      relPath.includes("\\") ||
+      relPath.startsWith("/") ||
+      /^[a-zA-Z]:/.test(relPath)
+    ) {
+      return textErrorResponse(403, "Invalid plugin asset path");
+    }
+    const segments = relPath.split("/");
+    for (const seg of segments) {
+      if (seg === "..") {
+        return textErrorResponse(403, "Path traversal outside plugin directory");
+      }
+      if (/^[a-zA-Z]:/.test(seg) || (caseInsensitive && seg.includes(":"))) {
+        return textErrorResponse(403, "Drive letter or colon not permitted in plugin path");
+      }
+    }
+
+    if (options.isPluginSwapping?.(pluginId)) {
+      return textErrorResponse(503, "Plugin is reloading", {
+        "retry-after": "1",
+      });
+    }
+
+    const rawPluginDir = options.resolveVNextPluginDir?.(pluginId);
+    if (!rawPluginDir) {
+      return textErrorResponse(404, `Unknown plugin: ${pluginId}`);
+    }
+
+    let realPluginDir: string;
+    try {
+      realPluginDir = realpathSync(rawPluginDir);
+    } catch {
+      return textErrorResponse(404, `Plugin directory unavailable: ${pluginId}`);
+    }
+
+    const candidatePath = resolvePath(realPluginDir, relPath);
+    if (!isStrictlyInsideDir(candidatePath, realPluginDir, caseInsensitive)) {
+      return textErrorResponse(403, "Path traversal outside plugin directory");
+    }
+
+    let realTarget: string;
+    try {
+      realTarget = realpathSync(candidatePath);
+    } catch {
+      return textErrorResponse(404, "Plugin asset not found");
+    }
+    if (!isStrictlyInsideDir(realTarget, realPluginDir, caseInsensitive)) {
+      return textErrorResponse(403, "Symlink escapes plugin directory");
+    }
+
+    try {
+      const fileStat = await stat(realTarget);
+      if (!fileStat.isFile()) {
+        return textErrorResponse(
+          fileStat.isDirectory() ? 403 : 404,
+          fileStat.isDirectory()
+            ? "Directory access is not allowed"
+            : "Plugin asset not found",
+        );
+      }
+
+      const mime =
+        VNEXT_PLUGIN_MIME_BY_EXT[extname(realTarget).toLowerCase()] ??
+        "application/octet-stream";
+      const headers: Record<string, string> = {
+        "content-type": mime,
+        "content-length": String(fileStat.size),
+        "access-control-allow-origin": "*",
+        "cache-control": "no-store",
+      };
+      if (hasHmr) {
+        headers["pragma"] = "no-cache";
+        headers["expires"] = "0";
+      }
+
+      if (
+        fileStat.size > VNEXT_PLUGIN_STREAM_THRESHOLD_BYTES &&
+        typeof Readable.toWeb === "function"
+      ) {
+        const webStream = Readable.toWeb(
+          createReadStream(realTarget),
+        ) as unknown as BodyInit;
+        return new Response(webStream, { status: 200, headers });
+      }
+      const bytes = await readFile(realTarget);
+      headers["content-length"] = String(bytes.byteLength);
+      return new Response(bytes, { status: 200, headers });
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (code === "ENOENT" || code === "ENOTDIR") {
+        return textErrorResponse(404, "Plugin asset not found");
+      }
+      if (code === "EISDIR") {
+        return textErrorResponse(403, "Directory access is not allowed");
+      }
+      throw err;
+    }
+  };
+}
 
 export interface LauncherProtocolHandleLike extends ElectronProtocolLike {
   handle?(
@@ -202,6 +458,10 @@ export interface InstallElectronBridgeOptions {
   perfBoost?: boolean;
   rendererCssBoost?: boolean;
   perfProfiler?: PerfProfiler;
+  /** Resolves a vNext plugin ID to its on-disk directory for `y7nt://plugins/<id>/`. */
+  resolveVNextPluginDir?: (pluginId: string) => string | undefined;
+  /** Returns `true` while a plugin is mid-swap so assets aren't torn or 404'd. */
+  isPluginSwapping?: (pluginId: string) => boolean;
   createLocalHandler?: (options: {
     allowedRoots: readonly string[];
     rootDir?: string;
@@ -290,30 +550,36 @@ export function installElectronBridge(options: InstallElectronBridgeOptions): vo
       })
     : createSafeAssetHandler({ allowedRoots, virtualAssets });
   const baseY7ntHandler = createSafeAssetHandler({ allowedRoots, virtualAssets });
-  const y7ntHandler =
-    lazyVirtualAssets && lazyVirtualAssets.size > 0
-      ? async (req: Request): Promise<Response> => {
-          try {
-            const parsed = new URL(req.url);
-            const key = `${parsed.hostname}${parsed.pathname}`.replace(/^\/+/, "");
-            const loader = lazyVirtualAssets.get(key);
-            if (loader) {
-              const asset = await loader();
-              return new Response(asset.body, {
-                status: 200,
-                headers: {
-                  "content-type": asset.contentType,
-                  "access-control-allow-origin": "*",
-                  "cache-control": "no-store",
-                },
-              });
-            }
-          } catch {
-            // Fall through to standard safe asset handler
-          }
-          return baseY7ntHandler(req);
+  const vnextPluginsHandler = createVNextPluginsHandler({
+    resolveVNextPluginDir: options.resolveVNextPluginDir,
+    isPluginSwapping: options.isPluginSwapping,
+  });
+  const y7ntHandler = async (req: { url: string }): Promise<Response> => {
+    if (typeof req.url === "string" && /^y7nt:\/\/plugins(?:[/?#]|$)/i.test(req.url)) {
+      return vnextPluginsHandler(req);
+    }
+    if (lazyVirtualAssets && lazyVirtualAssets.size > 0) {
+      try {
+        const parsed = new URL(req.url);
+        const key = `${parsed.hostname}${parsed.pathname}`.replace(/^\/+/, "");
+        const loader = lazyVirtualAssets.get(key);
+        if (loader) {
+          const asset = await loader();
+          return new Response(asset.body, {
+            status: 200,
+            headers: {
+              "content-type": asset.contentType,
+              "access-control-allow-origin": "*",
+              "cache-control": "no-store",
+            },
+          });
         }
-      : baseY7ntHandler;
+      } catch {
+        // Fall through to standard safe asset handler
+      }
+    }
+    return baseY7ntHandler(req);
+  };
 
   appendFetchSchemesSwitch(rawElectron.app);
 
@@ -386,7 +652,7 @@ export function installElectronBridge(options: InstallElectronBridgeOptions): vo
         try {
           if (!session.protocol.isProtocolRegistered?.("y7nt")) {
             session.protocol.handle("y7nt", (req) =>
-              y7ntHandler(new Request(req.url)),
+              y7ntHandler({ url: req.url }),
             );
           }
         } catch (err) {

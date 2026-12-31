@@ -10,6 +10,14 @@ import type { PluginRouter } from "./router";
 
 export type RuntimeMode = PluginMode;
 
+export type PluginLifecycleReason = "reload" | "disable" | "uninstall" | "shutdown";
+
+export type RestartReasonCode =
+  | "v4_compat"
+  | "preload_changed"
+  | "tier2_first_activation"
+  | "reload_failed";
+
 export type EffectDisposer = () => void | Promise<void>;
 
 export type LogLevel = "debug" | "info" | "warn" | "error";
@@ -113,6 +121,8 @@ export interface PluginContext<TConfig extends Record<string, unknown> = Record<
   readonly manifest: ManifestVNext;
   /** Current host runtime mode ("gui" or "headless"). */
   readonly mode: RuntimeMode;
+  /** Reason supplied during plugin deactivation/reload lifecycle teardown. */
+  lifecycleReason?: PluginLifecycleReason;
   /** Absolute filesystem directories assigned to this plugin. */
   readonly paths: PluginPaths;
   /** Scoped structured logger backed by the host ring buffer. */

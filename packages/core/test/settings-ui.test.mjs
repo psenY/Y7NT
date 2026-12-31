@@ -482,9 +482,10 @@ function createMockDomEnv({ hash = "", pathname = "/index.html", bootMeta = unde
             },
           ],
         }),
-        getRouterToken: async () => {
+        copyRouterToken: async () => {
           tokenRequestedCount += 1;
-          return "SECRET_MOCK_TOKEN_123";
+          clipboardWrites.push("COPIED_IN_MAIN");
+          return { ok: true };
         },
         togglePlugin: async (slug, enabled) => {
           toggledCalls.push({ slug, enabled });
@@ -784,7 +785,7 @@ describe("settings-ui/injector-and-hooks", () => {
       copyBtn.click();
       await new Promise((r) => setImmediate(r));
       assert.equal(env.getTokenRequestedCount(), 1);
-      assert.deepEqual(env.clipboardWrites, ["SECRET_MOCK_TOKEN_123"]);
+      assert.deepEqual(env.clipboardWrites, ["COPIED_IN_MAIN"]);
 
       // Click 插件管理 tab -> switches view and updates title cleanly
       navItems[1].click();
@@ -845,8 +846,8 @@ describe("settings-ui/injector-and-hooks", () => {
     });
   }
 
-  it("uses Y7NT_UI_VERSION = 1.0.0 and reads dynamic bootMeta.version", async () => {
-    assert.equal(Y7NT_UI_VERSION, "1.0.0");
+  it("uses Y7NT_UI_VERSION = 1.1.0 and reads dynamic bootMeta.version", async () => {
+    assert.equal(Y7NT_UI_VERSION, "1.1.0");
 
     const env = createMockDomEnv({
       hash: "",
@@ -1413,6 +1414,7 @@ describe("preload-bundle/lazy-settings-and-perf-boost", () => {
     await mainWin.exposed.y7nt.settings.updateConfig({ perfBoost: false });
     await mainWin.exposed.y7nt.perf.getMetrics();
     assert.deepEqual(mainWin.invoked, [
+      { ch: "y7nt:vnext:renderer-manifest", args: [] },
       { ch: "y7nt:settings:updateConfig", args: [{ perfBoost: false }] },
       { ch: "y7nt:settings:getPerfMetrics", args: [] },
     ]);
@@ -2477,13 +2479,9 @@ describe("settings-ui/m1-3tab-permissions-and-market", () => {
     const dom = env.buildSettingsDom();
     sandbox.__y7ntRendererRegistry.mountSettingsNow();
 
-    // vNext renderer activation (once-per-window guard + error isolation)
+    // vNext renderer activation now lives exclusively in preload-bundle.ts (no duplicate __y7ntActivatedRenderers in settings-ui)
     let actCount = 0;
     let defActCount = 0;
-    sandbox.__y7ntRendererRegistry.register({
-      slug: "r-direct",
-      module: { activate() { actCount += 1; } },
-    });
     sandbox.__y7ntRendererRegistry.register({
       slug: "r-direct",
       module: { activate() { actCount += 1; } },
@@ -2492,12 +2490,9 @@ describe("settings-ui/m1-3tab-permissions-and-market", () => {
       slug: "r-default",
       module: { default: { activate() { defActCount += 1; } } },
     });
-    sandbox.__y7ntRendererRegistry.register({
-      slug: "r-throws",
-      module: { activate() { throw new Error("boom"); } },
-    });
-    assert.equal(actCount, 1);
-    assert.equal(defActCount, 1);
+    assert.equal(actCount, 0);
+    assert.equal(defActCount, 0);
+    assert.equal(sandbox.__y7ntActivatedRenderers, undefined);
 
     // Wait for initial state refresh
     const view = dom.mainContent.querySelector(".y7nt-setting-view");
@@ -2844,7 +2839,7 @@ describe("settings-ui/wave1-overhaul", () => {
     assert.equal(pendingRestartBtn.textContent, "待重启");
     assert.equal(pendingRestartBtn.disabled, true);
     assert.equal(pendingRestartBtn.classList.contains("y7nt-btn-warn-outline"), true);
-    assert.equal(pendingRestartBtn.getAttribute("title"), "已安装，重启 QQ 后生效");
+    assert.equal(pendingRestartBtn.getAttribute("title"), "首次启用或变更内核级权限 (Tier 2)，需重启 QQ 完成挂载");
   });
 });
 

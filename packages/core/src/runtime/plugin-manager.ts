@@ -10,11 +10,12 @@ import {
   existsSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
 } from "node:fs";
 import { mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
-import { join, resolve } from "node:path";
+import { isAbsolute, join, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import type {
   AccountIsolateStore,
@@ -47,6 +48,8 @@ import type { PermissionEvaluation, PermissionManager } from "./permission-manag
 import { HostRouter } from "./router";
 import { PluginWatchdog, type WatchdogDetailedStats } from "./watchdog";
 
+export type PluginLifecycleReason = "reload" | "disable" | "uninstall" | "shutdown";
+
 export type PluginState =
   | "discovered"
   | "active"
@@ -55,6 +58,10 @@ export type PluginState =
   | "pending-approval"
   | "pending-reapproval"
   | "error";
+
+type ContextWithLifecycle = PluginContext & {
+  lifecycleReason?: PluginLifecycleReason;
+};
 
 export interface PluginStatusSnapshot {
   id: string;
@@ -109,7 +116,7 @@ interface ManagedPluginRecord {
   hooks?: PluginLifecycleHooks;
   programmaticHooks?: PluginLifecycleHooks;
   scope?: FiberScope;
-  context?: PluginContext;
+  context?: ContextWithLifecycle;
   syncConfig?: (next: Record<string, unknown>) => void;
   isolates: Map<string, AccountIsolateStore>;
 }
@@ -321,8 +328,12 @@ export class PluginManager {
   private readonly nativeApi: NativeKernelApi;
   private readonly permissionManager?: PermissionManager;
   private readonly moduleLoader?: PluginManagerOptions["moduleLoader"];
+  private static readonly AUTO_RELOAD_WINDOW_MS = 30_000;
+  private static readonly AUTO_RELOAD_MAX_FAILURES = 3;
+
   private readonly sharedServices = new Map<string, { owner: string; impl: unknown }>();
   private readonly plugins = new Map<string, ManagedPluginRecord>();
+  private readonly autoReloadFailures = new Map<string, number[]>();
   private readonly discoveryErrors: PluginDiscoveryError[] = [];
   private lastGraph?: DependencyGraphResult;
   private reloadCounter = 0;
@@ -348,6 +359,107 @@ export class PluginManager {
 
   getPermissionManager(): PermissionManager | undefined {
     return this.permissionManager;
+  }
+
+  getPluginDir(pluginId: string): string | undefined {
+    return this.plugins.get(pluginId)?.pluginDir;
+  }
+
+  getManifest(pluginId: string): ManifestVNext | undefined {
+    return this.plugins.get(pluginId)?.manifest;
+  }
+
+  /**
+   * Evicts all CommonJS `require.cache` entries belonging to `pluginDir`
+   * (including transitive helpers inside the plugin directory).
+   * Never evicts `@y7nt/*`, `node_modules/@y7nt/*`, or Node/Electron built-ins.
+   */
+  clearPluginRequireCache(pluginDir: string): number {
+    const resolvedFallback = resolve(pluginDir);
+    let resolvedReal = resolvedFallback;
+    try {
+      resolvedReal = realpathSync(resolvedFallback);
+    } catch {
+      resolvedReal = resolvedFallback;
+    }
+
+    const toPrefix = (dir: string): string => {
+      const normalized = process.platform === "win32" ? dir.toLowerCase() : dir;
+      return normalized.endsWith(sep) ? normalized : normalized + sep;
+    };
+
+    const prefixes = new Set<string>([toPrefix(resolvedReal), toPrefix(resolvedFallback)]);
+    const req = createRequire(join(resolvedReal, "__y7nt_cache_probe__.cjs"));
+    const cache = req.cache;
+    let evicted = 0;
+
+    for (const cacheKey of Object.keys(cache)) {
+      if (!cacheKey || cacheKey.startsWith("node:") || cacheKey === "electron") {
+        continue;
+      }
+      if (!isAbsolute(cacheKey)) {
+        continue;
+      }
+      const normPath = resolve(cacheKey);
+      const cmpPath = process.platform === "win32" ? normPath.toLowerCase() : normPath;
+      let insidePlugin = false;
+      for (const prefix of prefixes) {
+        if (cmpPath.startsWith(prefix)) {
+          insidePlugin = true;
+          break;
+        }
+      }
+      if (!insidePlugin) continue;
+
+      const slashPath = normPath.replace(/\\/g, "/");
+      if (/(?:^|\/)node_modules\/@y7nt\//.test(slashPath)) {
+        continue;
+      }
+
+      const mod = cache[cacheKey];
+      if (mod?.parent && Array.isArray(mod.parent.children)) {
+        const idx = mod.parent.children.indexOf(mod);
+        if (idx >= 0) {
+          mod.parent.children.splice(idx, 1);
+        }
+      }
+      delete cache[cacheKey];
+      evicted++;
+    }
+
+    return evicted;
+  }
+
+  /**
+   * Removes an inactive plugin record from the manager and recomputes the dependency graph.
+   * Returns `false` if the plugin does not exist or is still active.
+   */
+  removePlugin(pluginId: string): boolean {
+    const record = this.plugins.get(pluginId);
+    if (!record || record.state === "active") {
+      return false;
+    }
+    this.plugins.delete(pluginId);
+    this.autoReloadFailures.delete(pluginId);
+    if (this.plugins.size > 0) {
+      this.lastGraph = resolveDependencyGraph([...this.plugins.values()].map((p) => p.manifest));
+    } else {
+      this.lastGraph = undefined;
+    }
+    return true;
+  }
+
+  private recordAutoReloadFailure(pluginId: string): boolean {
+    const now = Date.now();
+    const cutoff = now - PluginManager.AUTO_RELOAD_WINDOW_MS;
+    const recent = (this.autoReloadFailures.get(pluginId) ?? []).filter((t) => t >= cutoff);
+    recent.push(now);
+    this.autoReloadFailures.set(pluginId, recent);
+    return recent.length >= PluginManager.AUTO_RELOAD_MAX_FAILURES;
+  }
+
+  private clearAutoReloadFailures(pluginId: string): void {
+    this.autoReloadFailures.delete(pluginId);
   }
 
   /**
@@ -534,20 +646,84 @@ export class PluginManager {
       return store;
     };
 
+    const bindDisposer = (disposer: EffectDisposer): EffectDisposer => {
+      let called = false;
+      let cancelFromScope: EffectDisposer = () => {};
+      const safeDispose: EffectDisposer = () => {
+        if (called) return;
+        called = true;
+        cancelFromScope();
+        return disposer();
+      };
+      cancelFromScope = scope.effect(safeDispose);
+      return safeDispose;
+    };
+
+    const rawElectron = this.electronApi;
+    const wrappedIpc: ElectronHostApi["ipc"] = {
+      observe: (channel, handler, options) =>
+        bindDisposer(rawElectron.ipc.observe(channel, handler, options)),
+      transform: (channel, handler, options) =>
+        bindDisposer(rawElectron.ipc.transform(channel, handler, options)),
+      emit: (packet) => rawElectron.ipc.emit(packet),
+    };
+    const electron: ElectronHostApi = {
+      preloads: rawElectron.preloads,
+      ipc: wrappedIpc,
+      registerScheme: (def) => rawElectron.registerScheme(def),
+      listSchemes: () => rawElectron.listSchemes(),
+      listWindows: () => rawElectron.listWindows(),
+      getWindowsByRole: (role) => rawElectron.getWindowsByRole(role),
+      onWindowCreated: (handler) => bindDisposer(rawElectron.onWindowCreated(handler)),
+      onWindowDestroyed: (handler) => bindDisposer(rawElectron.onWindowDestroyed(handler)),
+      registerSettingsPage: (page) => bindDisposer(rawElectron.registerSettingsPage(page)),
+    };
+
+    const rawNative = this.nativeApi;
+    const wrappedHub: NativeKernelApi["hub"] = {
+      subscribe: (serviceName, eventName, handler, options) =>
+        bindDisposer(rawNative.hub.subscribe(serviceName, eventName, handler, options)),
+      subscribeService: (serviceName, listener, options) =>
+        rawNative.hub.subscribeService(serviceName, listener, options),
+      dispatch: (serviceName, eventName, args, origin) =>
+        rawNative.hub.dispatch(serviceName, eventName, args, origin),
+      getSubscriberCount: (serviceName) => rawNative.hub.getSubscriberCount(serviceName),
+      dispose: () => rawNative.hub.dispose(),
+    };
+    const native: NativeKernelApi = {
+      get wrapper() {
+        return rawNative.wrapper;
+      },
+      get engine() {
+        return rawNative.engine;
+      },
+      get session() {
+        return rawNative.session;
+      },
+      get currentAccount() {
+        return rawNative.currentAccount;
+      },
+      hub: wrappedHub,
+      getService: (name) => rawNative.getService(name),
+      onLifecycle: (event, handler) => bindDisposer(rawNative.onLifecycle(event, handler)),
+      isLoggedIn: () => rawNative.isLoggedIn(),
+      listServices: () => rawNative.listServices(),
+    };
+
     // Ensure route cleanup happens on scope teardown.
     scope.effect(() => {
       this.router.removePluginRoutes(pluginId);
     });
 
-    const ctx: PluginContext = {
+    const ctx: ContextWithLifecycle = {
       manifest: record.manifest,
       mode: this.mode,
       paths,
       logger,
       config,
       services,
-      electron: this.electronApi,
-      native: this.nativeApi,
+      electron,
+      native,
       router: pluginRouter,
       isolate,
       effect: (dispose) => scope.effect(dispose),
@@ -653,11 +829,16 @@ export class PluginManager {
     record: ManagedPluginRecord,
     nextState: PluginState,
     suspendedBy?: string,
+    reason?: PluginLifecycleReason,
   ): Promise<void> {
     const logger = createScopedLogger(record.manifest.id, this.logs);
     const hooks = record.hooks;
     const ctx = record.context;
     const scope = record.scope;
+
+    if (ctx && reason !== undefined) {
+      ctx.lifecycleReason = reason;
+    }
 
     try {
       if (hooks?.deactivate && ctx) {
@@ -670,7 +851,33 @@ export class PluginManager {
         `Error in deactivate() for "${record.manifest.id}": ${err instanceof Error ? err.message : String(err)}`,
       );
     } finally {
+      for (const store of record.isolates.values()) {
+        try {
+          if (typeof store.flush === "function") {
+            await Promise.resolve(store.flush());
+          }
+        } catch (err) {
+          logger.warn(
+            `Error flushing isolate store "${store.accountId}" for "${record.manifest.id}": ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+        try {
+          store.clear();
+        } catch (err) {
+          logger.warn(
+            `Error clearing isolate store "${store.accountId}" for "${record.manifest.id}": ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      }
       record.isolates.clear();
+
+      if (reason === "reload") {
+        this.router.closePluginConnections(record.manifest.id, {
+          code: 1012,
+          reason: "plugin reload",
+        });
+      }
+
       if (scope) {
         await scope.dispose();
       }
@@ -723,11 +930,12 @@ export class PluginManager {
     await this.activateRecord(record);
   }
 
-  async unloadPlugin(pluginId: string): Promise<void> {
+  async unloadPlugin(pluginId: string, reason?: PluginLifecycleReason): Promise<void> {
     const record = this.plugins.get(pluginId);
     if (!record) throw new Error(`Plugin "${pluginId}" not found`);
     if (record.state !== "active") return;
-    await this.deactivateRecord(record, "discovered");
+    await this.deactivateRecord(record, "discovered", undefined, reason);
+    this.clearPluginRequireCache(record.pluginDir);
   }
 
   async unloadAll(): Promise<string[]> {
@@ -743,7 +951,7 @@ export class PluginManager {
       const id = orderedIds[i]!;
       const record = this.plugins.get(id);
       if (record && record.state === "active") {
-        await this.deactivateRecord(record, "discovered");
+        await this.deactivateRecord(record, "discovered", undefined, "shutdown");
         unloaded.push(id);
       }
     }
@@ -772,14 +980,14 @@ export class PluginManager {
         if (!depSet.has(m.id)) continue;
         const depRecord = this.plugins.get(m.id);
         if (!depRecord || depRecord.state !== "active") continue;
-        await this.deactivateRecord(depRecord, "suspended", pluginId);
+        await this.deactivateRecord(depRecord, "suspended", pluginId, "disable");
         suspended.push(m.id);
       }
     }
 
     record.disabled = true;
     if (record.state === "active") {
-      await this.deactivateRecord(record, "disabled");
+      await this.deactivateRecord(record, "disabled", undefined, "disable");
     } else {
       record.state = "disabled";
     }
@@ -840,16 +1048,23 @@ export class PluginManager {
   /**
    * Hot-reloads a plugin (and temporarily suspends/restores active dependents).
    */
-  async reloadPlugin(pluginId: string): Promise<{
+  async reloadPlugin(
+    pluginId: string,
+    opts: { autoReload?: boolean; lifecycleReason?: PluginLifecycleReason } = {},
+  ): Promise<{
     reloaded: string;
     restoredDependents: string[];
     state: PluginState;
+    pendingApproval?: boolean;
   }> {
     const record = this.plugins.get(pluginId);
     if (!record) throw new Error(`Plugin "${pluginId}" not found`);
     if (record.disabled) {
       return { reloaded: pluginId, restoredDependents: [], state: record.state };
     }
+
+    const isAutoReload = opts.autoReload === true;
+    const lifecycleReason: PluginLifecycleReason = opts.lifecycleReason ?? "reload";
 
     // Read, parse, and validate manifest.json before deactivating the running plugin.
     let nextManifest: ManifestVNext | undefined;
@@ -895,6 +1110,16 @@ export class PluginManager {
         }
         throw new Error(`Reload manifest validation failed for "${pluginId}": ${record.lastError}`);
       }
+      // Anti-spoof: reject manifest ID changes before deactivating the running plugin.
+      if (validation.manifest.id !== pluginId) {
+        record.lastError = `manifest.id mismatch: expected "${pluginId}", got "${validation.manifest.id}"`;
+        if (record.state !== "active") {
+          record.state = "error";
+        }
+        throw new Error(
+          `Reload manifest id mismatch for "${pluginId}": got "${validation.manifest.id}"`,
+        );
+      }
       nextManifest = validation.manifest;
       nextEntryPath = validation.manifest.entry.main
         ? resolve(record.pluginDir, validation.manifest.entry.main)
@@ -907,29 +1132,78 @@ export class PluginManager {
       .map((m) => m.id)
       .filter((id) => depSet.has(id) && this.plugins.get(id)?.state === "active");
 
+    // Upfront permission check: never import/execute new code if permissions escalated.
+    const manifestToCheck = nextManifest ?? record.manifest;
+    if (this.permissionManager) {
+      const evalResult = this.permissionManager.evaluate(manifestToCheck);
+      if (evalResult.status !== "approved") {
+        for (let i = activeDepsInOrder.length - 1; i >= 0; i--) {
+          const depRecord = this.plugins.get(activeDepsInOrder[i]!);
+          if (depRecord && depRecord.state === "active") {
+            await this.deactivateRecord(depRecord, "suspended", pluginId, lifecycleReason);
+          }
+        }
+        if (record.state === "active") {
+          await this.deactivateRecord(record, evalResult.status, undefined, lifecycleReason);
+        } else {
+          record.state = evalResult.status;
+          record.suspendedBy = undefined;
+        }
+        this.clearPluginRequireCache(record.pluginDir);
+        if (nextManifest) {
+          record.manifest = nextManifest;
+          record.entryPath = nextEntryPath;
+        }
+        record.lastError = undefined;
+        return {
+          reloaded: pluginId,
+          restoredDependents: [],
+          state: record.state,
+          pendingApproval: true,
+        };
+      }
+    }
+
     // Suspend dependents in reverse topo order.
     for (let i = activeDepsInOrder.length - 1; i >= 0; i--) {
       const depRecord = this.plugins.get(activeDepsInOrder[i]!);
       if (depRecord && depRecord.state === "active") {
-        await this.deactivateRecord(depRecord, "suspended", pluginId);
+        await this.deactivateRecord(depRecord, "suspended", pluginId, lifecycleReason);
       }
     }
 
     // Unload target plugin.
     if (record.state === "active") {
-      await this.deactivateRecord(record, "discovered");
+      await this.deactivateRecord(record, "discovered", undefined, lifecycleReason);
     }
+
+    // Evict all CommonJS modules belonging to this plugin directory.
+    this.clearPluginRequireCache(record.pluginDir);
 
     if (nextManifest) {
       record.manifest = nextManifest;
       record.entryPath = nextEntryPath;
     }
 
-    this.watchdog.reset(pluginId);
+    // Only reset watchdog & auto-reload failure window on explicit manual reload.
+    if (!isAutoReload) {
+      this.clearAutoReloadFailures(pluginId);
+      this.watchdog.reset(pluginId);
+    }
+
     let nextState: PluginState;
     try {
       nextState = await this.activateRecord(record);
     } catch (err) {
+      if (isAutoReload) {
+        const shouldTrip = this.recordAutoReloadFailure(pluginId);
+        if (shouldTrip) {
+          this.watchdog.tripCircuit(
+            pluginId,
+            `Circuit breaker tripped OPEN for "${pluginId}" after ${PluginManager.AUTO_RELOAD_MAX_FAILURES} auto-reload failures within ${PluginManager.AUTO_RELOAD_WINDOW_MS}ms`,
+          );
+        }
+      }
       // If reactivation throws, keep dependents suspended with a clear pointer to `pluginId`
       // and surface the error without losing state consistency.
       for (const depId of activeDepsInOrder) {
@@ -939,6 +1213,13 @@ export class PluginManager {
         }
       }
       throw err;
+    }
+
+    if (nextState === "active") {
+      this.clearAutoReloadFailures(pluginId);
+      if (isAutoReload) {
+        this.watchdog.reset(pluginId);
+      }
     }
 
     const restoredDependents: string[] = [];

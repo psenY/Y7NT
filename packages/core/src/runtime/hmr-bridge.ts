@@ -26,7 +26,7 @@ import {
 export interface HmrPluginController {
   list(): unknown[];
   getStatus(id: string): unknown;
-  reloadPlugin(id: string): Promise<unknown>;
+  reloadPlugin(id: string, opts?: { autoReload?: boolean }): Promise<unknown>;
 }
 
 export interface HmrBridgeOptions {
@@ -38,6 +38,11 @@ export interface HmrBridgeOptions {
   token?: string;
   /** WebSocket path (default: "/hmr"). */
   path?: string;
+  /**
+   * Allow `?token=` query parameter authentication as a legacy fallback.
+   * Defaults to `false` to prefer `Authorization: Bearer <token>` headers.
+   */
+  allowQueryToken?: boolean;
   /** Controller handling plugin list/status/reload calls. */
   controller: HmrPluginController;
 }
@@ -54,6 +59,7 @@ export class HmrBridge {
   public readonly path: string;
   public readonly token: string;
   private readonly requestedPort: number;
+  private readonly allowQueryToken: boolean;
   private readonly controller: HmrPluginController;
   private readonly clients = new Set<WsConnection>();
   private readonly sockets = new Set<Duplex>();
@@ -70,6 +76,7 @@ export class HmrBridge {
     }
     this.requestedPort = options.port ?? 0;
     this.path = options.path ?? "/hmr";
+    this.allowQueryToken = options.allowQueryToken === true;
     this.token = options.token ?? generateBearerToken();
     if (!this.token) {
       throw new Error("HmrBridge requires a non-empty Bearer token");
@@ -89,8 +96,10 @@ export class HmrBridge {
   private verifyUpgradeAuth(req: IncomingMessage, parsedUrl: URL): boolean {
     const headerToken = extractBearerToken(req.headers.authorization);
     if (headerToken && timingSafeEqualToken(this.token, headerToken)) return true;
-    const queryToken = parsedUrl.searchParams.get("token") ?? undefined;
-    if (queryToken && timingSafeEqualToken(this.token, queryToken)) return true;
+    if (this.allowQueryToken) {
+      const queryToken = parsedUrl.searchParams.get("token") ?? undefined;
+      if (queryToken && timingSafeEqualToken(this.token, queryToken)) return true;
+    }
     return false;
   }
 
@@ -161,7 +170,10 @@ export class HmrBridge {
             );
             return;
           }
-          result = await this.controller.reloadPlugin(pluginId);
+          const autoReload = typeof params.autoReload === "boolean" ? params.autoReload : undefined;
+          result = autoReload !== undefined
+            ? await this.controller.reloadPlugin(pluginId, { autoReload })
+            : await this.controller.reloadPlugin(pluginId);
           this.broadcast("plugin.reloaded", { id: pluginId, result });
           break;
         }

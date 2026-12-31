@@ -704,6 +704,12 @@ export interface InstallPluginPackageOptions {
   onBeforeSwap?: (stagingDir: string, entry: MarketRegistryEntry) => void | Promise<void>;
   /** Optional hook executed on the final install directory right after swap (throwing triggers rollback). */
   onAfterSwap?: (installDir: string, entry: MarketRegistryEntry) => void | Promise<void>;
+  /** Optional hook executed right after rollback restores the previous plugin directory from backup. */
+  onRollback?: (
+    targetDir: string,
+    entry: MarketRegistryEntry,
+    error: unknown,
+  ) => void | Promise<void>;
 }
 
 function normalizeCommunitySlug(raw: string): string {
@@ -986,6 +992,13 @@ export async function installPluginPackage(
       try {
         await renameWithRetry(backupDir, targetDir);
         rolledBack = true;
+        if (options.onRollback) {
+          try {
+            await options.onRollback(targetDir, entry, err);
+          } catch {
+            // Never mask the original install error with an onRollback failure.
+          }
+        }
       } catch {
         // Preserve backupDir for manual recovery if restore fails
       }

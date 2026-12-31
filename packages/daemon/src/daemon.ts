@@ -608,14 +608,56 @@ export function createY7NTDaemon(config: DaemonConfig = {}): Y7NTDaemon {
     };
   }
 
-  async function reloadDaemonPlugin(id: string): Promise<unknown> {
-    const res = await runtime.plugins.reloadPlugin(id);
-    if (id === "bot-milky") {
-      milkyLoaded = runtime.plugins.getStatus("bot-milky")?.state === "active";
+  async function reloadDaemonPlugin(id: string): Promise<{
+    ok: boolean;
+    id: string;
+    status: "reloaded" | "pending_restart" | "failed";
+    reason?: string;
+    durationMs: number;
+    error?: string;
+    reloaded?: string;
+    state?: string;
+    restoredDependents?: string[];
+  }> {
+    const startedAt = Date.now();
+    try {
+      const res = await runtime.plugins.reloadPlugin(id);
+      const durationMs = Math.max(0, Date.now() - startedAt);
+      if (id === "bot-milky") {
+        milkyLoaded = runtime.plugins.getStatus("bot-milky")?.state === "active";
+      }
+      const needsRestart =
+        res.state === "pending-approval" || res.state === "pending-reapproval";
+      const structured = {
+        ok: true,
+        id,
+        status: needsRestart ? ("pending_restart" as const) : ("reloaded" as const),
+        ...(needsRestart ? { reason: res.state } : {}),
+        durationMs,
+        reloaded: res.reloaded,
+        state: res.state,
+        restoredDependents: res.restoredDependents,
+      };
+      broadcastEvent("daemon.pluginReloaded", { id, result: structured });
+      log(
+        "INFO",
+        `Reloaded daemon plugin "${id}" in ${durationMs}ms (status=${structured.status}, connected bridges=${bridges.size} unaffected)`,
+      );
+      return structured;
+    } catch (err) {
+      const durationMs = Math.max(0, Date.now() - startedAt);
+      const error = err instanceof Error ? err.message : String(err);
+      const structured = {
+        ok: false,
+        id,
+        status: "failed" as const,
+        reason: "reload_failed",
+        durationMs,
+        error,
+      };
+      log("WARN", `Failed to reload daemon plugin "${id}": ${error}`);
+      return structured;
     }
-    broadcastEvent("daemon.pluginReloaded", { id, result: res });
-    log("INFO", `Reloaded daemon plugin "${id}" (connected bridges=${bridges.size} unaffected)`);
-    return res;
   }
 
   function cancelIdleExit(): void {

@@ -82,6 +82,7 @@ export {
 
 export {
   PluginManager,
+  type PluginLifecycleReason,
   type PluginState,
   type PluginStatusSnapshot,
   type PluginDiscoveryError,

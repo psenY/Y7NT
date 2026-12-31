@@ -1,4 +1,7 @@
 export type {
+  RendererActivateHook,
+  RendererActivateOptions,
+  RendererLifecycleHooks,
   RendererToolkitApi,
   SettingsPageRegistration,
   SettingsSchemaField,

@@ -1,6 +1,6 @@
 # 插件开发指南
 
-本指南介绍如何基于 **Manifest vNext** 与 **`@y7nt/sdk`** 开发原生 Y7NT 插件（目标宿主 **`>=1.0.0`**）。
+本指南介绍如何基于 **Manifest vNext** 与 **`@y7nt/sdk`** 开发原生 Y7NT 插件（宿主当前版本 **`v1.1.0`**，基础契约兼容 `>=1.0.0`；**零预加载 `ipcChannels` 与渲染端 HMR** 需宿主 **`>=1.1.0`**）。
 
 使用以下命令快速创建插件脚手架：
 
@@ -26,7 +26,12 @@ y7nt init my-hello-plugin --ui   # 或 --bot
   "mode": ["gui", "headless"],
   "platforms": ["win32", "linux", "darwin"],
   "entry": {
-    "main": "./dist/index.mjs"
+    "main": "./dist/index.mjs",
+    "renderer": "./dist/renderer.js"
+  },
+  "ipcChannels": {
+    "invoke": ["my-hello-plugin:get-state"],
+    "events": ["my-hello-plugin:state-updated"]
   },
   "permissions": ["native:listener", "router:http", "storage:account"],
   "services": {
@@ -78,6 +83,9 @@ Manifest vNext `id` 与 LiteLoaderQQNT v4 `slug` 均受 `isSafePluginSlug()` 严
 - `category`：`"store" | "essentials" | "privacy" | "theme" | "devtools" | "utility" | "bot"`
 - `replaces`：声明本插件替代的旧/冲突插件 ID 数组（用于设置面板一键停用旧插件与商店/CLI 安装提示）
 - `securityProfile`：`"safe" | "bot"`
+- `ipcChannels`：`{ invoke: string[]; events: string[] }` —— **v1.1.0 零预加载架构**必填（GUI 插件无需 `entry.preload`），精确白名单声明渲染端允许调用与订阅的 IPC 频道；**严禁**使用宿主管控前缀 `y7nt:settings:`、`y7nt:market:`、`y7nt:ll:`、`y7nt:plugin:`、`y7nt:vnext:`。
+
+> **严格 `safe` 模式不变式：** 桌面 GUI 默认保持 0 TCP 监听端口、0 `wrapper.node` 加载、无默认绿色「安全」背书徽标；渲染端不再暴露无作用域 `window.y7nt.invoke`，并将 `getRouterToken` 替换为宿主主进程剪贴板操作 `copyRouterToken`。
 
 ## 3. 主入口与生命周期
 
@@ -279,7 +287,79 @@ test("plugin unsubscribes cleanly on unload", async () => {
 });
 ```
 
-## 9. 可运行示例工程
+## 9. 零预加载（Zero-Preload）与热重载开发（`v1.1.0`）
+
+从 **`v1.1.0`** 起，Y7NT 提供由 **`HotReloadCoordinator`** 驱动的完整插件热重载闭环。官方插件仓库 5 款 GUI 插件已全面移除 `preload.cjs`（共精简 **`26,857 B` / `26.23 KiB`**），改用隔离世界能力注入与 `y7nt://plugins/<id>/` 显式路由。
+
+### 9.1 宿主热重载协调器（`HotReloadCoordinator`）
+
+- **串行与屏障：** 单插件独立互斥锁（per-plugin lock）、单调递增 `epoch` 与 `swapping` 屏障（重载期间 `y7nt://plugins/<id>/` 返回 `503` + `Retry-After: 1`）。
+- **原子替换与回滚：** 按入口文件 SHA-256 差异判定变更范围（若 `preload` 变更则标记 `preload_changed` 待重启）；提供 `onBeforeSwap`、`onAfterSwap`、`onRollback` 钩子。
+- **彻底缓存与连接清理：** 精准驱逐 CJS 传递依赖子树 `require.cache`（绝不驱逐 `node:*`、`electron`、`node_modules/@y7nt/*`）；重载时通过 `HostRouter.closePluginConnections(1012)` 关闭插件 WebSocket 连接（禁用/卸载发送 `1001`）。
+- **主入口重载原因：** 插件主入口可通过 `ctx.lifecycleReason` 判断当前停用是否为 `"reload"`。例如 **`y7nt-bot-onebot11`** 在 `ctx.lifecycleReason === "reload"` 时向正向/反向 WS 客户端发送 RFC 6455 **`1012 Service Restart`**，而在禁用/关机时保持 **`1001` / `1000`**。
+- **防御式 IPC 注册：** 在主入口注册 `ipcMain.handle(ch, ...)` 前，建议先调用 `ipcMain.removeHandler?.(ch)`，避免极端场景残留旧句柄。
+
+### 9.2 `y7nt://plugins/<id>/` 显式路由与渲染端 HMR 契约
+
+- **安全路由：** `y7nt://plugins/<id>/` 执行 `realpath` 固定防符号链接逃逸、拦截 win32 NTFS ADS `:` 分段、全程附加 `Cache-Control: no-store`，并通过 `?hmr=<epoch>` 绕过 `codeCache`。
+- **隔离世界能力桥：** 宿主向渲染端 `activate(toolkit, { signal })` 注入仅限 `manifest.json` `ipcChannels` 白名单的 `{ invoke, on, ipc }`，不暴露原始 `ipcRenderer`、不暴露 `window.y7nt.plugin(id)` 或无作用域 `window.y7nt.invoke`。
+- **渲染端编写规范：**
+
+```ts
+interface RendererToolkit {
+  invoke<T = unknown>(channel: string, ...args: unknown[]): Promise<T>;
+  on(channel: string, listener: (...args: unknown[]) => void): () => void;
+}
+
+export async function activate(
+  toolkit: RendererToolkit,
+  options?: { signal?: AbortSignal },
+): Promise<void> {
+  const state = await toolkit.invoke("my-hello-plugin:get-state");
+  if (options?.signal?.aborted) return;
+
+  const style = document.createElement("style");
+  style.id = "my-hello-plugin-style";
+  style.setAttribute("data-y7nt-plugin", "my-hello-plugin");
+  style.textContent = "/* 样式内容 */";
+  document.head.appendChild(style);
+  void state;
+}
+
+export function deactivate(): void {
+  document.querySelectorAll('style[data-y7nt-plugin="my-hello-plugin"]').forEach((el) => el.remove());
+}
+```
+
+- **超时与泄漏防护：** 渲染端生命周期执行限时 **`2,000 ms`**；若 `activate()` 抛错或被拒绝，宿主会自动 abort `signal`、退订该记录下全部 `toolkit.on` 监听器并清扫 `data-y7nt-plugin` 样式标签；同 `epoch` 重复回放将被自动忽略。
+
+### 9.3 四码 `待重启` 原因分类
+
+| 原因码 | UI 徽标 | 说明 |
+| --- | --- | --- |
+| `v4_compat` | `待重启 · v4` | 诚实边界：传统 LLQQNT v4 插件不支持热重载，变更需重启 QQ |
+| `preload_changed` | `待重启 · 预加载` | 插件新增或变更了 `entry.preload` 入口，需重启 QQ 重新注册预加载脚本 |
+| `tier2_first_activation` | `待重启 · 内核` | 首次授权 Tier 2 内核权限插件，需重启 QQ 启用底层内核挂钩 |
+| `reload_failed` | `待重启 · 回退` | 热重载异常回退或权限升级拦截（旧版已卸载且新代码未执行），建议重启 QQ 恢复 |
+
+设置面板支持逐卡片「热重载」（v4 卡片禁用并提示 `LLQQNT v4 插件需重启 QQ`）、批量更新三计数 Toast、`renderSettingsPages` 焦点/光标/滚动守卫，以及 **`[立即重启 QQ]`**（`relaunchQQ`）。
+
+### 9.4 开发者 CLI 工作流
+
+```bash
+# 手动热重载单个插件（默认通过 DaemonPipeClient；退出码：0 已热重载 / 2 待重启 / 1 失败）
+y7nt plugin reload my-hello-plugin --profile <dir> --json
+
+# 可选回环 WebSocket 触发（仅接受 Header Authorization: Bearer，拒绝 ?token= 与非回环地址）
+y7nt plugin reload my-hello-plugin --hmr-url ws://127.0.0.1:PORT/path --token <bearer>
+
+# 监听源码/构建产物自动热重载（忽略 node_modules/.git/*.tmp/*.swp/*.bak）
+# 内置 250ms 滚动防抖、120ms 稳态探测（manifest JSON 合法且入口 size > 0）、EBUSY/EACCES 退避重试
+# 单会话累计 50 次 .mjs 重载后提示刷新窗口或重启进程以释放 V8 模块缓存
+y7nt dev --watch ./my-hello-plugin --profile <dir> --debounce-ms 250
+```
+
+## 10. 可运行示例工程
 
 参考 [`examples/`](../examples/README.md) 下的 3 个零依赖 MIT 示例：
 

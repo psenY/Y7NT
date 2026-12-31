@@ -769,6 +769,17 @@ function parseBody(raw: Buffer, contentType: string | undefined): unknown {
   return undefined;
 }
 
+interface ActiveWsEntry {
+  socket: Duplex;
+  conn: WsConnection;
+  owner: string;
+}
+
+interface ActiveSseEntry {
+  close: () => void;
+  owner: string;
+}
+
 export class HostRouter {
   public readonly host: string;
   public readonly token: string;
@@ -782,8 +793,8 @@ export class HostRouter {
   private readonly sseRoutes: SseRouteRecord[] = [];
   private readonly wsRoutes: WsRouteRecord[] = [];
   private readonly staticRoutes: StaticRouteRecord[] = [];
-  private readonly activeSockets = new Set<Duplex>();
-  private readonly activeSseClosers = new Set<() => void>();
+  private readonly activeSockets = new Set<ActiveWsEntry>();
+  private readonly activeSseClosers = new Set<ActiveSseEntry>();
   private server?: Server;
   private boundPort = 0;
   private nextWsId = 1;
@@ -958,7 +969,49 @@ export class HostRouter {
     };
   }
 
+  /**
+   * Closes all active WebSocket and SSE connections owned by `pluginId`.
+   * WebSocket clients receive an RFC 6455 close frame (default: `1012 Service Restart`).
+   */
+  closePluginConnections(
+    pluginId: string,
+    opts: { code?: number; reason?: string } = {},
+  ): number {
+    const code = opts.code ?? 1012;
+    const reason = opts.reason ?? "plugin reload";
+    let closedCount = 0;
+
+    for (const entry of [...this.activeSockets]) {
+      if (entry.owner !== pluginId) continue;
+      this.activeSockets.delete(entry);
+      closedCount++;
+      try {
+        entry.conn.close(code, reason);
+      } catch {
+        try {
+          entry.socket.destroy();
+        } catch {
+          // Ignore teardown error
+        }
+      }
+    }
+
+    for (const entry of [...this.activeSseClosers]) {
+      if (entry.owner !== pluginId) continue;
+      this.activeSseClosers.delete(entry);
+      closedCount++;
+      try {
+        entry.close();
+      } catch {
+        // Ignore teardown error
+      }
+    }
+
+    return closedCount;
+  }
+
   removePluginRoutes(pluginId: string): void {
+    this.closePluginConnections(pluginId, { code: 1012, reason: "plugin unloaded" });
     for (let i = this.httpRoutes.length - 1; i >= 0; i--) {
       if (this.httpRoutes[i]!.owner === pluginId) this.httpRoutes.splice(i, 1);
     }
@@ -1071,10 +1124,11 @@ export class HostRouter {
       const onDisconnect = (): void => {
         close();
       };
+      let sseEntry: ActiveSseEntry;
       const close = (): void => {
         if (closed) return;
         closed = true;
-        this.activeSseClosers.delete(close);
+        this.activeSseClosers.delete(sseEntry);
         req.removeListener("close", onDisconnect);
         req.removeListener("error", onDisconnect);
         res.removeListener("close", onDisconnect);
@@ -1096,7 +1150,8 @@ export class HostRouter {
         closeHandlers.clear();
       };
 
-      this.activeSseClosers.add(close);
+      sseEntry = { close, owner: route.owner };
+      this.activeSseClosers.add(sseEntry);
       req.once("close", onDisconnect);
       req.once("error", onDisconnect);
       res.once("close", onDisconnect);
@@ -1287,11 +1342,6 @@ export class HostRouter {
     ].join("\r\n");
     socket.write(responseHeaders);
 
-    this.activeSockets.add(socket);
-    socket.once("close", () => {
-      this.activeSockets.delete(socket);
-    });
-
     const conn = attachWsConnection(socket, {
       id: `ws-${this.nextWsId++}`,
       path: pathname,
@@ -1300,6 +1350,14 @@ export class HostRouter {
       authenticated,
       maxPayloadBytes: this.maxWsPayloadBytes,
     });
+
+    const wsEntry: ActiveWsEntry = { socket, conn, owner: matched.owner };
+    this.activeSockets.add(wsEntry);
+    const removeEntry = (): void => {
+      this.activeSockets.delete(wsEntry);
+    };
+    socket.once("close", removeEntry);
+    conn.onClose(removeEntry);
 
     Promise.resolve()
       .then(() => matched!.handler(conn))
@@ -1355,18 +1413,18 @@ export class HostRouter {
   }
 
   close(): Promise<void> {
-    for (const closeSse of [...this.activeSseClosers]) {
+    for (const entry of [...this.activeSseClosers]) {
       try {
-        closeSse();
+        entry.close();
       } catch {
         // Ignore
       }
     }
     this.activeSseClosers.clear();
 
-    for (const sock of this.activeSockets) {
+    for (const entry of [...this.activeSockets]) {
       try {
-        sock.destroy();
+        entry.socket.destroy();
       } catch {
         // Ignore
       }

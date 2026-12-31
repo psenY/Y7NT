@@ -529,4 +529,223 @@ describe("w3-ui/features-and-a11y", () => {
     [...wModal.querySelectorAll("button")].find((b) => b.textContent.includes("取消")).click();
     assert.equal(env.calls.some((c) => c.ch === "y7nt:market:install" && c.args[0] === "comm-b"), false);
   });
+
+  it("supports copyRouterToken, removed __y7ntActivatedRenderers, 4-code prReasons, manual reload button, batch 3-counter toast, renderSettingsPages focus guard, and relaunchQQ modal", async () => {
+    const src = serializeSettingsUiSource();
+    assert.equal(src.includes("__y7ntActivatedRenderers"), false, "duplicate __y7ntActivatedRenderers must be removed");
+    assert.equal(src.includes("getRouterToken"), false, "raw getRouterToken must be replaced by copyRouterToken");
+    assert.equal(src.includes("copyRouterToken"), true);
+
+    const env = createDom();
+    const copyCalls = [];
+    let relaunchCalls = 0;
+    let resolveReload;
+    env.sandbox.y7nt.settings.copyRouterToken = async () => {
+      copyCalls.push(1);
+      return { ok: true };
+    };
+    env.sandbox.y7nt.settings.relaunchQQ = async () => {
+      relaunchCalls += 1;
+      return { ok: true };
+    };
+    env.sandbox.y7nt.settings.reloadPlugin = (slug) =>
+      new Promise((resolve) => {
+        resolveReload = { slug, resolve };
+      });
+    env.sandbox.y7nt.settings.togglePlugin = async (slug, en) => {
+      env.calls.push({ ch: "togglePlugin", args: [slug, en] });
+      return { ok: true, slug, enabled: en, restartRequired: false };
+    };
+    env.setState({
+      y7ntVersion: "1.0.0",
+      mode: "gui",
+      securityProfile: "bot",
+      zeroDisk: true,
+      hasRouterToken: true,
+      routerUrl: "http://127.0.0.1:9999",
+      versions: { electron: "40.0.0", chrome: "132.0.0", node: "22.0.0" },
+      settingsPages: [
+        {
+          id: "live-page",
+          pluginId: "vn-ok",
+          title: "实时设置页",
+          order: 1,
+          fields: [{ key: "apiUrl", label: "地址", type: "string" }],
+        },
+      ],
+      plugins: [
+        {
+          slug: "vn-ok",
+          name: "VNext Live",
+          version: "1.2.3",
+          pluginFormat: "vnext",
+          permissionTier: "safe",
+          permissionStatus: "approved",
+          configValues: { apiUrl: "http://a" },
+        },
+        {
+          slug: "vn-preload",
+          name: "VNext Preload",
+          version: "1.0.0",
+          pluginFormat: "vnext",
+          pendingRestart: true,
+          restartReason: "preload_changed",
+        },
+        {
+          slug: "vn-kern",
+          name: "VNext Kernel",
+          version: "1.0.0",
+          pluginFormat: "vnext",
+          pendingRestart: true,
+          restartReason: "tier2_first_activation",
+        },
+        {
+          slug: "vn-fail",
+          name: "VNext Fail",
+          version: "1.0.0",
+          pluginFormat: "vnext",
+          pendingRestart: true,
+          restartReason: "reload_failed",
+        },
+        {
+          slug: "v4-leg",
+          name: "Legacy V4",
+          version: "0.9.0",
+          pluginFormat: "v4",
+          pendingRestart: true,
+          restartReason: "v4_compat",
+        },
+      ],
+    });
+    env.setUpdates({
+      ok: true,
+      updates: [
+        { id: "u-live", name: "U Live", latestVersion: "2.0.0" },
+        { id: "u-pend", name: "U Pend", latestVersion: "2.0.0" },
+        { id: "u-fail", name: "U Fail", latestVersion: "2.0.0" },
+      ],
+    });
+    env.setMarketHandler(async () => ({
+      ok: true,
+      entries: [
+        { id: "u-live", name: "U Live", version: "2.0.0", source: "official" },
+        { id: "u-pend", name: "U Pend", version: "2.0.0", source: "official" },
+        { id: "u-fail", name: "U Fail", version: "2.0.0", source: "official" },
+      ],
+    }));
+    const origInvoke = env.sandbox.y7nt.invoke;
+    env.sandbox.y7nt.invoke = async (ch, ...args) => {
+      if (ch === "y7nt:market:install") {
+        if (args[0] === "u-live") return { ok: true, id: "u-live", version: "2.0.0", restartRequired: false };
+        if (args[0] === "u-pend") return { ok: true, id: "u-pend", version: "2.0.0", restartRequired: true, restartReason: "preload_changed" };
+        return { ok: false, error: "sha256-mismatch" };
+      }
+      return origInvoke(ch, ...args);
+    };
+
+    env.mountDom();
+    env.run();
+    await env.flush();
+
+    // 1. copyRouterToken never reads raw token and shows exact toast
+    env.document.querySelector('[data-slug="y7nt"]').click();
+    const copyBtn = [...env.document.querySelectorAll(".y7nt_config_view button")].find((b) => b.textContent.includes("复制 Token"));
+    copyBtn.click();
+    await env.flush();
+    assert.equal(copyCalls.length, 1);
+    assert.ok(env.document.querySelector(".y7nt-toast-stack").textContent.includes("已复制 Local Router Token"));
+
+    // 2. 4-code prReasons badges + tooltips
+    env.document.querySelector('[data-slug="y7nt-plugins"]').click();
+    await env.flush();
+    const pv = env.document.querySelector(".y7nt_plugins_view");
+    assert.ok(pv.textContent.includes("待重启 · 预加载"));
+    assert.ok(pv.textContent.includes("待重启 · 内核"));
+    assert.ok(pv.textContent.includes("待重启 · 回退"));
+    assert.ok(pv.textContent.includes("待重启 · v4"));
+    const v4ReloadBtn = pv.querySelector('[data-reload-plugin="v4-leg"]');
+    assert.equal(v4ReloadBtn.disabled, true);
+    assert.equal(v4ReloadBtn.getAttribute("title"), "LLQQNT v4 插件需重启 QQ");
+
+    // 3. Per-card manual 热重载 button: idle -> 重载中... -> ok toast
+    const vnReloadBtn = pv.querySelector('[data-reload-plugin="vn-ok"]');
+    assert.equal(vnReloadBtn.textContent, "热重载");
+    vnReloadBtn.click();
+    const busyBtn = pv.querySelector('[data-reload-plugin="vn-ok"]');
+    assert.equal(busyBtn.textContent, "重载中...");
+    assert.equal(busyBtn.disabled, true);
+    resolveReload.resolve({ ok: true, id: "vn-ok", reloaded: true, restartRequired: false, durationMs: 37 });
+    await env.flush();
+    assert.ok(env.document.querySelector(".y7nt-toast-stack").textContent.includes("已热重载 VNext Live v1.2.3（37ms）"));
+
+    // 4. togglePlugin with restartRequired: false MUST NOT add 待重启 badge
+    const vnCard = pv.querySelector('.y7nt-plugin-card[data-slug="vn-ok"]');
+    vnCard.querySelector("setting-switch").click();
+    await env.flush();
+    const vnCardAfter = pv.querySelector('.y7nt-plugin-card[data-slug="vn-ok"]');
+    assert.equal(vnCardAfter.textContent.includes("待重启"), false);
+
+    // 5. renderSettingsPages focus guard preserves focused input node across refresh
+    const pageCard = pv.querySelector('[data-settings-page="live-page"]');
+    pageCard.querySelector(".y7nt-page-head").click();
+    const liveInp = pv.querySelector('[data-settings-page="live-page"] input[data-cfg-key="apiUrl"]');
+    liveInp.focus();
+    env.setState({
+      y7ntVersion: "1.0.0",
+      mode: "gui",
+      securityProfile: "bot",
+      zeroDisk: true,
+      hasRouterToken: true,
+      routerUrl: "http://127.0.0.1:9999",
+      versions: { electron: "40.0.0", chrome: "132.0.0", node: "22.0.0" },
+      settingsPages: [
+        {
+          id: "live-page",
+          pluginId: "vn-ok",
+          title: "实时设置页",
+          order: 1,
+          fields: [{ key: "apiUrl", label: "地址", type: "string" }],
+        },
+      ],
+      plugins: [
+        {
+          slug: "vn-ok",
+          name: "VNext Live",
+          version: "1.2.3",
+          pluginFormat: "vnext",
+          permissionTier: "safe",
+          permissionStatus: "approved",
+          configValues: { apiUrl: "http://changed" },
+        },
+      ],
+    });
+    // Trigger live refreshState() while user input stays focused on the same tab
+    vnCardAfter.querySelector("setting-switch").click();
+    await env.flush();
+    assert.equal(
+      pv.querySelector('[data-settings-page="live-page"] input[data-cfg-key="apiUrl"]'),
+      liveInp,
+      "focused input inside renderSettingsPages must not be replaced",
+    );
+
+    // 6. Batch update 3-counter toast
+    env.document.querySelector('[data-slug="y7nt-market"]').click();
+    await env.flush();
+    const mv = env.document.querySelector(".y7nt_market_view");
+    mv.querySelector('[data-banner="market-updates"] button').click();
+    await env.flush();
+    assert.ok(
+      env.document.querySelector(".y7nt-toast-stack").textContent.includes("更新完成：已热重载 1 项，待重启 1 项，失败 1 项"),
+    );
+
+    // 7. Relaunch button + confirmation modal with --zero-disk note
+    const relaunchTrigger = mv.querySelector('[data-relaunch-qq="1"]');
+    relaunchTrigger.click();
+    const rModal = env.document.querySelector('setting-modal[data-modal="relaunch"]');
+    assert.equal(rModal.getActive(), true);
+    assert.ok(rModal.textContent.includes("--zero-disk"));
+    rModal.querySelector('[data-relaunch-confirm="1"]').click();
+    await env.flush();
+    assert.equal(relaunchCalls, 1);
+  });
 });

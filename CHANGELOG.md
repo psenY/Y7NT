@@ -6,6 +6,52 @@
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-31
+
+Y7NT **插件热重载正式版**：引入 **`HotReloadCoordinator`** 原子协调器、**零预加载（Zero-Preload）Manifest vNext 架构**与 **`y7nt://plugins/<id>/`** 显式路由、**4 码 `待重启` 原因分类与设置面板热重载 UX**、开发者 **`y7nt plugin reload`** 与 **`y7nt dev --watch`** 工作流，并通过全量 **301/301** 测试、**91/91** `Y7NT-Plugins` 测试及 **9/9** 50 周期浸泡泄漏门禁验证。
+
+### Added
+- **`HotReloadCoordinator` 宿主热重载协调器（`@y7nt/core`）：**
+  - 按插件独立互斥锁（`withPluginLock`）、单调递增 `epoch`、`swapping` 屏障（重载期间拦截 `y7nt://plugins/` 请求并返回 `503` + `Retry-After: 1`）与按入口 SHA-256 差异比对。
+  - 支持 `onBeforeSwap` / `onAfterSwap` / `onRollback` 原子回滚钩子；精准驱逐 CJS 传递依赖子树 `require.cache`（跳过 `node:*`、`electron` 与 `node_modules/@y7nt/*`）。
+  - 集成 `HostRouter.closePluginConnections`，重载时发送 RFC 6455 **`1012`**（禁用/卸载发送 **`1001`**）。
+- **零预加载（Zero-Preload）Manifest vNext 架构（`@y7nt/core`, `@y7nt/sdk`）：**
+  - 新增 `manifest.json` **`ipcChannels: { invoke, events }`** 声明规范（拒绝宿主管控前缀），在隔离世界中按插件注入最小作用域能力桥 `{ invoke, on, ipc }`（不暴露无作用域 `window.y7nt.invoke` 或原始 `ipcRenderer`）。
+  - 新增显式 **`y7nt://plugins/<id>/`** 协议路由：`realpath` 固定防逃逸、拦截 win32 NTFS ADS `:` 分段、全程 `Cache-Control: no-store`，并通过 `?hmr=<epoch>` 绕过 `codeCache`。
+  - 渲染端 HMR 契约统一为具名 `activate(toolkit, { signal })` / `deactivate()` + `<style data-y7nt-plugin="<id>">` 自动清扫（**`2,000 ms`** 超时保护；不再在主世界重复加载由协调器托管的 vNext 渲染器）。
+  - 配合官方插件仓库 `Y7NT-Plugins` 迁移，累计移除 5 款 GUI 插件 **`26,857 B`（`26.23 KiB`）** 的 `dist/preload.cjs`。
+- **热重载设置面板 UX 与安全加固（`@y7nt/core`）：**
+  - 引入 **4 码 `待重启` 原因分类**（`prReasons: Map<slug, ReasonCode[]>`）：`v4_compat`（`待重启 · v4`）、`preload_changed`（`待重启 · 预加载`）、`tier2_first_activation`（`待重启 · 内核`）、`reload_failed`（`待重启 · 回退`），各附中文提示说明并诚实界定 LLQQNT v4 插件需重启 QQ。
+  - 新增**逐卡片「热重载」按钮**（v4 卡片禁用并提示原因）、批量更新**三计数汇总 Toast**（`更新完成：已热重载 X 项，待重启 Y 项，失败 Z 项`）、`renderSettingsPages` 焦点/光标/滚动保持守卫，以及 **`[立即重启 QQ]`**（`relaunchQQ`，含 `--zero-disk` 警示与零 Shell 注入启动参数构造）。
+  - 新增 `packages/core/test/hr-50cycle-soak.test.mjs`（**9/9** 泄漏门禁）与扩展 `packages/core/test/cross-repo-vnext-e2e.test.mjs`（零预加载、`ipcChannels`、权限升级拦截、`1012` 关闭码与 **39.1 ms** 6 插件批量热重载）。
+- **开发者 CLI 热重载工作流与守护进程对齐（`@y7nt/cli`, `@y7nt/daemon`）：**
+  - 新增 **`y7nt plugin reload <id> [--profile <dir>] [--hmr-url <ws://127.0.0.1:...>] [--token <bearer>] [--json]`**：默认走 `DaemonPipeClient`，可选回环 WS 仅接受请求头 `Authorization: Bearer`（严禁 `?token=` 与非回环地址）；结构化退出码 `0`（已热重载）/ `2`（待重启）/ `1`（失败）。
+  - 新增 **`y7nt dev --watch <pluginDir> [--profile <dir>] [--debounce-ms 250]`**：忽略 `node_modules`/`.git`/`*.tmp`/`*.swp`/`*.bak`、滚动防抖、构建就绪稳态探测（`manifest.json` 合法、入口 `size > 0`、`mtimeMs+size` 跨 `120 ms` 稳定）、`EBUSY`/`EACCES` 退避重试（`100/250/500 ms`）以及单会话 50 次 `.mjs` 重载提示。
+  - `@y7nt/daemon` 的 `daemon.reloadPlugin` 返回结构化 `{ ok, id, status, reason?, durationMs, error? }`（兼容原有字段）。
+
+### Changed
+- **剪贴板 Token 安全边界：** 将渲染端 `getRouterToken` 替换为宿主主进程剪贴板操作 **`copyRouterToken`**，杜绝明文 Token 进入渲染进程。
+- **预算与体积实测：** `settings-ui` 移除重复 `__y7ntActivatedRenderers` 后实测 **`136,298 B`（`133.10 KiB`）raw / `40,543 B`（`39.59 KiB`）gz**（预算 `<= 140 KiB raw / <= 42 KiB gz`；gz9 `40,419 B` / `39.47 KiB`）；空懒加载 `preload` 实测 **`11,684 B`（`11.41 KiB`）raw / `4,565 B`（`4.46 KiB`）gz**。
+- **严格 `safe` 模式不变：** 维持默认 0 TCP 监听端口、0 `wrapper.node` 加载与无默认绿色「安全」背书徽标策略。
+- **文档与版本矩阵同步：** 更新 `README.md`、`docs/plugin-development.md` 与 `docs/compatibility-matrix.md` 至 `v1.1.0`。
+
+### Fixed
+- 修复 `settings-ui.ts` 卡片操作栏重复渲染 `[data-reload-plugin]`（「热重载」）按钮的问题（现每个卡片精确渲染 1 个按钮）。
+- 修复 `launcher.ts` 中由 `HotReloadCoordinator` 托管的零预加载 vNext 渲染器同时被 `compat.bundlePluginEntries` 在主世界重复加载（`toolkit === undefined`）的问题。
+- 修复 `hot-reload.ts` 权限升级前置拦截时插件状态落为 `"discovered"` 而非 `"pending-reapproval"` / `"pending-approval"` 的问题，并修正 `deactivatePluginAndDeps` 对禁用/卸载误发 `1012` 的问题（改为 `reload` 发 `1012`、其他发 `1001`）。
+- 修复 `hot-reload.ts` Windows `Start-Process -ArgumentList` 含空格/引号参数拆分问题，改用标准 `CommandLineToArgvW` 环境变量引号转义（零 Shell 注入）。
+- 修复 `preload-bundle.ts` 在 `activate()` 抛错/拒绝时未中止 `AbortSignal` 与未清扫 `<style data-y7nt-plugin>` 的泄漏、未在卸载时自动退订 `toolkit.on` 监听器的泄漏，以及同 `epoch` 重复回放问题。
+- 修复 `electron-bridge.ts` 未拦截 win32 NTFS ADS `:` 分段的问题，并将 `plugin-manager.ts` 的 `clearPluginRequireCache` 跳过规则从 `/(?:^|\/)@y7nt\//` 收紧至 `/(?:^|\/)node_modules\/@y7nt\//`。
+- 修复 `compat-loader.ts` 与 `launcher.ts` 省略 falsy `pendingRestart` 与活跃插件 `installed` 字段的问题，现显式输出布尔值 `pendingRestart` 与 `installed: true`。
+- 修复 `settings-ui.ts` 操作回调无条件标为 `pendingRestart` 的问题，统一遵循后端返回的 `requiresRestart` / `restartReason`。
+
+### Verified
+- **Y7NT 工作区测试：** **301/301 通过**（`105` 套件，`0` 失败，`0` 跳过，`9,362.7 ms`）。
+- **官方插件仓库 `Y7NT-Plugins`：** **91/91 通过**（`28` 套件，`0` 失败，`0` 跳过，`937 ms`），`verify:registry` 全部 6 个归档校验通过。
+- **50 周期浸泡泄漏门禁（`hr-50cycle-soak.test.mjs`）：** **9/9 通过**（`.cjs` `heapUsed` `+997.7 KiB` / `17.41 KiB/cycle`，`.mjs` `+1,141.4 KiB` / `20.36 KiB/cycle`，`EventEmitter` / `SettingsRegistry` / `IpcInterceptor` / `ipcMain` / 活跃定时器净增均为 `0`，协议缓存驱逐至 `0`，`LogStore` 封顶 `1,000`）。
+- **6 插件批量热重载（`cross-repo-vnext-e2e.test.mjs`）：** **`39.1 ms`**。
+- **合规与打包校验：** `npm run audit:compliance`、`npm ci --dry-run --ignore-scripts`、`npm run check:pack` 与 `npm run test:examples`（`10/10`）全部通过。
+
 ## [1.0.0] - 2026-12-31
 
 Y7NT 首个面向公众的正式发布版本：补齐一键便携安装脚本与自动发布流水线、`y7nt setup` / `doctor --fix --strict` 新手引导闭环、插件市场解包校验与离线/镜像恢复、宿主 `y7nt:perf` 与原生 `扩展设置页` 渲染、全面无障碍与主题打磨，以及跨仓库 6 款真实官方插件端到端联调。

@@ -38,7 +38,7 @@ import {
 } from "./settings-ui-styles";
 import { compactSettingsUiSource } from "./settings-ui-compact";
 
-export const Y7NT_UI_VERSION = "1.0.0";
+export const Y7NT_UI_VERSION = "1.1.0";
 
 export const SETTING_ELEMENT_TAGS = [
   "setting-section",
@@ -63,7 +63,7 @@ let _cachedSettingsUiSource: string | null = null;
  * Returns a self-contained ES2020 IIFE script safe for execution in the
  * Electron renderer main world. Registers all 12 `setting-*` custom elements,
  * installs `globalThis.__y7ntRendererRegistry` + the leak-free Vue component
- * hook proxy, and mounts the 3-page Y7NT v1.0.0 Settings UI (`Y7NT 信息`,
+ * hook proxy, and mounts the 3-page Y7NT v1.1.0 Settings UI (`Y7NT 信息`,
  * `插件管理`, and `插件商店`) on both `#/setting` and `/setting/settings/*` routes.
  */
 export function serializeSettingsUiSource(): string {
@@ -888,7 +888,7 @@ export function serializeSettingsUiSource(): string {
   }
 
   // -------------------------------------------------------------------------
-  // 3. Y7NT v1.0.0 Settings UI (3-page: Y7NT 信息 + 插件管理 + 插件商店)
+  // 3. Y7NT v1.1.0 Settings UI (3-page: Y7NT 信息 + 插件管理 + 插件商店)
   // -------------------------------------------------------------------------
 
   var PERM_INFO = {
@@ -907,6 +907,13 @@ export function serializeSettingsUiSource(): string {
     "native:read": ["kernel", "内核只读", "读 wrapper.node（高危）"],
     "native:listener": ["kernel", "内核监听", "挂载内核事件（高危）"],
     "native:service": ["kernel", "内核服务", "调用内核/Bot（高危）"],
+  };
+
+  var PR_INFO = {
+    v4_compat: ["待重启 · v4", "LLQQNT v4 插件不支持无损热卸载，重启 QQ 后生效"],
+    preload_changed: ["待重启 · 预加载", "预加载脚本 (preload) 或桥接快照已变更，需重启 QQ 重新注入"],
+    tier2_first_activation: ["待重启 · 内核", "首次启用或变更内核级权限 (Tier 2)，需重启 QQ 完成挂载"],
+    reload_failed: ["待重启 · 回退", "热重载失败（已隔离报错），请查看日志或重启 QQ 恢复"],
   };
 
   function getPermMeta(perm) {
@@ -1337,7 +1344,7 @@ export function serializeSettingsUiSource(): string {
         permissionTier: p.permissionTier || null,
         disabled: Boolean(p.disabled),
         pendingDelete: Boolean(p.pendingDelete),
-        pendingRestart: Boolean(p.pendingRestart || (store.prS && store.prS.has(p.slug))),
+        pendingRestart: Boolean(p.pendingRestart || (store.prReasons && store.prReasons.has(p.slug))),
         incompatible: Boolean(p.incompatible),
         calls: lat ? (lat.calls ?? lat.count ?? 0) : 0,
         avgMs: lat ? (lat.avgMs ?? lat.meanMs) : null,
@@ -1595,12 +1602,13 @@ export function serializeSettingsUiSource(): string {
   function createY7ntController() {
     var listeners = [];
     var approvalHandler = null;
+    var relaunchHandler = null;
     var store = {
       state: null,
       perf: null,
       plugins: [],
       sInst: new Map(),
-      prS: new Set(),
+      prReasons: new Map(),
       restartMsg: "",
       errorMsg: "",
       mEnt: [],
@@ -1621,6 +1629,30 @@ export function serializeSettingsUiSource(): string {
       mErr: "",
       mBus: false,
     };
+
+    function needR(res) { return Boolean(res && (res.requiresRestart || res.restartRequired)); }
+    function addPr(slug, code) {
+      if (!slug) return;
+      var r = code && hasOwn(PR_INFO, code) ? code : "reload_failed";
+      var ls = store.prReasons.get(slug);
+      if (!ls) store.prReasons.set(slug, [r]);
+      else if (ls.indexOf(r) < 0) ls.push(r);
+    }
+    function clrPr(slug) { store.prReasons.delete(slug); }
+    function getPr(slug, p) {
+      var out = [], push = function (c) { if (c && out.indexOf(c) < 0) out.push(c); };
+      var sv = store.prReasons.get(slug);
+      if (sv) for (var i = 0; i < sv.length; i++) push(sv[i]);
+      if (p) {
+        if (isA(p.restartReasons)) for (var j = 0; j < p.restartReasons.length; j++) push(p.restartReasons[j]);
+        if (isStr(p.restartReason) && p.restartReason) push(p.restartReason);
+        if (out.length === 0 && p.pendingRestart && p.pluginFormat === "v4") push("v4_compat");
+      }
+      return out;
+    }
+    function isPendingR(p) {
+      return Boolean(p && (p.pendingDelete || p.pendingRestart || store.prReasons.has(p.slug)));
+    }
 
     function notify() {
       for (var i = 0; i < listeners.length; i++) {
@@ -1721,10 +1753,17 @@ export function serializeSettingsUiSource(): string {
       if (!api || !isFn(api.togglePlugin)) return;
       Promise.resolve(api.togglePlugin(plugin.slug, nextEnabled)).then(function (res) {
         if (res && res.ok) {
-          store.prS.add(plugin.slug);
-          var msg = (nextEnabled ? "已启用 " : "已禁用 ") + (plugin.name || plugin.slug) + "，重启 QQ 后生效";
-          showRestartBanner(msg);
-          showToast("ok", msg);
+          var pn = plugin.name || plugin.slug;
+          if (needR(res)) {
+            addPr(plugin.slug, res.restartReason || (plugin.pluginFormat === "v4" ? "v4_compat" : "reload_failed"));
+            var msg = (nextEnabled ? "已启用 " : "已禁用 ") + pn + "，重启 QQ 后生效";
+            showRestartBanner(msg);
+            showToast("ok", msg);
+          } else {
+            clrPr(plugin.slug);
+            showToast("ok", (nextEnabled ? "已启用 " : "已禁用 ") + pn + "，已实时生效");
+            void refreshState();
+          }
         } else {
           plugin.disabled = prevDisabled;
           notify();
@@ -1734,6 +1773,49 @@ export function serializeSettingsUiSource(): string {
         plugin.disabled = prevDisabled;
         notify();
         showToast("danger", "切换失败: " + (err && err.message ? err.message : String(err)));
+      });
+    }
+
+    function reloadPlugin(plugin) {
+      var slug = isStr(plugin) ? plugin : (plugin && plugin.slug);
+      var name = (plugin && plugin.name) || slug;
+      var ver = (plugin && plugin.version) || "0.0.0";
+      var t0 = Date.now();
+      return invokeBridge("settings", "reloadPlugin", "y7nt:settings:reloadPlugin", slug).then(function (res) {
+        var ms = res && isNum(res.durationMs) ? res.durationMs : Math.max(0, Date.now() - t0);
+        if (res && res.ok) {
+          if (needR(res)) {
+            addPr(slug, res.restartReason || "preload_changed");
+            var wm = name + " 需重启 QQ 后生效";
+            showRestartBanner(wm);
+            showToast("warn", wm, { durationMs: 4500 });
+          } else {
+            clrPr(slug);
+            showToast("ok", "已热重载 " + name + " v" + ver + "（" + ms + "ms）", { durationMs: 3000 });
+          }
+          void refreshState();
+        } else {
+          addPr(slug, (res && res.restartReason) || "reload_failed");
+          showToast("danger", "热重载失败 " + name + ": " + ((res && res.error) || "未知错误"), { durationMs: 6000 });
+          notify();
+        }
+        return res;
+      }).catch(function (err) {
+        addPr(slug, "reload_failed");
+        showToast("danger", "热重载失败 " + name + ": " + (err && err.message ? err.message : String(err)), { durationMs: 6000 });
+        notify();
+        return { ok: false, error: err && err.message ? err.message : String(err) };
+      });
+    }
+
+    function openRelaunchModal() { if (relaunchHandler) relaunchHandler(); }
+    function relaunchQQ() {
+      return invokeBridge("settings", "relaunchQQ", "y7nt:settings:relaunchQQ").then(function (res) {
+        if (res && res.ok === false) showToast("danger", "重启失败: " + (res.error || "未知错误"), { durationMs: 6000 });
+        return res;
+      }).catch(function (err) {
+        fail("重启失败", err);
+        return { ok: false };
       });
     }
 
@@ -1751,15 +1833,19 @@ export function serializeSettingsUiSource(): string {
       if (!bridge || !bridge.settings || !isFn(bridge.settings.installPlugin)) return;
       Promise.resolve(bridge.settings.installPlugin(filePath)).then(function (res) {
         if (res && res.ok) {
+          var nr = needR(res);
           if (res.slug) {
-            store.prS.add(res.slug);
+            if (nr) addPr(res.slug, res.restartReason || (res.format === "v4" ? "v4_compat" : "preload_changed"));
+            else clrPr(res.slug);
             store.sInst.set(res.slug, {
               version: res.version || "0.0.0",
               needsApproval: Boolean(res.requiresApproval),
+              pendingRestart: nr,
             });
           }
-          var msg = "已安装 " + (res.name || res.slug) + "，重启 QQ 后生效";
-          showRestartBanner(msg);
+          var iname = res.name || res.slug;
+          var msg = nr ? ("已安装 " + iname + "，重启 QQ 后生效") : ("已安装 " + iname + (res.version ? " v" + res.version : "") + " 并立即生效");
+          if (nr) showRestartBanner(msg);
           showToast("ok", msg);
           void refreshState().then(function () {
             maybePromptApprovalAfterInstall(res);
@@ -1798,11 +1884,14 @@ export function serializeSettingsUiSource(): string {
     function grantPermissions(id, permissions, version) {
       return invokeBridge("settings", "grantPermissions", "y7nt:settings:grantPermissions", id, permissions, version).then(function (res) {
         if (res && res.ok) {
-          store.prS.add(id);
+          var nr = needR(res);
+          if (nr) addPr(id, res.restartReason || "tier2_first_activation");
+          else clrPr(id);
           var prevSess = store.sInst.get(id);
           store.sInst.set(id, {
             version: version || (prevSess && prevSess.version) || "0.0.0",
             needsApproval: false,
+            pendingRestart: nr,
           });
           var idx = findPluginIndex(id);
           if (idx >= 0) {
@@ -1810,14 +1899,14 @@ export function serializeSettingsUiSource(): string {
               permissionStatus: "approved",
               missingPermissions: [],
               addedPermissions: [],
-              pendingRestart: true,
+              pendingRestart: nr,
             });
           }
-          if (res.requiresRestart) {
+          if (nr) {
             showRestartBanner("已授权 " + id + "，重启 QQ 后生效");
             showToast("ok", "已授权 " + id + "，重启 QQ 后生效");
           } else {
-            showToast("ok", "已授权 " + id);
+            showToast("ok", "已授权 " + id + " 并立即生效");
           }
           notify();
           void refreshState();
@@ -1834,7 +1923,9 @@ export function serializeSettingsUiSource(): string {
     function revokePermissions(id, permissions) {
       return invokeBridge("settings", "revokePermissions", "y7nt:settings:revokePermissions", id, permissions).then(function (res) {
         if (res && res.ok) {
-          store.prS.add(id);
+          var nr = needR(res);
+          if (nr) addPr(id, res.restartReason || "tier2_first_activation");
+          else clrPr(id);
           store.sInst.delete(id);
           var idx = findPluginIndex(id);
           if (idx >= 0) {
@@ -1842,14 +1933,14 @@ export function serializeSettingsUiSource(): string {
             var hasReq = isA(cur.requestedPermissions) && cur.requestedPermissions.length > 0;
             store.plugins[idx] = Object.assign({}, cur, {
               permissionStatus: hasReq ? "pending-approval" : cur.permissionStatus,
-              pendingRestart: true,
+              pendingRestart: nr,
             });
           }
-          if (res.requiresRestart) {
+          if (nr) {
             showRestartBanner("已撤销 " + id + " 权限，重启 QQ 后生效");
             showToast("info", "已撤销 " + id + " 权限，重启 QQ 后生效");
           } else {
-            showToast("info", "已撤销 " + id + " 权限");
+            showToast("info", "已撤销 " + id + " 权限并立即生效");
           }
           notify();
           void refreshState();
@@ -1867,10 +1958,15 @@ export function serializeSettingsUiSource(): string {
       return invokeBridge("settings", "disableConflicts", "y7nt:settings:disableConflicts", vnextId).then(function (res) {
         if (res && res.ok) {
           var ds = isA(res.disabled) ? res.disabled : [];
-          for (var i = 0; i < ds.length; i++) store.prS.add(ds[i]);
+          var nr = needR(res);
+          if (nr) for (var i = 0; i < ds.length; i++) addPr(ds[i], res.restartReason || "v4_compat");
           if (!(opts && opts.silentToast)) {
-            showRestartBanner("已停用与 " + vnextId + " 冲突的旧插件，重启 QQ 后生效");
-            showToast("ok", "已停用冲突旧插件，重启 QQ 后生效");
+            if (nr) {
+              showRestartBanner("已停用与 " + vnextId + " 冲突的旧插件，重启 QQ 后生效");
+              showToast("ok", "已停用冲突旧插件，重启 QQ 后生效");
+            } else {
+              showToast("ok", "已停用冲突旧插件");
+            }
             void refreshState();
           }
         } else if (!(opts && opts.silentToast)) {
@@ -2015,37 +2111,44 @@ export function serializeSettingsUiSource(): string {
           var entryTier = entry && (entry.tier === "elevated" || entry.tier === "kernel") ? entry.tier : undefined;
           var reqPerms = res.requiredPermissions || (entry && entry.permissions) || [];
           var needsApproval = Boolean(res.requiresApproval || (entryTier && reqPerms.length > 0));
-          store.prS.add(installedId);
+          var nr = needR(res);
+          if (nr) addPr(installedId, res.restartReason || ((entry && entry.source === "community-v4") ? "v4_compat" : "preload_changed"));
+          else clrPr(installedId);
           store.sInst.set(installedId, {
             version: installedVer,
             needsApproval: needsApproval,
+            pendingRestart: nr,
             tier: res.permissionTier || entryTier || "elevated",
             permissions: reqPerms,
             added: res.addedPermissions || [],
           });
           var idx = findPluginIndex(installedId);
-          var syncedRecord = Object.assign({}, idx >= 0 ? store.plugins[idx] : {}, {
+          var wasInstalled = idx >= 0;
+          var syncedRecord = Object.assign({}, wasInstalled ? store.plugins[idx] : {}, {
             slug: installedId,
-            name: (entry && entry.name) || (idx >= 0 ? store.plugins[idx].name : installedId),
+            name: (entry && entry.name) || (wasInstalled ? store.plugins[idx].name : installedId),
             version: installedVer,
-            pluginFormat: (idx >= 0 && store.plugins[idx].pluginFormat) || ((entry && (entry.source || "official") === "official") ? "vnext" : "v4"),
-            permissionTier: res.permissionTier || entryTier || (idx >= 0 ? store.plugins[idx].permissionTier : "safe"),
+            pluginFormat: (wasInstalled && store.plugins[idx].pluginFormat) || ((entry && (entry.source || "official") === "official") ? "vnext" : "v4"),
+            permissionTier: res.permissionTier || entryTier || (wasInstalled ? store.plugins[idx].permissionTier : "safe"),
             permissionStatus: needsApproval ? "pending-approval" : "approved",
             requestedPermissions: reqPerms,
             missingPermissions: needsApproval ? reqPerms : [],
             addedPermissions: res.addedPermissions || [],
-            pendingRestart: true,
+            pendingRestart: nr,
           });
-          if (idx >= 0) store.plugins[idx] = syncedRecord;
+          if (wasInstalled) store.plugins[idx] = syncedRecord;
           else store.plugins.push(syncedRecord);
           if (isA(store.mUpd) && store.mUpd.length > 0) {
             store.mUpd = store.mUpd.filter(function (u) {
               return !u || u.id !== installedId || compareSemver(u.latestVersion, installedVer) > 0;
             });
           }
-          var msg = "已从商店安装 " + ((entry && entry.name) || installedId) + "，重启 QQ 后生效";
-          showRestartBanner(msg);
-          if (!silent) showToast("ok", msg);
+          var mName = (entry && entry.name) || installedId;
+          var msg = nr
+            ? ("已从商店安装 " + mName + "，重启 QQ 后生效")
+            : (wasInstalled ? ("已更新 " + mName + " 至 v" + installedVer + " 并热重载") : ("已安装 " + mName + " v" + installedVer + " 并立即生效"));
+          if (nr) showRestartBanner(msg);
+          if (!silent) showToast("ok", msg, { durationMs: 3500 });
           notify();
           void refreshState().then(function () {
             if (!silent) {
@@ -2084,13 +2187,20 @@ export function serializeSettingsUiSource(): string {
       };
       callDelete().then(function (res) {
         if (res && res.ok) {
-          store.prS.add(slug);
+          var nr = needR(res);
           store.sInst.delete(slug);
           var idx = findPluginIndex(slug);
-          if (idx >= 0) store.plugins[idx].pendingDelete = true;
-          var msg = "已标记删除 " + slug + "，重启 QQ 后生效";
-          showRestartBanner(msg);
-          showToast("warn", msg);
+          if (nr) {
+            addPr(slug, res.restartReason || "v4_compat");
+            if (idx >= 0) store.plugins[idx].pendingDelete = true;
+            var msg = "已标记删除 " + slug + "，重启 QQ 后生效";
+            showRestartBanner(msg);
+            showToast("warn", msg);
+          } else {
+            clrPr(slug);
+            if (idx >= 0) store.plugins.splice(idx, 1);
+            showToast("ok", "已删除 " + slug + " 并立即生效");
+          }
           void refreshState();
         } else {
           showToast("danger", "删除失败: " + ((res && res.error) || "未知错误"));
@@ -2102,22 +2212,17 @@ export function serializeSettingsUiSource(): string {
 
     function copyRouterToken(labelEl) {
       var api = __root.y7nt && __root.y7nt.settings;
-      if (!api || !isFn(api.getRouterToken)) return;
-      Promise.resolve(api.getRouterToken()).then(function (token) {
-        if (!token) {
-          showToast("danger", "Router 尚未就绪或无可用 Token");
-          return;
-        }
-        copyTextToClipboard(String(token)).then(function (ok) {
-          showToast(ok ? "ok" : "danger", ok ? "Bearer Token 已复制到剪贴板" : "复制失败，请检查剪贴板权限");
-          if (labelEl) {
-            labelEl.textContent = ok ? "已复制" : "复制失败";
-            if (typeof setTimeout === "function") {
-              setTimeout(function () { labelEl.textContent = "复制 Token"; }, 1800);
-            }
+      if (!api || !isFn(api.copyRouterToken)) return;
+      Promise.resolve(api.copyRouterToken()).then(function (res) {
+        var ok = Boolean(res && res.ok);
+        showToast(ok ? "ok" : "danger", ok ? "已复制 Local Router Token" : ("复制失败: " + ((res && res.error) || "Router 未就绪")));
+        if (labelEl) {
+          labelEl.textContent = ok ? "已复制" : "复制失败";
+          if (typeof setTimeout === "function") {
+            setTimeout(function () { labelEl.textContent = "复制 Token"; }, 1800);
           }
-        });
-      });
+        }
+      }).catch(function (err) { fail("复制失败", err); });
     }
 
     function openPath(kind) {
@@ -2155,6 +2260,10 @@ export function serializeSettingsUiSource(): string {
       refreshState: refreshState,
       applyConfigPatch: applyConfigPatch,
       togglePlugin: togglePlugin,
+      reloadPlugin: reloadPlugin,
+      relaunchQQ: relaunchQQ,
+      getPr: getPr,
+      isPendingR: isPendingR,
       installFromFile: installFromFile,
       deletePlugin: deletePlugin,
       grantPermissions: grantPermissions,
@@ -2170,6 +2279,8 @@ export function serializeSettingsUiSource(): string {
       installFromMarket: installFromMarket,
       setApprovalHandler: function (fn) { approvalHandler = fn; },
       openApprovalModal: openApprovalModal,
+      setRelaunchHandler: function (fn) { relaunchHandler = fn; },
+      openRelaunchModal: openRelaunchModal,
       copyRouterToken: copyRouterToken,
       copyDiagnostics: copyDiagnostics,
       showNotice: showNotice,
@@ -2177,6 +2288,16 @@ export function serializeSettingsUiSource(): string {
       openPath: openPath,
       syncBanners: syncBanners,
     };
+  }
+
+  function makeRestartBanner(ctrl) {
+    var b = makeBanner("", WARNING_SVG);
+    sa(b.bar, "data-banner", "restart");
+    var rb = makeBtn(BT + "sm y7nt-btn-warn", REFRESH_SVG, "立即重启 QQ");
+    sa(rb.btn, "data-relaunch-qq", "1");
+    on(rb.btn, "click", function () { ctrl.openRelaunchModal(); });
+    ap(b.bar, rb.btn);
+    return b;
   }
 
   function makePolicyRow(policyList, ctrl, title, desc, key, buildPatch, restartHint, defaultVal) {
@@ -2219,7 +2340,7 @@ export function serializeSettingsUiSource(): string {
     ap(root, hero);
 
     // 2. Persistent restart banner (transient messages use floating Toast)
-    var restartBanner = makeBanner("", WARNING_SVG);
+    var restartBanner = makeRestartBanner(ctrl);
     ap(root, restartBanner.bar);
 
     // 3. Telemetry Ledger (2-column hairline grid)
@@ -2654,12 +2775,17 @@ export function serializeSettingsUiSource(): string {
     ap(statPendingBtn, statPendingNum);
     ap(statStrip, statPendingBtn);
     var statPending = { wrap: statPendingBtn, num: statPendingNum };
+    var statRelaunchBtn = makeBtn(BT + "sm y7nt-btn-warn", REFRESH_SVG, "立即重启 QQ");
+    sa(statRelaunchBtn.btn, "data-relaunch-qq", "summary");
+    sd(statRelaunchBtn.btn, "none");
+    on(statRelaunchBtn.btn, "click", function () { ctrl.openRelaunchModal(); });
+    ap(statStrip, statRelaunchBtn.btn);
     ap(headerMain, statStrip);
     on(statPendingBtn, "click", function () {
       var names = [];
       for (var pi = 0; pi < ctrl.store.plugins.length; pi++) {
         var pl = ctrl.store.plugins[pi];
-        if (pl && (pl.pendingDelete || pl.pendingRestart || ctrl.store.prS.has(pl.slug))) {
+        if (ctrl.isPendingR(pl)) {
           names.push(pl.name || pl.slug);
         }
       }
@@ -2688,7 +2814,7 @@ export function serializeSettingsUiSource(): string {
     ap(root, header);
 
     // 2. Persistent banners (transient messages use floating Toast)
-    var restartBanner = makeBanner("", WARNING_SVG);
+    var restartBanner = makeRestartBanner(ctrl);
     var conflictBanner = el("div", "y7nt-banner");
     sa(conflictBanner, "data-banner", "conflicts");
     var conflictMain = el("div", "y7nt-banner-main");
@@ -2725,6 +2851,8 @@ export function serializeSettingsUiSource(): string {
 
     var expandedConfigs = new Set();
     var expandedPages = new Set();
+    var reloadingIds = new Set();
+    var lastPagesSig = "";
 
     // 3. Search & Segmented Filter Toolbar
     var toolbar = el("div", "y7nt-toolbar");
@@ -2930,7 +3058,7 @@ export function serializeSettingsUiSource(): string {
         pending: 0,
       };
       var pendingSet = new Set();
-      ctrl.store.prS.forEach(function (slug) {
+      ctrl.store.prReasons.forEach(function (_r, slug) {
         pendingSet.add(slug);
       });
       for (var i = 0; i < plugins.length; i++) {
@@ -2950,7 +3078,7 @@ export function serializeSettingsUiSource(): string {
     }
 
     function matchesPlugin(p, key, q) {
-      if (key === "pending" && !(p.pendingDelete || p.pendingRestart || ctrl.store.prS.has(p.slug))) return false;
+      if (key === "pending" && !ctrl.isPendingR(p)) return false;
       if (key === "enabled" && (p.disabled || p.pendingDelete || isNeedsApproval(p))) return false;
       if (key === "disabled" && (!p.disabled || p.pendingDelete)) return false;
       if (key === "theme" && !isThemePlugin(p)) return false;
@@ -2978,8 +3106,11 @@ export function serializeSettingsUiSource(): string {
 
     function computeListSignature(plugins, latMap, q) {
       var parts = [filterMode, q];
-      ctrl.store.prS.forEach(function (slug) {
-        parts.push("pr:" + slug);
+      ctrl.store.prReasons.forEach(function (rs, slug) {
+        parts.push("pr:" + slug + ":" + rs.join(","));
+      });
+      reloadingIds.forEach(function (slug) {
+        parts.push("rl:" + slug);
       });
       for (var i = 0; i < plugins.length; i++) {
         var p = plugins[i];
@@ -3015,6 +3146,7 @@ export function serializeSettingsUiSource(): string {
       statPendingApproval.wrap.style.display = counts.pendingApproval > 0 ? "" : "none";
       statPending.num.textContent = String(counts.pending);
       statPending.wrap.classList.toggle("y7nt-stat-warn", counts.pending > 0);
+      sd(statRelaunchBtn.btn, counts.pending > 0 ? "inline-flex" : "none");
 
       for (var fi = 0; fi < filterDefs.length; fi++) {
         var fk = filterDefs[fi][0];
@@ -3134,8 +3266,20 @@ export function serializeSettingsUiSource(): string {
           } else if (!needsApproval) {
             ap(head, el("span", BG + "ok", "已启用"));
           }
-          if (!p.pendingDelete && (p.pendingRestart || ctrl.store.prS.has(p.slug))) {
-            ap(head, el("span", BG + "warn", "待重启"));
+          var prCodes = ctrl.getPr(p.slug, p);
+          if (!p.pendingDelete && (p.pendingRestart || prCodes.length > 0)) {
+            if (prCodes.length === 0) {
+              var fbPr = el("span", BG + "warn", "待重启");
+              sa(fbPr, "title", "变更将在重启 QQ 后生效");
+              ap(head, fbPr);
+            } else {
+              for (var pri = 0; pri < prCodes.length; pri++) {
+                var pMeta = PR_INFO[prCodes[pri]] || ["待重启", "变更将在重启 QQ 后生效"];
+                var prEl = el("span", BG + "warn", pMeta[0]);
+                sa(prEl, "title", pMeta[1]);
+                ap(head, prEl);
+              }
+            }
           }
           if (isA(p.replaces) && p.replaces.length > 0) {
             ap(head, el("span", BG + "brand", "替代: " + p.replaces.join(",")));
@@ -3216,6 +3360,29 @@ export function serializeSettingsUiSource(): string {
             });
             ap(actions, approveBtn.btn);
           }
+          if (!p.virtual && !p.pendingDelete && !p.disabled && !needsApproval && (p.pluginFormat === "vnext" || p.pluginFormat === "v4")) {
+            var isV4 = p.pluginFormat === "v4";
+            var isRl = reloadingIds.has(p.slug);
+            var rlBtn = makeBtn(BT + "sm", REFRESH_SVG, isRl ? "重载中..." : "热重载");
+            sa(rlBtn.btn, "data-reload-plugin", p.slug);
+            if (isV4) {
+              rlBtn.btn.disabled = true;
+              sa(rlBtn.btn, "title", "LLQQNT v4 插件需重启 QQ");
+            } else if (isRl) {
+              rlBtn.btn.disabled = true;
+            } else {
+              on(rlBtn.btn, "click", function () {
+                if (reloadingIds.has(p.slug)) return;
+                reloadingIds.add(p.slug);
+                renderList(true);
+                void ctrl.reloadPlugin(p).then(function () {
+                  reloadingIds.delete(p.slug);
+                  renderList(true);
+                });
+              });
+            }
+            ap(actions, rlBtn.btn);
+          }
           if (hasCfg) {
             var cfgToggle = makeBtn(BT + "sm", "", expandedConfigs.has(p.slug) ? "收起配置" : "配置");
             on(cfgToggle.btn, "click", function () {
@@ -3268,20 +3435,40 @@ export function serializeSettingsUiSource(): string {
       }
     }
 
-    function renderSettingsPages() {
+    function renderSettingsPages(force) {
       var st = ctrl.store.state;
       var pages = st && isA(st.settingsPages) ? st.settingsPages : [];
+      var byId = {};
+      for (var ip = 0; ip < ctrl.store.plugins.length; ip++) {
+        var pl = ctrl.store.plugins[ip];
+        if (pl && pl.slug) byId[pl.slug] = pl;
+      }
+      var pSigParts = [];
+      for (var si = 0; si < pages.length; si++) {
+        var spg = pages[si];
+        if (!spg || !spg.id) continue;
+        var spid = spg.pluginId || spg.id;
+        var spl = byId[spid];
+        pSigParts.push(spg.id + "|" + spid + "|" + (expandedPages.has(spg.id) ? 1 : 0) + "|" + (spl && spl.configValues ? JSON.stringify(spl.configValues) : ""));
+      }
+      var pSig = pSigParts.join("\\x1f");
+      if (!force && pSig === lastPagesSig) return;
+      var actEl = typeof document !== "undefined" ? document.activeElement : null;
+      if (!force && actEl && isFn(actEl.getAttribute) && actEl.getAttribute("data-cfg-key")) {
+        var apNode = actEl.parentNode;
+        while (apNode && apNode !== pagesList) {
+          if (isFn(apNode.getAttribute) && apNode.getAttribute("data-settings-page")) return;
+          apNode = apNode.parentNode;
+        }
+      }
+      var savedScroll = mountedTabs.settingView && isNum(mountedTabs.settingView.scrollTop) ? mountedTabs.settingView.scrollTop : 0;
+      lastPagesSig = pSig;
       pagesList.textContent = "";
       if (pages.length === 0) {
         sd(pagesSec, "none");
         return;
       }
       sd(pagesSec, "flex");
-      var byId = {};
-      for (var ip = 0; ip < ctrl.store.plugins.length; ip++) {
-        var pl = ctrl.store.plugins[ip];
-        if (pl && pl.slug) byId[pl.slug] = pl;
-      }
       for (var i = 0; i < pages.length; i++) {
         (function (pg) {
           if (!pg || !pg.id) return;
@@ -3309,7 +3496,7 @@ export function serializeSettingsUiSource(): string {
           on(headBtn, "click", function () {
             if (expandedPages.has(pg.id)) expandedPages.delete(pg.id);
             else expandedPages.add(pg.id);
-            renderSettingsPages();
+            renderSettingsPages(true);
           });
           ap(card, headBtn);
           if (isOpen) {
@@ -3336,6 +3523,7 @@ export function serializeSettingsUiSource(): string {
           ap(pagesList, card);
         })(pages[i]);
       }
+      if (mountedTabs.settingView && isNum(mountedTabs.settingView.scrollTop)) mountedTabs.settingView.scrollTop = savedScroll;
     }
 
     function sync() {
@@ -3368,6 +3556,30 @@ export function serializeSettingsUiSource(): string {
     ap(view, root);
     if (!ctrl.store.mLd) void ctrl.loadMarketSettings();
     sync();
+  }
+
+  function createRelaunchModal(hostRoot, ctrl) {
+    var mo = makeModal("重启 QQ", "relaunch");
+    var zdWarn = el("div", "y7nt-modal-target", "检测到 --zero-disk 实验模式，重启后临时态将丢失。");
+    sd(zdWarn, "none");
+    var acts = el("div", "y7nt-modal-actions");
+    var cBtn = makeBtn("y7nt-btn", "", "取消");
+    var okBtn = makeBtn(BT + "warn", REFRESH_SVG, "立即重启 QQ");
+    sa(okBtn.btn, "data-relaunch-confirm", "1");
+    ap(acts, cBtn.btn, okBtn.btn);
+    ap(mo.body, el("div", "", "确认立即重启 QQ 以使待重启变更生效？"), zdWarn, acts);
+    ap(hostRoot, mo.modal);
+    var close = function () { tog(mo.modal, false); };
+    on(mo.modal, "click", function (ev) { if (ev && ev.target === mo.modal) close(); });
+    on(cBtn.btn, "click", close);
+    on(okBtn.btn, "click", function () { close(); void ctrl.relaunchQQ(); });
+    ctrl.setRelaunchHandler(function () {
+      var st = ctrl.store.state;
+      var zd = Boolean(st && (st.zeroDisk || st.launchMode === "zero-disk" || (st.config && st.config.zeroDisk)));
+      sd(zdWarn, zd ? "block" : "none");
+      syncThemeTokens(mo.modal);
+      tog(mo.modal, true);
+    });
   }
 
   function createPermissionModal(hostRoot, ctrl) {
@@ -3497,14 +3709,16 @@ export function serializeSettingsUiSource(): string {
       batchUpdBtn.btn.disabled = true;
       var queue = pendingUpdEntries.slice();
       var total = queue.length;
-      var okCnt = 0;
+      var reloadedCnt = 0;
+      var pendingCnt = 0;
       var failCnt = 0;
       var runNext = function (idx) {
         if (idx >= total) {
           batchUpdating = false;
           batchUpdBtn.btn.disabled = false;
           batchUpdBtn.label.textContent = "全部更新 (" + total + ")";
-          ctrl.showToast(failCnt > 0 ? "warn" : "ok", "更新完成：成功 " + okCnt + " 项" + (failCnt > 0 ? "，失败 " + failCnt + " 项" : ""));
+          var bTone = (failCnt > 0 || pendingCnt > 0) ? "warn" : "ok";
+          ctrl.showToast(bTone, "更新完成：已热重载 " + reloadedCnt + " 项，待重启 " + pendingCnt + " 项，失败 " + failCnt + " 项", { durationMs: 5000 });
           void ctrl.refreshState();
           void ctrl.checkMarketUpdates(false);
           render();
@@ -3512,8 +3726,10 @@ export function serializeSettingsUiSource(): string {
         }
         batchUpdBtn.label.textContent = "更新中 (" + (idx + 1) + "/" + total + ")...";
         void ctrl.installFromMarket(queue[idx], { silentToast: true }).then(function (res) {
-          if (res && res.ok) okCnt += 1;
-          else failCnt += 1;
+          if (res && res.ok) {
+            if (res.restartRequired || res.requiresRestart) pendingCnt += 1;
+            else reloadedCnt += 1;
+          } else failCnt += 1;
           runNext(idx + 1);
         });
       };
@@ -3527,7 +3743,7 @@ export function serializeSettingsUiSource(): string {
       void ctrl.switchMirrorAndRetry();
     });
     ap(offlineBanner.bar, switchRetryBtn.btn);
-    var restartBanner = makeBanner("", WARNING_SVG);
+    var restartBanner = makeRestartBanner(ctrl);
     ap(root, updateBanner.bar, offlineBanner.bar, restartBanner.bar);
 
     var settingsCard = el("div", "y7nt-card y7nt-market-settings");
@@ -3813,10 +4029,12 @@ export function serializeSettingsUiSource(): string {
             ? Boolean(sessPl.needsApproval)
             : Boolean(installedPl && (installedPl.permissionStatus === "pending-approval" || installedPl.permissionStatus === "pending-reapproval"));
           var isPendingDelete = Boolean(installedPl && installedPl.pendingDelete);
+          var prCodes = ctrl.getPr(e.id, installedPl);
           var isPendingRestart = Boolean(
             isInstalled && !isPendingDelete && !needsApproval && (
               Boolean(installedPl && installedPl.pendingRestart) ||
-              (!hasNewerVer && (Boolean(sessPl) || Boolean(ctrl.store.prS && ctrl.store.prS.has(e.id))))
+              prCodes.length > 0 ||
+              (!hasNewerVer && Boolean(sessPl && sessPl.pendingRestart))
             )
           );
           if (upd) {
@@ -3865,10 +4083,11 @@ export function serializeSettingsUiSource(): string {
               });
             });
           } else if (isPendingRestart) {
+            var prTip = prCodes.length > 0 && PR_INFO[prCodes[0]] ? PR_INFO[prCodes[0]][1] : "已安装，重启 QQ 后生效";
             instBtn = makeBtn(BT + "sm y7nt-btn-warn-outline", "", "待重启");
             instBtn.btn.disabled = true;
             sa(instBtn.btn, "data-market-state", "pending-restart");
-            sa(instBtn.btn, "title", "已安装，重启 QQ 后生效");
+            sa(instBtn.btn, "title", prTip);
           } else if (hasNewerVer) {
             var nextVer = (upd && upd.latestVersion) || e.version || "";
             instBtn = makeBtn(BT + "sm y7nt-btn-primary", "", "更新" + (nextVer ? " v" + nextVer : ""));
@@ -4144,6 +4363,7 @@ export function serializeSettingsUiSource(): string {
     // 1. Create shared state controller & mount the 3 dedicated Y7NT tabs
     var controller = createY7ntController();
     createPermissionModal(mainContent, controller);
+    createRelaunchModal(mainContent, controller);
     var y7ntInfoView = document.createElement("div");
     cla(y7ntInfoView,"tab-view", "y7nt_config_view");
     createNavItem("y7nt", "Y7NT 信息", Y7NT_LOGO_SVG, "", y7ntInfoView);
@@ -4233,17 +4453,6 @@ export function serializeSettingsUiSource(): string {
       if (entry.module) {
         if (isFn(entry.module.onVueComponentMount)) vueMountListeners.add(entry.module.onVueComponentMount);
         if (isFn(entry.module.onVueComponentUnmount)) vueUnmountListeners.add(entry.module.onVueComponentUnmount);
-        var actSet = __root.__y7ntActivatedRenderers || (__root.__y7ntActivatedRenderers = new Set());
-        if (!actSet.has(entry.slug)) {
-          var actT = isFn(entry.module.activate) ? entry.module : (entry.module.default && isFn(entry.module.default.activate) ? entry.module.default : null);
-          if (actT) {
-            actSet.add(entry.slug);
-            try {
-              var ar = actT.activate();
-              if (ar && isFn(ar.then)) ar.catch(function (ae) { console.error("[Y7NT]", entry.slug, ae); });
-            } catch (ae) { console.error("[Y7NT]", entry.slug, ae); }
-          }
-        }
       }
       maybeInstallVueProxyHook();
       // Immediate late-invocation when plugin module finishes importing after DOM mount

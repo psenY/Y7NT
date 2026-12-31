@@ -1239,7 +1239,7 @@ describe("@y7nt/plugin-market", () => {
   it("exports valid Manifest vNext and activates cleanly using profile root without forbidden APIs", () => {
     assert.equal(manifest.manifestVersion, 2);
     assert.equal(manifest.id, "y7nt.plugin-market");
-    assert.equal(manifest.version, "1.0.0");
+    assert.equal(manifest.version, "1.1.0");
     assert.ok(manifest.services?.provides?.includes("y7nt.market"));
 
     const profileDir = makeTempProfile();
@@ -1706,6 +1706,162 @@ describe("@y7nt/plugin-market", () => {
       // Top-level usedMirror reflects the actual successful mirror (community's "ghfast"), NOT failed official's "direct"
       assert.equal(dual.usedMirror, "ghfast");
       assert.equal(dual.fallbackUsed, true);
+    } finally {
+      rmSync(profileDir, { recursive: true, force: true });
+    }
+  });
+
+  it("invokes onRollback right after backup restore, never masks errors, and skips when swap never happened", async () => {
+    const profileDir = makeTempProfile();
+    try {
+      const targetEntryV1 = {
+        source: "official",
+        id: "sample.alpha",
+        name: "Sample Alpha",
+        version: "1.0.0",
+        zipUrl: `${baseUrl}/zips/sample-alpha-1.0.0.zip`,
+        sha256: goodZipSha,
+      };
+      const targetEntryV2 = {
+        source: "official",
+        id: "sample.alpha",
+        name: "Sample Alpha",
+        version: "1.1.0",
+        zipUrl: `${baseUrl}/zips/sample-alpha-1.1.0.zip`,
+        sha256: upgradedZipSha,
+      };
+
+      // 1) Fresh install failure after swap has no backupDir -> onRollback must NOT run.
+      let freshRollbackCalls = 0;
+      await assert.rejects(
+        () =>
+          installPluginPackage({
+            profileDir,
+            entry: targetEntryV1,
+            onAfterSwap: () => {
+              throw new Error("fresh post-swap failure");
+            },
+            onRollback: () => {
+              freshRollbackCalls += 1;
+            },
+          }),
+        /fresh post-swap failure/,
+      );
+      assert.equal(freshRollbackCalls, 0);
+
+      // Install v1.0.0 cleanly.
+      const installed = await installPluginPackage({
+        profileDir,
+        entry: targetEntryV1,
+      });
+      assert.equal(installed.ok, true);
+      assert.ok(readFileSync(join(installed.installDir, "index.js"), "utf8").includes("1.0.0"));
+
+      // 2) Failure in onBeforeSwap (swap never occurred) -> onRollback must NOT run.
+      let preSwapRollbackCalls = 0;
+      await assert.rejects(
+        () =>
+          installPluginPackage({
+            profileDir,
+            entry: targetEntryV2,
+            onBeforeSwap: () => {
+              throw new Error("pre-swap validation aborted");
+            },
+            onRollback: () => {
+              preSwapRollbackCalls += 1;
+            },
+          }),
+        /pre-swap validation aborted/,
+      );
+      assert.equal(preSwapRollbackCalls, 0);
+      assert.ok(readFileSync(join(installed.installDir, "index.js"), "utf8").includes("1.0.0"));
+
+      // 3) Upgrade failure in onAfterSwap -> onRollback runs AFTER targetDir is restored from backupDir.
+      const originalErr = new Error("post-swap healthcheck failed");
+      let rollbackObserved = null;
+      let caughtErr;
+      try {
+        await installPluginPackage({
+          profileDir,
+          entry: targetEntryV2,
+          onAfterSwap: () => {
+            throw originalErr;
+          },
+          onRollback: async (targetDir, entry, err) => {
+            const indexContent = readFileSync(join(targetDir, "index.js"), "utf8");
+            const pluginsEntries = readdirSync(join(profileDir, "plugins"));
+            rollbackObserved = {
+              targetDir,
+              entryId: entry.id,
+              entryVersion: entry.version,
+              sameErr: err === originalErr,
+              hasOldFiles: indexContent.includes("1.0.0"),
+              hasBackupLeftover: pluginsEntries.some((name) => name.startsWith(".backup-")),
+            };
+          },
+        });
+      } catch (err) {
+        caughtErr = err;
+      }
+      assert.equal(caughtErr, originalErr);
+      assert.equal(caughtErr.rolledBack, true);
+      assert.deepEqual(rollbackObserved, {
+        targetDir: installed.installDir,
+        entryId: "sample.alpha",
+        entryVersion: "1.1.0",
+        sameErr: true,
+        hasOldFiles: true,
+        hasBackupLeftover: false,
+      });
+
+      // 4) Throwing inside onRollback must NOT mask the original install error.
+      let maskedTestErr;
+      let throwingRollbackCalled = false;
+      try {
+        await installPluginPackage({
+          profileDir,
+          entry: targetEntryV2,
+          onAfterSwap: () => {
+            throw new Error("primary post-swap failure");
+          },
+          onRollback: async () => {
+            throwingRollbackCalled = true;
+            throw new Error("secondary rollback hook error");
+          },
+        });
+      } catch (err) {
+        maskedTestErr = err;
+      }
+      assert.equal(throwingRollbackCalled, true);
+      assert.equal(maskedTestErr.message, "primary post-swap failure");
+      assert.equal(maskedTestErr.rolledBack, true);
+      assert.ok(readFileSync(join(installed.installDir, "index.js"), "utf8").includes("1.0.0"));
+
+      // 5) MarketService.install passes onBeforeSwap, onAfterSwap, and onRollback through.
+      const market = createMarketService({ profileDir });
+      market.setSettings({
+        officialRegistryUrl: `${baseUrl}/official.json`,
+        communityRegistryUrl: `${baseUrl}/community.json`,
+      });
+      const hookOrder = [];
+      await assert.rejects(
+        () =>
+          market.install("official/sample.alpha", {
+            onBeforeSwap: () => {
+              hookOrder.push("before");
+            },
+            onAfterSwap: () => {
+              hookOrder.push("after");
+              throw new Error("market post-swap failure");
+            },
+            onRollback: (targetDir) => {
+              assert.ok(readFileSync(join(targetDir, "index.js"), "utf8").includes("1.0.0"));
+              hookOrder.push("rollback");
+            },
+          }),
+        /market post-swap failure/,
+      );
+      assert.deepEqual(hookOrder, ["before", "after", "rollback"]);
     } finally {
       rmSync(profileDir, { recursive: true, force: true });
     }

@@ -150,6 +150,21 @@ export interface RendererToolkitApi {
   patchConfig<T = Record<string, unknown>>(partial: Partial<T>): Promise<T>;
 }
 
+export interface RendererActivateOptions {
+  /** AbortSignal aborted before deactivate() runs on hot-reload or unload. */
+  signal?: AbortSignal;
+}
+
+export type RendererActivateHook = (
+  toolkit?: RendererToolkitApi,
+  options?: RendererActivateOptions,
+) => void | EffectDisposer | Promise<void | EffectDisposer>;
+
+export interface RendererLifecycleHooks {
+  activate?: RendererActivateHook;
+  deactivate?: () => void | Promise<void>;
+}
+
 export interface ElectronHostApi {
   /** Unified Electron 40 preload registry (prevents `setPreloads` clobbering). */
   readonly preloads: UnifiedPreloadRegistry;
