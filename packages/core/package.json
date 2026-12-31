@@ -37,6 +37,10 @@
       "import": "./dist/runtime/index.mjs",
       "require": "./dist/runtime/index.cjs"
     },
+    "./launcher": {
+      "types": "./dist/launcher.d.ts",
+      "require": "./dist/launcher.cjs"
+    },
     "./package.json": "./package.json"
   },
   "y7ntBuild": {
@@ -45,8 +49,12 @@
       "boot/index",
       "native/index",
       "electron/index",
-      "runtime/index"
-    ]
+      "runtime/index",
+      "launcher"
+    ],
+    "entryFormats": {
+      "launcher": ["cjs"]
+    }
   },
   "engines": {
     "node": ">=22.0.0"

@@ -1,0 +1,703 @@
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
+import Module, { createRequire } from "node:module";
+import {
+  existsSync,
+  mkdtempSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import vm from "node:vm";
+
+import {
+  MockElectron40Session,
+  MockWrapperNode,
+} from "../../sdk/dist/testing.mjs";
+
+const require = createRequire(import.meta.url);
+globalThis[Symbol.for("y7nt.launcher.testing")] = true;
+const { startLiveLauncher } = require("../dist/launcher.cjs");
+
+function makeTempDir(prefix = "y7nt-launcher-") {
+  return mkdtempSync(join(tmpdir(), prefix));
+}
+
+function createMockSession() {
+  const base = new MockElectron40Session();
+  const emitter = new EventEmitter();
+  const registeredSchemes = new Map();
+
+  const session = Object.assign(emitter, {
+    registerPreloadScript: (s) => base.registerPreloadScript(s),
+    getPreloadScripts: () => base.getPreloadScripts(),
+    unregisterPreloadScript: (id) => base.unregisterPreloadScript(id),
+    setPreloads: (p) => base.setPreloads(p),
+    getPreloads: () => base.getPreloads(),
+    get unregisteredIds() {
+      return base.unregisteredIds;
+    },
+    protocol: {
+      isProtocolRegistered: (scheme) => registeredSchemes.has(scheme),
+      handle: (scheme, fn) => {
+        registeredSchemes.set(scheme, fn);
+      },
+      registeredSchemes,
+    },
+  });
+  return session;
+}
+
+function createMockElectron(sharedSession = createMockSession()) {
+  let nextWinId = 1;
+  let nextWcId = 10;
+  const appEmitter = new EventEmitter();
+  let appReady = false;
+  const schemeFlushCalls = [];
+  const ipcHandlers = new Map();
+  const allWindows = [];
+
+  class MockLiveBrowserWindow extends EventEmitter {
+    constructor(opts = {}) {
+      super();
+      this.id = nextWinId++;
+      this._url = opts.url ?? "app://./renderer/index.html#/main";
+      this._title = opts.title ?? "QQ";
+      this._destroyed = false;
+      this.sent = [];
+
+      const wc = new EventEmitter();
+      wc.id = nextWcId++;
+      wc.session = opts.session ?? sharedSession;
+      wc.getURL = () => this._url;
+      wc.getTitle = () => this._title;
+      wc.isDestroyed = () => this._destroyed;
+      wc.send = (channel, ...args) => {
+        this.sent.push({ channel, args });
+      };
+      this.webContents = wc;
+      allWindows.push(this);
+    }
+    setURL(u) {
+      this._url = u;
+    }
+    setTitle(t) {
+      this._title = t;
+    }
+    isDestroyed() {
+      return this._destroyed;
+    }
+    isVisible() {
+      return !this._destroyed;
+    }
+    close() {
+      if (this._destroyed) return;
+      this._destroyed = true;
+      this.webContents.emit("destroyed");
+      this.emit("closed");
+    }
+    static fromWebContents(wc) {
+      return allWindows.find((w) => w.webContents === wc) ?? null;
+    }
+    static getAllWindows() {
+      return allWindows.filter((w) => !w._destroyed);
+    }
+  }
+
+  const app = Object.assign(appEmitter, {
+    isReady: () => appReady,
+    whenReady: async () => {
+      appReady = true;
+      appEmitter.emit("ready");
+    },
+  });
+
+  const protocol = {
+    registerSchemesAsPrivileged(schemes) {
+      schemeFlushCalls.push(schemes);
+    },
+  };
+
+  const ipcMain = {
+    handle(ch, fn) {
+      ipcHandlers.set(ch, fn);
+    },
+    removeHandler(ch) {
+      ipcHandlers.delete(ch);
+    },
+    on() {},
+    removeListener() {},
+  };
+
+  const electronModule = {
+    BrowserWindow: MockLiveBrowserWindow,
+    app,
+    protocol,
+    ipcMain,
+    shell: {
+      openExternal: async () => {},
+      openPath: async () => "",
+    },
+  };
+
+  return {
+    electronModule,
+    sharedSession,
+    schemeFlushCalls,
+    ipcHandlers,
+    allWindows,
+    setReady: (v) => {
+      appReady = v;
+    },
+  };
+}
+
+function writeCompatPlugin(pluginsDir, folderName, manifest, files = {}) {
+  const dir = join(pluginsDir, folderName);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "manifest.json"), JSON.stringify(manifest, null, 2), "utf8");
+  for (const [rel, content] of Object.entries(files)) {
+    const target = join(dir, rel);
+    mkdirSync(join(target, ".."), { recursive: true });
+    writeFileSync(target, content, "utf8");
+  }
+  return dir;
+}
+
+describe("launcher/layer0-guard", () => {
+  it("stays completely inert for QQEX.exe and --loadapp=exAppDoc while chaining to QQNT", async () => {
+    const profileDir = makeTempDir("y7nt-l0-");
+    const origLauncher = globalThis.launcher;
+    try {
+      for (const procCase of [
+        {
+          execPath: "C:\\Program Files\\Tencent\\QQNT\\QQEX.exe",
+          argv: ["QQEX.exe"],
+          processType: "browser",
+        },
+        {
+          execPath: "C:\\Program Files\\Tencent\\QQNT\\QQ.exe",
+          argv: ["QQ.exe", "--loadapp=exAppDoc"],
+          processType: "browser",
+        },
+        {
+          execPath: "C:\\Program Files\\Tencent\\QQNT\\QQ.exe",
+          argv: ["QQ.exe", "--type=renderer"],
+          processType: "browser",
+        },
+      ]) {
+        const chained = [];
+        globalThis.launcher = { installPathPkgJson: { main: "./y7nt-shim.js" } };
+        const fakeProcess = {
+          dlopen() {},
+        };
+        const origDlopen = fakeProcess.dlopen;
+        const mock = createMockElectron();
+        const fakeRequire = (id) => {
+          chained.push(id);
+          return {};
+        };
+        fakeRequire.resolve = (id) => id;
+        fakeRequire.cache = {};
+
+        const handle = startLiveLauncher({
+          process: procCase,
+          profileOverride: profileDir,
+          resourcesPath: profileDir,
+          qqAppEntryPath: "MOCK_QQ_ENTRY",
+          requireFn: fakeRequire,
+          electronModule: mock.electronModule,
+          dlopenTarget: fakeProcess,
+        });
+
+        assert.equal(handle.activated, false);
+        assert.deepEqual(chained, ["MOCK_QQ_ENTRY"]);
+        assert.equal(fakeProcess.dlopen, origDlopen, "dlopen must NOT be hooked");
+        assert.equal(mock.schemeFlushCalls.length, 0);
+        assert.equal(existsSync(join(profileDir, "logs", "y7nt-boot.log")), false);
+        assert.equal(existsSync(join(profileDir, "configs", "y7nt-runtime.json")), false);
+
+        await new Promise((r) => setImmediate(r));
+        assert.equal(
+          globalThis.launcher.installPathPkgJson.main,
+          "./application.asar/app_launcher/index.js",
+        );
+        await handle.dispose();
+      }
+    } finally {
+      globalThis.launcher = origLauncher;
+      rmSync(profileDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("launcher/full-live-boot", () => {
+  it("hooks Electron, merges schemes, writes 0-sync-XHR preload bundle, skips qwqnt-ipc-interceptor, runs compat + Milky, and tears down cleanly", async () => {
+    const profileDir = makeTempDir("y7nt-live-");
+    const pluginsDir = join(profileDir, "plugins");
+    const llConfigDir = join(profileDir, "data", "LiteLoader");
+    mkdirSync(llConfigDir, { recursive: true });
+    writeFileSync(
+      join(llConfigDir, "config.json"),
+      JSON.stringify({
+        enable_plugins: true,
+        disabled_plugins: ["disabled-sample"],
+        deleting_plugins: {},
+      }),
+      "utf8",
+    );
+
+    const forbiddenMarker = join(profileDir, "OLD_IPC_INTERCEPTOR_LOADED");
+    writeCompatPlugin(
+      pluginsDir,
+      "qwqnt-ipc-interceptor",
+      {
+        manifest_version: 4,
+        type: "framework",
+        name: "Old IPC Interceptor",
+        slug: "ipc_interceptor",
+        version: "1.2.1",
+        platform: ["win32", "linux", "darwin"],
+        injects: { main: "./dist/main/index.js" },
+      },
+      {
+        "dist/main/index.js": `require("fs").writeFileSync(${JSON.stringify(forbiddenMarker)}, "bad");`,
+      },
+    );
+
+    writeCompatPlugin(
+      pluginsDir,
+      "disabled-sample",
+      {
+        manifest_version: 4,
+        type: "extension",
+        name: "Disabled Plugin",
+        slug: "disabled-sample",
+        version: "1.0.0",
+        platform: ["win32", "linux", "darwin"],
+        injects: { main: "./index.js" },
+      },
+      {
+        "index.js": `throw new Error("Disabled plugin must never load");`,
+      },
+    );
+
+    const events = [];
+    globalThis.__y7ntTestEvents = events;
+
+    writeCompatPlugin(
+      pluginsDir,
+      "lite-tools.v4.0.6",
+      {
+        manifest_version: 4,
+        type: "extension",
+        name: "Lite Tools Mock",
+        slug: "lite-tools",
+        version: "4.0.6",
+        dependencies: ["ipc_interceptor"],
+        platform: ["win32", "linux", "darwin"],
+        injects: {
+          main: "./dist/main/index.js",
+          preload: "./dist/preload/index.js",
+          renderer: "./dist/renderer/index.ll.js",
+        },
+      },
+      {
+        "dist/main/index.js": `
+          const hasLL = Boolean(globalThis.LiteLoader && globalThis.LiteLoader.plugins["lite-tools"]);
+          const hasIpc = Boolean(globalThis.IpcInterceptor);
+          globalThis.__y7ntTestEvents.push({ type: "lite-tools:main", hasLL, hasIpc });
+          const offSend = globalThis.IpcInterceptor.interceptIpcSend((ch, ...args) => {
+            if (args[1] && args[1].cmdName === "block-me") {
+              return { action: "block" };
+            }
+            return { action: "pass" };
+          });
+          const offLogin = globalThis.IpcInterceptor.onIpcSendEvents("nodeIKernelSessionListener/onSessionInitComplete", (...a) => {
+            globalThis.__y7ntTestEvents.push({ type: "lite-tools:ipc-login", uid: a[2]?.payload?.uid });
+            offLogin();
+          });
+          globalThis.__y7ntTestOffSend = offSend;
+          module.exports = {
+            onBrowserWindowCreated(win) {
+              globalThis.__y7ntTestEvents.push({ type: "lite-tools:win", id: win.id, hasWc: Boolean(win.webContents) });
+            },
+            onSettingWindowCreated(win) {
+              globalThis.__y7ntTestEvents.push({ type: "lite-tools:settings", id: win.id });
+            },
+            onLogin(uid) {
+              globalThis.__y7ntTestEvents.push({ type: "lite-tools:onLogin", uid });
+            },
+          };
+        `,
+        "dist/preload/index.js": `
+          const { contextBridge } = require("electron");
+          contextBridge.exposeInMainWorld("lite_tools", { ok: true, slug: LiteLoader.plugins["lite-tools"].manifest.slug });
+        `,
+        "dist/renderer/index.ll.js": `/* touches __VUE__ */ export const ready = true;`,
+      },
+    );
+
+    writeCompatPlugin(
+      pluginsDir,
+      "LiteLoaderQQNT-HK-Theme-main",
+      {
+        manifest_version: 4,
+        type: "theme",
+        name: "HK Theme Mock",
+        slug: "LiteLoaderQQNT-HK-Theme",
+        version: "1.0.6",
+        platform: ["win32", "linux", "darwin"],
+        injects: {
+          main: "./src/main.js",
+          preload: "./src/preload.js",
+          renderer: "./src/renderer.js",
+        },
+      },
+      {
+        "src/main.js": `
+          module.exports = {
+            onBrowserWindowCreated(win) {
+              globalThis.__y7ntTestEvents.push({ type: "hk-theme:win", id: win.id });
+            },
+          };
+        `,
+        "src/preload.js": `
+          const { contextBridge } = require("electron");
+          contextBridge.exposeInMainWorld("hk_theme", { loaded: true });
+        `,
+        "src/renderer.js": `export const theme = "hk";`,
+      },
+    );
+
+    const mock = createMockElectron();
+    const origRegisterSchemes = mock.electronModule.protocol.registerSchemesAsPrivileged;
+    const origElectronExports = mock.electronModule;
+    const fakeCache = {
+      electron: { exports: mock.electronModule },
+    };
+
+    const mockWrapper = new MockWrapperNode();
+    const fakeProcess = {
+      dlopen(mod, filename) {
+        if (String(filename).toLowerCase().endsWith("wrapper.node")) {
+          mod.exports = mockWrapper.exports;
+          return;
+        }
+        throw new Error(`Unexpected dlopen: ${filename}`);
+      },
+    };
+    const origDlopen = fakeProcess.dlopen;
+
+    let chainedEntry = null;
+    const fakeRequire = (id) => {
+      if (id === "electron") return fakeCache.electron.exports;
+      if (id === "MOCK_QQ_ENTRY") {
+        chainedEntry = id;
+        // Simulate QQ registering its own schemes and dlopening wrapper.node during boot
+        fakeCache.electron.exports.protocol.registerSchemesAsPrivileged([
+          { scheme: "app", privileges: { standard: true, secure: true } },
+        ]);
+        const mod = { exports: {} };
+        fakeProcess.dlopen(mod, "C:\\QQNT\\versions\\9.9.33-51728\\resources\\app\\wrapper.node");
+        return {};
+      }
+      return require(id);
+    };
+    fakeRequire.resolve = (id) => (id === "electron" ? "electron" : require.resolve(id));
+    fakeRequire.cache = fakeCache;
+
+    const origLauncher = globalThis.launcher;
+    globalThis.launcher = { installPathPkgJson: { main: "./y7nt-shim.js" } };
+
+    const handle = startLiveLauncher({
+      process: {
+        execPath: "C:\\Program Files\\Tencent\\QQNT\\QQ.exe",
+        argv: ["QQ.exe"],
+        processType: "browser",
+      },
+      profileOverride: profileDir,
+      resourcesPath: profileDir,
+      qqAppEntryPath: "MOCK_QQ_ENTRY",
+      requireFn: fakeRequire,
+      dlopenTarget: fakeProcess,
+      port: 0,
+    });
+
+    try {
+      assert.equal(handle.activated, true);
+      assert.equal(chainedEntry, "MOCK_QQ_ENTRY");
+      assert.equal(handle.wrapperHooked(), true, "wrapper.node dlopen must be intercepted");
+      assert.equal(existsSync(forbiddenMarker), false, "must NOT load archived qwqnt-ipc-interceptor main");
+      assert.ok(handle.skippedPlugins.includes("ipc_interceptor"));
+      assert.ok(handle.loadedCompatPlugins.includes("lite-tools"));
+      assert.ok(handle.loadedCompatPlugins.includes("LiteLoaderQQNT-HK-Theme"));
+      assert.equal(handle.loadedCompatPlugins.includes("disabled-sample"), false);
+
+      // Verify `globalThis.LiteLoader` marks `ipc_interceptor` enabled
+      assert.equal(globalThis.LiteLoader.plugins.ipc_interceptor.disabled, false);
+
+      // Verify `globalThis.LiteLoader.api.config.get/set` persists to data/<slug>/config.json
+      assert.equal(globalThis.LiteLoader.api.config.set("lite-tools", { hello: "y7nt" }), true);
+      assert.deepEqual(globalThis.LiteLoader.api.config.get("lite-tools", { fallback: 1 }), {
+        fallback: 1,
+        hello: "y7nt",
+      });
+
+      // Verify Electron proxy is cached AND `Module._load("electron")` returns it
+      const el1 = fakeRequire("electron");
+      const el2 = fakeRequire("electron");
+      assert.equal(el1, el2, "cached Electron proxy must be reused");
+      assert.equal(Module._load("electron", null, false), el1, "Module._load('electron') must return cached proxy");
+      assert.notEqual(el1, origElectronExports);
+
+      // Trigger app.whenReady() -> single merged scheme flush containing app, local, y7nt
+      await el1.app.whenReady();
+      assert.equal(mock.schemeFlushCalls.length, 1, "schemes must flush exactly once");
+      const flushed = mock.schemeFlushCalls[0];
+      const byScheme = new Map(flushed.map((s) => [s.scheme, s.privileges]));
+      assert.equal(byScheme.get("app")?.standard, true);
+      assert.equal(byScheme.get("local")?.standard, false);
+      assert.equal(byScheme.get("local")?.secure, true);
+      assert.equal(byScheme.get("local")?.supportFetchAPI, true);
+      assert.equal(byScheme.get("local")?.bypassCSP, true);
+      assert.equal(byScheme.get("local")?.stream, true);
+      assert.equal(byScheme.get("y7nt")?.standard, true);
+      assert.equal(byScheme.get("y7nt")?.secure, true);
+      assert.equal(byScheme.get("y7nt")?.supportFetchAPI, true);
+      assert.equal(byScheme.get("y7nt")?.corsEnabled, true);
+      assert.equal(byScheme.get("y7nt")?.codeCache, true);
+
+      // Verify `setImmediate` restores QQ main entry
+      await new Promise((r) => setImmediate(r));
+      assert.equal(
+        globalThis.launcher.installPathPkgJson.main,
+        "./application.asar/app_launcher/index.js",
+      );
+
+      // Verify preload bundle exists, has 0 sync XHR & 0 sendSync, and runs cleanly in VM sandbox
+      assert.equal(handle.bundlePath, join(profileDir, ".cache", "y7nt-preload-bundle.js"));
+      const bundleCode = readFileSync(handle.bundlePath, "utf8");
+      assert.equal(/XMLHttpRequest/i.test(bundleCode), false, "bundle must have 0 XMLHttpRequest");
+      assert.equal(/\.sendSync\s*\(/.test(bundleCode), false, "bundle must have 0 sendSync");
+
+      const exposed = {};
+      const injectedScripts = [];
+      const vmSandbox = {
+        console,
+        Symbol,
+        Object,
+        Array,
+        Set,
+        Map,
+        Promise,
+        Error,
+        JSON,
+        require: (id) => {
+          if (id === "electron") {
+            return {
+              contextBridge: {
+                exposeInMainWorld: (k, v) => {
+                  exposed[k] = v;
+                },
+              },
+              ipcRenderer: {
+                invoke: async (ch, ...args) => ({ ch, args }),
+              },
+              webUtils: {
+                getPathForFile: (f) => `mock:${f?.name ?? ""}`,
+              },
+            };
+          }
+          throw new Error(`Unexpected require in sandbox: ${id}`);
+        },
+        document: {
+          readyState: "complete",
+          head: {
+            appendChild: (el) => injectedScripts.push(el),
+          },
+          createElement: (tag) => ({ tag }),
+          addEventListener() {},
+        },
+      };
+      vmSandbox.globalThis = vmSandbox;
+      vm.runInNewContext(bundleCode, vmSandbox);
+      assert.equal(exposed.LiteLoader.plugins["lite-tools"].manifest.slug, "lite-tools");
+      assert.equal(exposed.y7nt.webUtils.getPathForFile({ name: "a.png" }), "mock:a.png");
+      assert.equal(exposed.lite_tools.ok, true);
+      assert.equal(exposed.hk_theme.loaded, true);
+      const moduleScripts = injectedScripts.filter((s) => s.type === "module");
+      assert.ok(moduleScripts.length >= 2, "must inject renderer module scripts via local:///");
+      assert.ok(moduleScripts.every((s) => s.src.startsWith("local:///")));
+      const vueInlineScript = injectedScripts.find(
+        (s) => typeof s.textContent === "string" && s.textContent.includes("__y7ntVueMountRegistry"),
+      );
+      assert.ok(vueInlineScript, "Vue helper inline script must inject when plugin uses __VUE__");
+      assert.equal(vmSandbox[Symbol.for("y7nt.preload.report")].vueHelperInstalled, true);
+
+      // Create BrowserWindow through proxied constructor
+      const win = new el1.BrowserWindow({ url: "app://./renderer/index.html#/main" });
+      assert.ok(events.some((e) => e.type === "lite-tools:win" && e.id === win.id && e.hasWc));
+      assert.ok(events.some((e) => e.type === "hk-theme:win" && e.id === win.id));
+      assert.ok(mock.sharedSession.protocol.registeredSchemes.has("local"));
+      assert.ok(mock.sharedSession.protocol.registeredSchemes.has("y7nt"));
+
+      // Duplicate `app.emit("browser-window-created")` for same window must be deduped (run once)
+      el1.app.emit("browser-window-created", {}, win);
+      assert.equal(
+        events.filter((e) => e.type === "lite-tools:win" && e.id === win.id).length,
+        1,
+        "hookBrowserWindowInstance must run at most once per BrowserWindow",
+      );
+
+      // Unproxied BrowserWindow created directly and emitted via `app` event must still be hooked
+      const rawWin = new origElectronExports.BrowserWindow({ url: "app://./renderer/index.html#/chat" });
+      el1.app.emit("browser-window-created", {}, rawWin);
+      assert.equal(
+        events.filter((e) => e.type === "lite-tools:win" && e.id === rawWin.id).length,
+        1,
+        "app browser-window-created fallback must hook unproxied BrowserWindow instances",
+      );
+
+      // Settings window detection
+      const settingWin = new el1.BrowserWindow({ url: "app://./renderer/index.html#/setting/settings/common" });
+      settingWin.webContents.emit("dom-ready");
+      assert.ok(events.some((e) => e.type === "lite-tools:settings" && e.id === settingWin.id));
+
+      // `IpcInterceptor` packet blocking works synchronously
+      const origSentLen = win.sent.length;
+      win.webContents.send("RM_IPCFROM_MAIN2", { peerId: 2 }, { cmdName: "block-me" });
+      assert.equal(win.sent.length, origSentLen, "blocked IPC packet must be dropped");
+
+      // `nodeIKernelSessionListener/onSessionInitComplete` triggers onLogin(uid) once (deduped)
+      win.webContents.send(
+        "RM_IPCFROM_MAIN2",
+        { peerId: 2 },
+        { cmdName: "nodeIKernelSessionListener/onSessionInitComplete", payload: { uid: "u_999" } },
+      );
+      win.webContents.send(
+        "RM_IPCFROM_MAIN2",
+        { peerId: 2 },
+        { cmdName: "nodeIKernelSessionListener/onSessionInitComplete", payload: { uid: "u_999" } },
+      );
+      await new Promise((r) => setTimeout(r, 20));
+      const loginEvents = events.filter((e) => e.type === "lite-tools:onLogin" && e.uid === "u_999");
+      assert.equal(loginEvents.length, 1, "onLogin must be deduped per uid");
+      assert.ok(events.some((e) => e.type === "lite-tools:ipc-login" && e.uid === "u_999"));
+
+      // Verify `ready` state: Bearer-auth router + @y7nt/bot-milky + runtime JSON + no token leak in boot log
+      const readyState = await handle.ready;
+      assert.ok(readyState.router);
+      assert.equal(readyState.milkyLoaded, true);
+
+      const unauthRes = await fetch(`${readyState.router.url}/api/plugins/bot-milky/actions`);
+      assert.equal(unauthRes.status, 401);
+      const authedRes = await fetch(`${readyState.router.url}/api/plugins/bot-milky/actions`, {
+        headers: { Authorization: `Bearer ${readyState.router.token}` },
+      });
+      assert.equal(authedRes.status, 200);
+      const milkyBody = await authedRes.json();
+      assert.equal(milkyBody.status, "ok");
+      assert.ok(Array.isArray(milkyBody.data?.actions) && milkyBody.data.actions.length > 0);
+
+      // Runtime JSON assertions
+      const runtimeJson = JSON.parse(readFileSync(readyState.runtimePath, "utf8"));
+      assert.equal(runtimeJson.pid, process.pid);
+      assert.equal(runtimeJson.mode, "gui");
+      assert.equal(resolve(runtimeJson.profile), resolve(profileDir));
+      assert.equal(runtimeJson.router.port, readyState.router.port);
+      assert.equal(runtimeJson.router.token, readyState.router.token);
+      assert.equal(runtimeJson.wrapperHooked, true);
+      assert.ok(runtimeJson.loadedCompatPlugins.includes("lite-tools"));
+      assert.ok(runtimeJson.skippedPlugins.includes("ipc_interceptor"));
+
+      // Boot log MUST NEVER contain the Bearer token
+      const bootLog = readFileSync(handle.bootLogPath, "utf8");
+      assert.equal(bootLog.includes(readyState.router.token), false, "boot log must NEVER leak Bearer token");
+
+      // Clean dispose tears down router + hooks
+      const origLoadBeforeDispose = Module._load;
+      await handle.dispose();
+      assert.notEqual(Module._load, origLoadBeforeDispose, "Module._load restored on dispose");
+      assert.equal(fakeProcess.dlopen, origDlopen, "dlopen restored on dispose");
+      assert.equal(fakeCache.electron.exports, origElectronExports, "electron cache restored");
+      assert.equal(
+        mock.electronModule.protocol.registerSchemesAsPrivileged,
+        origRegisterSchemes,
+        "registerSchemesAsPrivileged restored",
+      );
+      assert.equal(globalThis.LiteLoader, undefined);
+      assert.equal(globalThis.IpcInterceptor, undefined);
+      assert.equal(mock.ipcHandlers.size, 0, "ipcMain handlers removed on dispose");
+
+      // Router is closed after dispose
+      await assert.rejects(() => fetch(`${readyState.router.url}/api/plugins/bot-milky/actions`));
+    } finally {
+      await handle.dispose();
+      delete globalThis.__y7ntTestEvents;
+      delete globalThis.__y7ntTestOffSend;
+      globalThis.launcher = origLauncher;
+      rmSync(profileDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("launcher/500-windows-o1", () => {
+  it("keeps getPreloadScripts().length constant O(1) across 500 BrowserWindows with 0 undefined unregisters", async () => {
+    const profileDir = makeTempDir("y7nt-500-");
+    const mock = createMockElectron();
+    const fakeCache = { electron: { exports: mock.electronModule } };
+    const fakeRequire = (id) => (id === "electron" ? fakeCache.electron.exports : require(id));
+    fakeRequire.resolve = (id) => (id === "electron" ? "electron" : require.resolve(id));
+    fakeRequire.cache = fakeCache;
+
+    const handle = startLiveLauncher({
+      process: {
+        execPath: "C:\\Program Files\\Tencent\\QQNT\\QQ.exe",
+        argv: ["QQ.exe"],
+        processType: "browser",
+      },
+      profileOverride: profileDir,
+      resourcesPath: profileDir,
+      chainToQQ: false,
+      enableMilky: false,
+      requireFn: fakeRequire,
+      dlopenTarget: { dlopen() {} },
+    });
+
+    try {
+      await handle.ready;
+      const el = fakeRequire("electron");
+      const wins = [];
+      for (let i = 0; i < 500; i++) {
+        const win = new el.BrowserWindow({ url: `app://qqnt/win-${i}` });
+        if (i % 50 === 0) {
+          mock.sharedSession.setPreloads(["C:\\QQ\\preload_base.js"]);
+        }
+        wins.push(win);
+      }
+
+      assert.equal(handle.host.electron.windows.listWindows().length, 500);
+      assert.equal(
+        mock.sharedSession.unregisteredIds.includes(undefined),
+        false,
+        "must never call unregisterPreloadScript(undefined)",
+      );
+      assert.equal(
+        mock.sharedSession.getPreloadScripts().length,
+        1,
+        `expected constant O(1) preload scripts = 1, got ${mock.sharedSession.getPreloadScripts().length}`,
+      );
+
+      for (const w of wins) w.close();
+      assert.equal(handle.host.electron.windows.listWindows().length, 0);
+    } finally {
+      await handle.dispose();
+      rmSync(profileDir, { recursive: true, force: true });
+    }
+  });
+});

@@ -1,9 +1,10 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const cliBundlePath = process.env.Y7NT_CLI_BUNDLE
   ? pathToFileURL(process.env.Y7NT_CLI_BUNDLE).href
@@ -165,5 +166,14 @@ describe("cli/dispatcher", () => {
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }
+  });
+
+  it("executes dist/index.cjs directly as a CLI binary", () => {
+    const cjsPath = fileURLToPath(new URL("../dist/index.cjs", import.meta.url));
+    const res = spawnSync(process.execPath, [cjsPath, "help"], {
+      encoding: "utf8",
+    });
+    assert.equal(res.status, 0, res.stderr);
+    assert.ok(res.stdout.includes("y7nt doctor"), `expected help output, got: ${JSON.stringify(res.stdout)}`);
   });
 });

@@ -3,8 +3,8 @@
  * `@y7nt/cli` dispatcher (`y7nt init|doctor|link|unlink|help`).
  */
 
+import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
-import { fileURLToPath } from "node:url";
 import { formatDoctorReport, runDoctor } from "./doctor";
 import { scaffoldPlugin, type PluginTemplate } from "./init";
 import { linkLauncher, unlinkLauncher } from "./link";
@@ -217,9 +217,19 @@ export async function runCli(
 function isMainEntry(): boolean {
   const invoked = process.argv[1];
   if (!invoked) return false;
+  // In CommonJS (`dist/index.cjs`), `require.main === module` is exact.
+  if (typeof require === "function" && typeof module !== "undefined") {
+    return require.main === module;
+  }
+  // In ESM (`dist/index.mjs`), compare normalized resolved path safely.
   try {
-    const current = fileURLToPath(import.meta.url);
-    return resolve(invoked).toLowerCase() === resolve(current).toLowerCase();
+    const resolved = realpathSync(resolve(invoked)).toLowerCase();
+    return (
+      resolved.endsWith("/dist/index.mjs") ||
+      resolved.endsWith("\\dist\\index.mjs") ||
+      resolved.endsWith("/dist/index.cjs") ||
+      resolved.endsWith("\\dist\\index.cjs")
+    );
   } catch {
     return false;
   }
