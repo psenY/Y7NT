@@ -1259,7 +1259,7 @@ describe("@y7nt/plugin-market", () => {
   it("exports valid Manifest vNext and activates cleanly using profile root without forbidden APIs", () => {
     assert.equal(manifest.manifestVersion, 2);
     assert.equal(manifest.id, "y7nt.plugin-market");
-    assert.equal(manifest.version, "1.2.1");
+    assert.equal(manifest.version, "1.2.2");
     assert.ok(manifest.services?.provides?.includes("y7nt.market"));
 
     const profileDir = makeTempProfile();

@@ -466,7 +466,7 @@ export const manifest: ManifestVNext = {
   manifestVersion: 2,
   id: "y7nt.plugin-market",
   name: "Y7NT Plugin Market",
-  version: "1.2.1",
+  version: "1.2.2",
   description:
     "Dual-source plugin market with ETag caching, mirror proxy support, daily official update checks, and safe ZIP installation.",
   license: "MIT",

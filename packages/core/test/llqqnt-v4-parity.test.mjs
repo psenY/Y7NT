@@ -1329,19 +1329,28 @@ describe("llqqnt-v4-parity/wave5-perf-badge-and-electron-bridge", () => {
         { url: "app://./renderer/index.html#/main", title: "QQ", expectThrottle: false },
         { url: "app://./renderer/index.html#/chat", title: "Chat", expectThrottle: false },
         { url: "app://./renderer/index.html#/setting/common", title: "设置", expectThrottle: true },
-        { url: "app://./renderer/index.html#/tray-menu", title: "Tray", expectThrottle: true },
-        { url: "app://./renderer/index.html#/tray-notification", title: "Notification", expectThrottle: true },
-        { url: "about:blank", title: "", expectThrottle: true },
-        { url: "app://./renderer/popup.html", title: "tooltip", expectThrottle: true },
+        { url: "app://./renderer/index.html#/tray-menu", title: "Tray", expectThrottle: false },
+        { url: "app://./renderer/index.html#/tray-notification", title: "Notification", expectThrottle: false },
+        { url: "about:blank", title: "", expectThrottle: undefined },
+        { url: "app://./renderer/popup.html", title: "tooltip", expectThrottle: undefined },
       ];
 
       let wins = [];
       for (const tc of roleCases) {
         const w = new el.BrowserWindow({ url: tc.url, title: tc.title });
         wins.push(w);
-        const last = throttleCalls.filter((c) => c.id === w.id).at(-1);
-        assert.ok(last, `expected setBackgroundThrottling call for ${tc.url}`);
-        assert.equal(last.allowed, tc.expectThrottle, `role mismatch for ${tc.url} (${tc.title})`);
+        const winCalls = throttleCalls.filter((c) => c.id === w.id);
+        if (tc.expectThrottle === undefined) {
+          assert.equal(
+            winCalls.length,
+            0,
+            `expected no setBackgroundThrottling call for ${tc.url} (${tc.title})`,
+          );
+        } else {
+          const last = winCalls.at(-1);
+          assert.ok(last, `expected setBackgroundThrottling call for ${tc.url}`);
+          assert.equal(last.allowed, tc.expectThrottle, `role mismatch for ${tc.url} (${tc.title})`);
+        }
         if (wins.length === 1) {
           const warnState = getState({});
           const warnEntry = warnState.plugins.find((p) => p.slug === "slow-plugin");
@@ -1386,6 +1395,41 @@ describe("llqqnt-v4-parity/wave5-perf-badge-and-electron-bridge", () => {
       assert.equal(settingWin.webContents.listenerCount("dom-ready"), 0);
       assert.equal(settingWin.webContents.listenerCount("did-navigate"), 0);
       assert.equal(settingWin.webContents.listenerCount("destroyed"), 0);
+
+      // Explicit webPreferences.backgroundThrottling: false must never be overridden
+      const noThrottleWin = new el.BrowserWindow({
+        url: "app://./renderer/index.html#/setting/common",
+        title: "设置",
+        webPreferences: { backgroundThrottling: false },
+      });
+      assert.equal(
+        throttleCalls.filter((c) => c.id === noThrottleWin.id && c.allowed === true).length,
+        0,
+        "explicit backgroundThrottling: false window must never receive setBackgroundThrottling(true)",
+      );
+      noThrottleWin.close();
+
+      // Pooled #/blank window must remain untouched initially, switch to unthrottled
+      // on did-navigate-in-page to #/tray-notification, and detach listener on close.
+      const pooledTrayWin = new el.BrowserWindow({
+        url: "app://./renderer/index.html#/blank",
+        title: "",
+      });
+      assert.equal(
+        throttleCalls.filter((c) => c.id === pooledTrayWin.id).length,
+        0,
+        "pooled #/blank window must not be force-throttled",
+      );
+      assert.ok(pooledTrayWin.webContents.listenerCount("did-navigate-in-page") >= 1);
+      pooledTrayWin._url = "app://./renderer/index.html#/tray-notification";
+      pooledTrayWin.webContents.emit("did-navigate-in-page");
+      assert.equal(
+        throttleCalls.filter((c) => c.id === pooledTrayWin.id).at(-1)?.allowed,
+        false,
+        "pooled window navigated in-page to #/tray-notification must call setBackgroundThrottling(false)",
+      );
+      pooledTrayWin.close();
+      assert.equal(pooledTrayWin.webContents.listenerCount("did-navigate-in-page"), 0);
 
       // Blank window with empty URL & title defers throttling until navigation
       const blankWin = new el.BrowserWindow({ url: "", title: "" });

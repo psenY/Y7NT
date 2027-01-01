@@ -4,11 +4,11 @@
 
 Y7NT 以单一、零外部运行时依赖的宿主架构取代脆弱的猴子补丁与相互冲突的多重加载器，在同一宿主下安全并行运行 **GUI 桌面扩展**、**官方插件仓库 Manifest vNext 插件**、**传统 LiteLoaderQQNT manifest v4 插件**以及**原生协议 Bot（主力首选 `y7nt-bot-onebot11` OneBot v11，同时保留可选兼容协议 `@y7nt/bot-milky` Milky v1.3.0）**，避免预加载脚本相互覆盖、IPC 监听器泄漏或争抢原生 `wrapper.node` 单例。
 
-> **当前版本：`v1.2.1`（原生 QQNT 风格设置面板改版）**（详见 [CHANGELOG.md](CHANGELOG.md)）—— 全面重设计设置面板为原生 QQNT 风格（`Y7NT` / `插件管理` / `插件商店`），采用 5 列版本信息条（含 `QQNT`）、去除营销文案与冗余 KPI 统计、改为直白中文开关（`跟随 QQ 更新` 与 `启用 Bot 与底层协议支持`）、按需展示本地接口 / 复制 Token、折叠高级与诊断区域，并继续保持 `v1.2.0` 的签名安全 `resources/app.asar` 引导垫片与三层跨版本持久化守护、**`HotReloadCoordinator`**、零预加载 Manifest vNext 架构、默认严格 **`safe` 安全模式**、三级权限管理器与零外部运行时依赖。
+> **当前版本：`v1.2.2`（托盘消息浮窗与兼容 IPC 修复）**（详见 [CHANGELOG.md](CHANGELOG.md)）—— 修复 `perfBoost` 强制节流隐藏 `TrayNotificationWindow` / `TrayMenuWindow` 与预热 `#/blank` 窗口池导致的托盘悬停消息浮窗消失问题，补齐 `did-navigate-in-page` 页内路由监听，并修复 `lite-tools@4.1.0` `IpcInterceptor` `replace` 返回完整参数数组时的频道重复问题。
 
 ---
 
-## 一键安装（便携发布包 `v1.2.1`）
+## 一键安装（便携发布包 `v1.2.2`）
 
 > 零专有二进制文件，安装脚本会**先下载 `checksums.txt` 并执行严格 SHA-256 校验（失败关闭）**，校验通过后才解压并自动运行 `y7nt setup`。前置要求：**Node.js `>= 22.0.0`**。
 
@@ -16,20 +16,20 @@ Y7NT 以单一、零外部运行时依赖的宿主架构取代脆弱的猴子补
 
 ```powershell
 # 直连 GitHub（下载失败时自动按序尝试加速镜像，仍强制 SHA-256 校验）
-iex "& { $(irm https://raw.githubusercontent.com/psenY/Y7NT/v1.2.1/scripts/install.ps1) } -Version v1.2.1"
+iex "& { $(irm https://raw.githubusercontent.com/psenY/Y7NT/v1.2.2/scripts/install.ps1) } -Version v1.2.2"
 
 # 国内网络推荐使用 gh-proxy 加速镜像
-iex "& { $(irm https://gh-proxy.com/https://raw.githubusercontent.com/psenY/Y7NT/v1.2.1/scripts/install.ps1) } -Version v1.2.1 -Mirror gh-proxy"
+iex "& { $(irm https://gh-proxy.com/https://raw.githubusercontent.com/psenY/Y7NT/v1.2.2/scripts/install.ps1) } -Version v1.2.2 -Mirror gh-proxy"
 ```
 
 ### Linux / macOS（POSIX `sh` / `bash`）
 
 ```bash
 # 直连 GitHub（下载失败时自动按序尝试加速镜像，仍强制 SHA-256 校验）
-curl -fsSL https://raw.githubusercontent.com/psenY/Y7NT/v1.2.1/scripts/install.sh | sh -s -- --version v1.2.1
+curl -fsSL https://raw.githubusercontent.com/psenY/Y7NT/v1.2.2/scripts/install.sh | sh -s -- --version v1.2.2
 
 # 国内网络推荐使用 gh-proxy 加速镜像
-curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/psenY/Y7NT/v1.2.1/scripts/install.sh | sh -s -- --version v1.2.1 --mirror gh-proxy
+curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/psenY/Y7NT/v1.2.2/scripts/install.sh | sh -s -- --version v1.2.2 --mirror gh-proxy
 ```
 
 > 也支持手动传入 `-InstallDir` / `--install-dir`、`-Profile` / `--profile`、`-QqDir` / `--qq-dir` 或 `-SkipSetup` / `--skip-setup`，以及自定义 HTTPS 镜像前缀（`-Mirror https://your-proxy.example/` 或 `--mirror https://your-proxy.example/`）。

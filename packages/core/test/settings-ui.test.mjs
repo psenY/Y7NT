@@ -846,8 +846,8 @@ describe("settings-ui/injector-and-hooks", () => {
     });
   }
 
-  it("uses Y7NT_UI_VERSION = 1.2.1 and reads dynamic bootMeta.version", async () => {
-    assert.equal(Y7NT_UI_VERSION, "1.2.1");
+  it("uses Y7NT_UI_VERSION = 1.2.2 and reads dynamic bootMeta.version", async () => {
+    assert.equal(Y7NT_UI_VERSION, "1.2.2");
 
     const env = createMockDomEnv({
       hash: "",
@@ -3159,8 +3159,8 @@ describe("settings-ui/wave2-refinements", () => {
 });
 
 describe("settings-ui/v121-de-ai-and-native-qqnt", () => {
-  it("contains zero AI-slop/jargon strings and bumps Y7NT_UI_VERSION to 1.2.1", () => {
-    assert.equal(Y7NT_UI_VERSION, "1.2.1");
+  it("contains zero AI-slop/jargon strings and bumps Y7NT_UI_VERSION to 1.2.2", () => {
+    assert.equal(Y7NT_UI_VERSION, "1.2.2");
     const src = serializeSettingsUiSource();
     const forbidden = [
       "零二进制补丁",
@@ -3186,7 +3186,7 @@ describe("settings-ui/v121-de-ai-and-native-qqnt", () => {
   it("enforces Tab 1 (Y7NT) layout, 5-col version strip, conditional router/grants, toggles, and collapsible diagnostics", async () => {
     const patches = [];
     let state = {
-      y7ntVersion: "1.2.1",
+      y7ntVersion: "1.2.2",
       mode: "gui",
       securityProfile: "safe",
       autoMigrateOnUpdate: true,
@@ -3234,7 +3234,7 @@ describe("settings-ui/v121-de-ai-and-native-qqnt", () => {
         c.querySelector(".y7nt-version-val").textContent,
       ]),
       [
-        ["Y7NT", "1.2.1"],
+        ["Y7NT", "1.2.2"],
         ["QQNT", "9.9.39-56224"],
         ["Electron", "40.2.0"],
         ["Chromium", "144.0.0"],
@@ -3289,7 +3289,7 @@ describe("settings-ui/v121-de-ai-and-native-qqnt", () => {
   it("enforces Tab 2 (插件管理) badge cleanup, v4 reload removal, localized category meta, and conflict badge", async () => {
     const env = createMockDomEnv({ hash: "", pathname: "/setting/settings/common" });
     env.sandbox.y7nt.settings.getState = async () => ({
-      y7ntVersion: "1.2.1",
+      y7ntVersion: "1.2.2",
       mode: "gui",
       securityProfile: "safe",
       versions: { qqnt: "9.9.39-56224", electron: "40.2.0", chrome: "144.0.0", node: "24.0.0" },
@@ -3363,7 +3363,7 @@ describe("settings-ui/v121-de-ai-and-native-qqnt", () => {
     let mode = "ok";
     const env = createMockDomEnv({ hash: "", pathname: "/setting/settings/common" });
     env.sandbox.y7nt.settings.getState = async () => ({
-      y7ntVersion: "1.2.1",
+      y7ntVersion: "1.2.2",
       mode: "gui",
       securityProfile: "safe",
       versions: { qqnt: "9.9.39-56224", electron: "40.2.0", chrome: "144.0.0", node: "24.0.0" },

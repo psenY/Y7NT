@@ -586,7 +586,21 @@ export function installElectronBridge(options: InstallElectronBridgeOptions): vo
   const protocolHookedSessions = new WeakSet<object>();
   const settingsNotifiedWindows = new WeakSet<object>();
   const cssBoostedWindows = new WeakSet<object>();
+  const explicitNoThrottleWindows = new WeakSet<object>();
   const hookedWindows = new WeakSet<object>();
+
+  const UNTHROTTLED_ROLES = new Set([
+    "main",
+    "chat",
+    "tray-notification",
+    "tray-menu",
+  ]);
+  const THROTTLE_ELIGIBLE_ROLES = new Set([
+    "settings",
+    "image-viewer",
+    "devtools",
+    "login",
+  ]);
 
   let proxiedProtocol: LauncherProtocolHandleLike | undefined;
   if (rawElectron.protocol) {
@@ -673,9 +687,21 @@ export function installElectronBridge(options: InstallElectronBridgeOptions): vo
       const applyBackgroundThrottling = (role: string) => {
         if (!perfBoost) return;
         try {
-          const shouldThrottle = role !== "main" && role !== "chat";
-          (wc as { setBackgroundThrottling?: (allowed: boolean) => void })
-            .setBackgroundThrottling?.(shouldThrottle);
+          const setThrottle = (
+            wc as { setBackgroundThrottling?: (allowed: boolean) => void }
+          ).setBackgroundThrottling;
+          if (typeof setThrottle !== "function") return;
+          if (UNTHROTTLED_ROLES.has(role)) {
+            setThrottle.call(wc, false);
+          } else if (
+            THROTTLE_ELIGIBLE_ROLES.has(role) &&
+            !explicitNoThrottleWindows.has(win)
+          ) {
+            setThrottle.call(wc, true);
+          }
+          // Preserve QQNT's native setting for "other" windows (#/blank pool,
+          // lightWindow, hiddenWindow, exBaseEmptyWindow, AV call windows) and
+          // any window explicitly created with backgroundThrottling: false.
         } catch {
           // Safe optional Electron API
         }
@@ -701,6 +727,7 @@ export function installElectronBridge(options: InstallElectronBridgeOptions): vo
         navDetached = true;
         wc.removeListener?.("dom-ready", maybeNotifySettings);
         wc.removeListener?.("did-navigate", maybeNotifySettings);
+        wc.removeListener?.("did-navigate-in-page", maybeNotifySettings);
       };
 
       const maybeNotifySettings = () => {
@@ -778,6 +805,7 @@ export function installElectronBridge(options: InstallElectronBridgeOptions): vo
         };
         wc.on("dom-ready", maybeNotifySettings);
         wc.on("did-navigate", maybeNotifySettings);
+        wc.on("did-navigate-in-page", maybeNotifySettings);
         wc.on("destroyed", onDestroyed);
         if (ipcInterceptor && ipcInterceptor.getListenerCount() > 0) {
           ipcInterceptor.interceptWindowSession(cachedWcId);
@@ -869,6 +897,12 @@ export function installElectronBridge(options: InstallElectronBridgeOptions): vo
             args,
             newTarget,
           ) as LauncherBrowserWindowLike;
+          const rawOpts = args[0] as
+            | { webPreferences?: { backgroundThrottling?: boolean } }
+            | undefined;
+          if (rawOpts?.webPreferences?.backgroundThrottling === false) {
+            explicitNoThrottleWindows.add(win);
+          }
           try {
             hookBrowserWindowInstance(win);
           } catch (err) {

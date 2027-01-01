@@ -96,7 +96,7 @@ Y7NT 能够承诺的是**尽可能缩减技术暴露面**，并对每种模式�
 - **零依赖 ES2020 tokenizer 压缩器（`settings-ui-compact.ts`）：** O(n) 词法级移除注释、空行与多余空白，完整保留正则、模板字符串与 ASI 语义。
 - **跳过冗余写入与瘦身编码：** 默认字段省略、前缀编码、字节比对与 SHA-256 跳过写入。
 - **扩展轻量窗口守卫：** 对 `location.search`、`document.title`、`devtools://`、`image-viewer`、`media-viewer` 跳过重型注入；隐藏窗口（`document.visibilityState === "hidden"`）延后初始化批次。
-- **动态 `setBackgroundThrottling`：** 在 `dom-ready`/`did-navigate` 上根据窗口角色执行 `setBackgroundThrottling(role !== "main" && role !== "chat")`。
+- **动态 `setBackgroundThrottling`：** 在 `dom-ready`/`did-navigate`/`did-navigate-in-page` 上根据窗口角色动态设置：`main`/`chat`/`tray-notification`/`tray-menu` 始终保持 `setBackgroundThrottling(false)`，确保托盘消息浮窗与菜单正常完成首次绘制和尺寸上报；仅对 `settings`/`image-viewer`/`devtools`/`login` 且未显式声明 `webPreferences.backgroundThrottling: false` 的窗口启用节流，对 `other`（预热窗口池/`lightWindow`/`hiddenWindow`/音视频通话等）保留 QQNT 原生设置。
 - **非裁剪 `rendererCssBoost`：** 可选极简 CSS 加速采用非裁剪的 `contain: style;`（取代早期可能裁剪浮层/下拉菜单的 `contain: layout style;`）。
 
 ### 有界内存、异步 I/O 与实时性能剖析
@@ -115,7 +115,7 @@ Y7NT 能够承诺的是**尽可能缩减技术暴露面**，并对每种模式�
 以下建议**不触及任何 QQ 协议**，保持最低暴露面：
 
 1. **桌面 GUI 日常使用保持 `securityProfile: "safe"`。** 如需运行 Bot，建议使用独立 Headless Profile 或显式启用 `bot` 模式/按需授权 `y7nt-bot-onebot11`。
-2. **保持 `perfBoost: true`。** 让轻量/隐藏窗口跳过或延后重型注入，并为次要窗口开启 Chromium `setBackgroundThrottling(true)`。
+2. **保持 `perfBoost: true`。** 让轻量/隐藏窗口跳过或延后重型注入，同时保持 `main`/`chat`/`tray-notification`/`tray-menu` 与 `other` 原生窗口不被强制节流，仅对 `settings`/`image-viewer`/`devtools`/`login` 按需开启 Chromium `setBackgroundThrottling(true)`。
 3. **保持 `autoThrottleSlowPlugins: true`。** 防止异常第三方 UI 插件拖慢 QQ 主线程。
 4. **按需开启 `rendererCssBoost`（默认 `false`）。** 仅在 `main`/`chat` 窗口应用非裁剪的 `contain: style;`；若个别主题出现布局异常请立即关闭。
 5. **善用诊断命令：** 定期运行 `y7nt doctor`、`y7nt status`、`y7nt logs` 与 `y7nt plugin audit`，核查 `<profile>/configs/`、`securityProfile`、守护进程状态、脱敏启动日志与插件风险项。

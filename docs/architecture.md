@@ -69,7 +69,7 @@ flowchart TD
 - **精简懒加载预加载包（`preload-bundle.ts`）：** 空懒加载包为 **`9,870 B`**（7 插件实测 **`32,390 B`**），零同步 XHR、零 `sendSync`，支持默认值/`_PP` 省略、前缀编码、扩展轻量窗口守卫（`location.search`、`document.title`、`devtools://`、`image-viewer`、`media-viewer`）、隐藏窗口延后注入以及字节/SHA-256 跳过写入。
 - **Ready 前协议权限合并：** 在 Electron `ready` 前合并 `local://`（`corsEnabled: true`）与 `y7nt://`（`bypassCSP`, CORS）；`y7nt://internal/settings-ui.js` 通过 `lazyVirtualAssets` 异步按需读取，避免常驻约 114 KB 堆内存。
 - **零通配符 `compat-ipc` 与 `IpcPacketPredicate`：** `anyList` 与 `cmdMap` 为空时仅注册定向频道监听器（按需自动升降级）。`IpcPacketPredicate` 在 `AsyncLocalStorage.run`、`Set`、`Date.now()`、`slice()` 与 `Object.freeze()` **之前**完成过滤。
-- **窗口追踪器与动态节流：** O(1) `getById`/`getByWebContentsId` 查询且不持有已销毁句柄；在 `dom-ready`/`did-navigate` 上动态评估 `setBackgroundThrottling(role !== "main" && role !== "chat")`。
+- **窗口追踪器与动态节流：** O(1) `getById`/`getByWebContentsId` 查询且不持有已销毁句柄；在 `dom-ready`/`did-navigate`/`did-navigate-in-page` 上动态评估节流：`main`/`chat`/`tray-notification`/`tray-menu` 始终保持 `setBackgroundThrottling(false)`，仅对 `settings`/`image-viewer`/`devtools`/`login`（且未显式传入 `webPreferences.backgroundThrottling: false`）执行节流，对 `other` 窗口池保留 QQNT 原生配置。
 - **压缩三标签页设置面板（`settings-ui-compact.ts`）：** 零依赖 ES2020 tokenizer 压缩 + Shadow DOM 样式压缩（**`107,797 B` raw / `29,128 B` gz**），提供 **`Y7NT 信息`**、**`插件管理`** 与 **`插件商店`**，涵盖权限提示徽标与授权弹窗、`replaces` 冲突一键禁用、声明式 `configSchema` 表单、拖拽安装、键盘导航（`/`、`Esc`）、无障碍弹窗、富插件卡片（含实时 `慢调用` 告警）与脱敏 `复制诊断信息`。
 
 ## Layer 3 — 插件运行时、`@y7nt/sdk`、`@y7nt/plugin-market` 与 `@y7nt/cli`

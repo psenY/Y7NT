@@ -392,6 +392,72 @@ describe("perf/ipc-bus & compat-ipc", () => {
     assert.equal(stats.activeTransforms, 0);
   });
 
+  it("normalizes legacy qwqnt-ipc-interceptor / lite-tools@4.1.0 replace args without duplicating channel", () => {
+    const rawBus = createIpcBus({ auditPassThrough: false });
+    const interceptor = createLiveIpcInterceptor(rawBus);
+    let sentArgs;
+    const wc = {
+      id: 77,
+      send(channel, ...args) {
+        sentArgs = [channel, ...args];
+      },
+      emit() {
+        return true;
+      },
+      _events: {},
+    };
+    rawBus.attachWebContents(wc);
+
+    let receivedArgs;
+    const session = {
+      _events: {
+        "-ipc-message": (_evt, _internal, ch, args) => {
+          receivedArgs = { ch, args };
+        },
+      },
+      emit(event, ...args) {
+        const fn = this._events[event];
+        return fn ? fn(...args) : false;
+      },
+    };
+    rawBus.attachSession(session);
+
+    // 1. Outbound lite-tools@4.1.0 contract: { action: "replace", args: [channel, meta, mutatedPayload] }
+    const offSend = interceptor.interceptIpcSend("RM_IPCFROM_MAIN2", (...fullArgs) => {
+      const next = [...fullArgs];
+      next[2] = { ...next[2], tag: "lite-tools-4.1" };
+      return { action: "replace", args: next };
+    });
+    const meta = { callbackId: "cb-1" };
+    wc.send("RM_IPCFROM_MAIN2", meta, { tag: "orig" });
+    assert.deepEqual(sentArgs, ["RM_IPCFROM_MAIN2", meta, { tag: "lite-tools-4.1" }]);
+    offSend();
+
+    // 2. Payload-only outbound replace continues working cleanly
+    const offPayloadOnly = interceptor.interceptIpcSend("RM_IPCFROM_MAIN2", () => ({
+      action: "replace",
+      args: [{ tag: "payload-only" }],
+    }));
+    wc.send("RM_IPCFROM_MAIN2", { tag: "before" });
+    assert.deepEqual(sentArgs, ["RM_IPCFROM_MAIN2", { tag: "payload-only" }]);
+    offPayloadOnly();
+
+    // 3. Inbound Electron 40 contract: { action: "replace", args: [evt, false, channel, [meta, mutatedPayload]] }
+    const offRecv = interceptor.interceptIpcReceive("RM_IPCFROM_RENDERER2", (evt, internal, ch, args) => ({
+      action: "replace",
+      args: [evt, internal, ch, [args[0], { ...args[1], inbound: "rewritten" }]],
+    }));
+    const fakeEvt = { sender: { id: 77 } };
+    session.emit("-ipc-message", fakeEvt, false, "RM_IPCFROM_RENDERER2", [meta, { inbound: "orig" }]);
+    assert.deepEqual(receivedArgs, {
+      ch: "RM_IPCFROM_RENDERER2",
+      args: [meta, { inbound: "rewritten" }],
+    });
+    offRecv();
+
+    interceptor.dispose();
+  });
+
   it("circular audit ring buffer preserves chronological order, limit, wrap-around eviction, and clearAuditLog()", async () => {
     const bus = createIpcBus({ maxAuditEntries: 5, auditPassThrough: true });
 

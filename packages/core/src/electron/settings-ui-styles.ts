@@ -1,5 +1,5 @@
 /**
- * Y7NT v1.2.1 Settings UI design tokens, CSS stylesheet, and inline SVG icons.
+ * Y7NT v1.2.2 Settings UI design tokens, CSS stylesheet, and inline SVG icons.
  *
  * Pure ES2020 string constants with:
  *   - zero Node imports

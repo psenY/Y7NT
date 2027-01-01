@@ -170,6 +170,38 @@ function interpretLegacyDecision(
   return { action: "pass" };
 }
 
+function normalizeLegacyReplacedArgs(
+  direction: "down" | "up",
+  channel: string,
+  replacedArgs: unknown[],
+): unknown[] {
+  if (direction === "down") {
+    // Upstream qwqnt-ipc-interceptor / lite-tools@4.1.0 returns full
+    // webContents.send args `[channel, ...payload]`; strip leading channel so
+    // ipc-bus does not emit `(channel, channel, ...payload)`.
+    if (replacedArgs.length > 0 && replacedArgs[0] === channel) {
+      return replacedArgs.slice(1);
+    }
+    return replacedArgs;
+  }
+  if (
+    replacedArgs.length === 4 &&
+    typeof replacedArgs[1] === "boolean" &&
+    replacedArgs[2] === channel &&
+    Array.isArray(replacedArgs[3])
+  ) {
+    return replacedArgs[3] as unknown[];
+  }
+  if (
+    replacedArgs.length === 3 &&
+    replacedArgs[1] === channel &&
+    Array.isArray(replacedArgs[2])
+  ) {
+    return replacedArgs[2] as unknown[];
+  }
+  return replacedArgs;
+}
+
 export function createLiveIpcInterceptor(
   ipcBus: ExtendedIpcBus,
   onError?: (err: unknown, context: string) => void,
@@ -377,7 +409,11 @@ export function createLiveIpcInterceptor(
             return interpreted;
           }
           if (interpreted.action === "replace") {
-            workingArgs = interpreted.args;
+            workingArgs = normalizeLegacyReplacedArgs(
+              direction,
+              packet.channel,
+              interpreted.args,
+            );
             replaced = true;
           }
         } catch (err) {

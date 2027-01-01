@@ -6,6 +6,18 @@
 
 ## [Unreleased]
 
+## [1.2.2] - 2027-01-01
+
+修复 QQNT `9.9.39+` 托盘图标悬停消息浮窗消失问题，并修复 `compat-ipc` 对 `lite-tools@4.1.0` `replace` 参数格式的兼容缺陷。
+
+### Fixed
+- **修复托盘消息浮窗与隐藏窗口被强制节流（`packages/core/src/launcher/electron-bridge.ts`）：** 此前 `applyBackgroundThrottling` 在 `perfBoost` 模式下对所有非 `main`/`chat` 窗口调用 `setBackgroundThrottling(true)`，导致隐藏创建的 `TrayNotificationWindow`（`#/tray-notification`）、`TrayMenuWindow`（`#/tray-menu`）以及预热 `#/blank` 窗口池、`lightWindow`、`hiddenWindow`、`exBaseEmptyWindow` 和音视频通话窗口在 Chromium 中挂起首次绘制（`first-contentful-paint`），阻断 `trayApi.layoutNotificationWindow` → `showInactive()` 链路。现改为对 `main`/`chat`/`tray-notification`/`tray-menu` 保持 `setBackgroundThrottling(false)`，仅对 `settings`/`image-viewer`/`devtools`/`login` 且未显式声明 `webPreferences.backgroundThrottling: false` 的窗口启用节流，对 `other` 窗口保留 QQNT 原生配置。
+- **补齐页内路由监听（`packages/core/src/launcher/electron-bridge.ts`）：** 在 `dom-ready`、`did-navigate` 之外新增 `did-navigate-in-page` 监听并在销毁/分离时同步移除，确保从 `#/blank` 池页内切换到 `#/tray-notification`、`#/tray-menu` 等路由的窗口也能及时应用正确的节流策略。
+- **修复 `compat-ipc` `replace` 返回完整参数数组时的参数错位（`packages/core/src/launcher/compat-ipc.ts`）：** 新增 `normalizeLegacyReplacedArgs`，兼容上游 `qwqnt-ipc-interceptor` 与 `lite-tools@4.1.0` 的 `interceptIpcSend` 返回 `[channel, ...payload]` 及 `interceptIpcReceive` 返回 `[event, internal, channel, payloadArgs]` 的契约，避免向 `ipc-bus` 重复传入频道名导致下游参数右移。
+
+### Verified
+- 更新 `llqqnt-v4-parity.test.mjs` 覆盖 `tray-notification`/`tray-menu`/`other`/显式 `backgroundThrottling: false` 与 `#/blank` → `#/tray-notification` 页内路由回归用例，并在 `perf-benchmark.test.mjs` 新增 `lite-tools@4.1.0` `replace` 参数归一化回归测试。
+
 ## [1.2.1] - 2027-01-01
 
 设置面板去 AI 化与原生 QQNT 风格改版：围绕日常使用重构信息层级与交互文案，对齐 QQNT / LiteLoaderQQNT 原生设置页视觉习惯，减少视觉噪音并让关键开关更直白可控。
