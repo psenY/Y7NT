@@ -971,7 +971,7 @@ describe("launcher/settings-ipc-and-bundle", () => {
       const state = await getState({});
       const stateJson = JSON.stringify(state);
       assert.equal(stateJson.includes(readyState.router.token), false, "getState must NEVER leak raw Bearer token");
-      assert.equal(state.y7ntVersion, "1.1.4");
+      assert.equal(state.y7ntVersion, "1.2.0");
       assert.equal(state.wrapperLoaded, false);
       assert.equal(state.engineAttached, false);
       assert.equal(state.sessionAttached, false);
@@ -1145,7 +1145,7 @@ describe("launcher/v02-truthful-flags-and-vue-gating", () => {
       const bundleCode = readFileSync(handle.bundlePath, "utf8");
       assert.ok(bundleCode.includes("__y7ntBootMeta"));
       assert.ok(bundleCode.includes('"installVueHelper":false'));
-      assert.ok(bundleCode.includes('"version":"1.1.4"'));
+      assert.ok(bundleCode.includes('"version":"1.2.0"'));
       assert.equal(bundleCode.includes("__y7ntVueMountRegistry"), false);
       assert.equal(bundleCode.includes("y7nt.vue.hook.installed"), false, "vueHookSource must be omitted when installVueHelper is false");
       const bundleWithoutVueBytes = Buffer.byteLength(bundleCode, "utf8");
@@ -1478,7 +1478,7 @@ describe("launcher/v06-safe-mode-and-perf", () => {
       // y7nt:settings:getState includes securityProfile, config, perf, and zero raw token
       const getState = mock.ipcHandlers.get("y7nt:settings:getState");
       const state = await getState({});
-      assert.equal(state.y7ntVersion, "1.1.4");
+      assert.equal(state.y7ntVersion, "1.2.0");
       assert.equal(state.securityProfile, "safe");
       assert.equal(state.hasRouterToken, false);
       assert.deepEqual(state.config, {
@@ -1486,6 +1486,7 @@ describe("launcher/v06-safe-mode-and-perf", () => {
         perfBoost: true,
         autoThrottleSlowPlugins: true,
         rendererCssBoost: false,
+        autoMigrateOnUpdate: true,
       });
       assert.equal(state.perf.preloadBundleBytes, bundleBuf.byteLength);
       assert.equal(state.perf.settingsUiLazy, true);
@@ -1518,6 +1519,7 @@ describe("launcher/v06-safe-mode-and-perf", () => {
         perfBoost: true,
         autoThrottleSlowPlugins: false,
         rendererCssBoost: true,
+        autoMigrateOnUpdate: true,
       });
       const persisted = JSON.parse(readFileSync(join(profileDir, "configs", "y7nt-config.json"), "utf8"));
       assert.deepEqual(persisted, res1.config);
@@ -2564,6 +2566,110 @@ describe("launcher/m1-dual-track-permissions-and-market", () => {
       Module._load = origLoad;
       await handle.dispose();
       rmSync(profileDir, { recursive: true, force: true });
+    }
+  });
+
+  it("calls app.setAppPath, detects app-asar bootstrapMode, and runs cross-version migrator with before-quit flush", async () => {
+    const tempDir = makeTempDir("y7nt-xv-launcher-");
+    const { packMiniAsar, writeAppAsarShimAtomic, inspectMiniAsar } = require("../dist/boot/index.cjs");
+    try {
+      const profileDir = join(tempDir, "profile");
+      const versionsDir = join(tempDir, "versions");
+      const curResources = join(versionsDir, "9.9.33-51728", "resources");
+      const curApp = join(curResources, "app");
+      const nextResources = join(versionsDir, "9.9.39-56224", "resources");
+      const nextApp = join(nextResources, "app");
+      const fakeEntry = join(tempDir, "fake-launcher.cjs");
+      mkdirSync(curApp, { recursive: true });
+      mkdirSync(nextApp, { recursive: true });
+      writeFileSync(fakeEntry, "// entry\n", "utf8");
+      for (const [appDir, ver] of [
+        [curApp, "9.9.33-51728"],
+        [nextApp, "9.9.39-56224"],
+      ]) {
+        writeFileSync(
+          join(appDir, "package.json"),
+          JSON.stringify({ name: "qq", version: ver, main: "./application.asar/app_launcher/index.js" }),
+          "utf8",
+        );
+        writeFileSync(
+          join(appDir, "application.asar"),
+          packMiniAsar({ "app_launcher/index.js": "module.exports = {};\n" }),
+        );
+      }
+      writeFileSync(
+        join(versionsDir, "config.json"),
+        JSON.stringify({ curVersion: "9.9.33-51728", readyVersion: "9.9.39-56224" }),
+        "utf8",
+      );
+      writeAppAsarShimAtomic(curResources, {
+        versionAppDir: curApp,
+        entryPath: fakeEntry,
+        profilePath: profileDir,
+      });
+
+      // 1. Inactive process (QQEX.exe) still gets safe app.setAppPath(resources/app)
+      const inactiveSetCalls = [];
+      const inactiveMock = createMockElectron();
+      inactiveMock.electronModule.app.getAppPath = () => join(curResources, "app.asar");
+      inactiveMock.electronModule.app.setAppPath = (p) => inactiveSetCalls.push(p);
+      const inactiveHandle = startLiveLauncher({
+        profileOverride: profileDir,
+        resourcesPath: curResources,
+        env: { Y7NT_ENTRY_PATH: fakeEntry },
+        chainToQQ: false,
+        electronModule: inactiveMock.electronModule,
+        process: { execPath: "C:\\QQ\\QQEX.exe", argv: ["QQEX.exe"], processType: "browser" },
+      });
+      assert.equal(inactiveHandle.activated, false);
+      assert.deepEqual(inactiveSetCalls, [curApp]);
+      await inactiveHandle.dispose();
+
+      // 2. Activated process detects app-asar even after shim called setAppPath(curApp),
+      //    migrates readyVersion, persists metadata, logs Watching INFO, and flushes on before-quit
+      const activeSetCalls = [];
+      const activeMock = createMockElectron();
+      activeMock.electronModule.app.getAppPath = () => curApp;
+      activeMock.electronModule.app.setAppPath = (p) => activeSetCalls.push(p);
+      const handle = startLiveLauncher({
+        profileOverride: profileDir,
+        resourcesPath: curResources,
+        mode: "gui",
+        securityProfile: "safe",
+        env: { Y7NT_ENTRY_PATH: fakeEntry },
+        chainToQQ: false,
+        electronModule: activeMock.electronModule,
+        process: { execPath: "C:\\QQ\\QQ.exe", argv: ["QQ.exe"], processType: "browser" },
+      });
+      try {
+        const readyState = await handle.ready;
+        assert.deepEqual(activeSetCalls, [curApp]);
+        assert.equal(readyState.runtime.bootstrapMode, "app-asar");
+        assert.equal(readyState.runtime.crossVersion?.enabled, true);
+        assert.equal(readyState.runtime.crossVersion?.currentVersion, "9.9.33-51728");
+        assert.ok(readyState.runtime.crossVersion?.migratedVersions.includes("9.9.39-56224"));
+        assert.equal(inspectMiniAsar(join(nextResources, "app.asar")).isY7ntManaged, true);
+
+        // Unpack another version and trigger before-quit flush
+        const quitResources = join(versionsDir, "9.9.40-57000", "resources");
+        const quitApp = join(quitResources, "app");
+        mkdirSync(quitApp, { recursive: true });
+        writeFileSync(
+          join(quitApp, "package.json"),
+          JSON.stringify({ name: "qq", version: "9.9.40-57000", main: "./application.asar/app_launcher/index.js" }),
+          "utf8",
+        );
+        writeFileSync(
+          join(quitApp, "application.asar"),
+          packMiniAsar({ "app_launcher/index.js": "module.exports = {};\n" }),
+        );
+        activeMock.electronModule.app.emit("before-quit");
+        assert.equal(inspectMiniAsar(join(quitResources, "app.asar")).isY7ntManaged, true);
+      } finally {
+        await handle.dispose();
+      }
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
     }
   });
 });

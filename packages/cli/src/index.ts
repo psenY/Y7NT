@@ -27,8 +27,22 @@ import {
 } from "./dev";
 import { formatDoctorReport, runDoctor } from "./doctor";
 import { scaffoldPlugin, type PluginTemplate } from "./init";
-import { formatLaunchPlan, runZeroDiskLaunch, type LaunchMode } from "./launch";
-import { linkLauncher, unlinkLauncher } from "./link";
+import {
+  formatLaunchPlan,
+  formatSmartLaunchPlan,
+  runSmartLaunch,
+  runZeroDiskLaunch,
+  type LaunchMode,
+} from "./launch";
+import { linkLauncher, syncAllQqVersions, unlinkLauncher, type LinkMode } from "./link";
+import {
+  disablePersist,
+  enablePersist,
+  formatPersistDisableResult,
+  formatPersistEnableResult,
+  formatPersistStatus,
+  getPersistStatus,
+} from "./persist";
 import { ensureProfileDirs, formatSetupReport, resolveDefaultLauncherEntry, runSetup } from "./setup";
 import { formatLogsReport, readBootLogs } from "./logs";
 import { formatMigrateResult, migrateProfile } from "./migrate";
@@ -68,7 +82,7 @@ import {
 } from "./status";
 
 import { existsSync, realpathSync } from "node:fs";
-import { resolve } from "node:path";
+import { join, resolve } from "node:path";
 
 export {
   DEFAULT_OFFICIAL_REGISTRY_URL,
@@ -183,13 +197,51 @@ export {
 export {
   linkLauncher,
   unlinkLauncher,
+  syncAllQqVersions,
+  isStockAppAsarLayout,
   BACKUP_SUFFIX,
   LAUNCHER_MARKER,
+  type LinkMode,
   type LinkOptions,
   type LinkResult,
   type UnlinkOptions,
   type UnlinkResult,
+  type SyncVersionsOptions,
+  type SyncVersionsReport,
 } from "./link";
+
+export {
+  PERSIST_SYNC_SCRIPT_NAME,
+  PERSIST_VBS_LAUNCHER_NAME,
+  PERSIST_SH_LAUNCHER_NAME,
+  PERSIST_SHORTCUT_MANIFEST_NAME,
+  PERSIST_STATE_NAME,
+  WINDOWS_RUN_KEY,
+  WINDOWS_RUN_VALUE_NAME,
+  generateSyncScriptSource,
+  generateVbsLauncherSource,
+  generateShLauncherSource,
+  enablePersist,
+  getPersistStatus,
+  disablePersist,
+  formatPersistStatus,
+  formatPersistEnableResult,
+  formatPersistDisableResult,
+  type PersistCommandResult,
+  type PersistCommandRunner,
+  type ShortcutMetadata,
+  type ShortcutWriteSpec,
+  type ShortcutAdapter,
+  type ShortcutBackupEntry,
+  type ShortcutBackupManifest,
+  type PersistSyncState,
+  type SyncScriptOptions,
+  type PersistCommonOptions,
+  type EnablePersistOptions,
+  type PersistStatusResult,
+  type EnablePersistResult,
+  type DisablePersistResult,
+} from "./persist";
 
 export {
   migrateProfile,
@@ -202,11 +254,17 @@ export {
 export {
   buildZeroDiskLaunchPlan,
   runZeroDiskLaunch,
+  buildSmartLaunchPlan,
+  runSmartLaunch,
   formatLaunchPlan,
+  formatSmartLaunchPlan,
   type LaunchMode,
   type LaunchOptions,
   type LaunchPlan,
   type LaunchResult,
+  type SmartLaunchOptions,
+  type SmartLaunchPlan,
+  type SmartLaunchResult,
 } from "./launch";
 
 export {
@@ -310,15 +368,17 @@ const DEFAULT_IO: CliIO = {
 const GLOBAL_BOOLEAN_FLAGS = new Set(["help", "version"]);
 
 const COMMAND_BOOLEAN_FLAGS: Readonly<Record<string, ReadonlySet<string>>> = {
-  setup: new Set(["dry-run", "json"]),
+  setup: new Set(["dry-run", "json", "persist", "autostart", "shortcuts"]),
   init: new Set(["bot", "ui", "force"]),
   doctor: new Set(["json", "fix", "strict"]),
   status: new Set(["json"]),
   config: new Set(["json"]),
   logs: new Set(["json"]),
+  link: new Set(["force"]),
   unlink: new Set(["force"]),
+  persist: new Set(["autostart", "shortcuts", "dry-run", "json"]),
   migrate: new Set(["skip-redirect-pic", "dry-run"]),
-  launch: new Set(["zero-disk", "dry-run"]),
+  launch: new Set(["zero-disk", "dry-run", "json"]),
   daemon: new Set(["standalone", "foreground", "hmr", "json"]),
   dev: new Set(["json"]),
   plugin: new Set([
@@ -408,7 +468,8 @@ function getHelpText(): string {
     "",
     "用法：",
     "  y7nt --version | -v",
-    "  y7nt setup [--qq-dir <dir>] [--profile <dir>] [--entry <path>] [--dry-run] [--json]",
+    "  y7nt setup [--qq-dir <dir>] [--profile <dir>] [--entry <path>] [--persist] [--no-autostart] [--no-shortcuts] [--dry-run] [--json]",
+    "  y7nt persist enable|status|disable [--qq-dir <dir>] [--profile <dir>] [--entry <path>] [--no-autostart] [--no-shortcuts] [--dry-run] [--json]",
     "  y7nt init [dir] [--bot | --ui] [--id <id>] [--name <name>] [--force]",
     "  y7nt doctor [--qq-dir <dir>] [--profile <dir>] [--fix] [--strict] [--json]",
     "  y7nt status [--qq-dir <dir>] [--profile <dir>] [--json]",
@@ -430,23 +491,25 @@ function getHelpText(): string {
     "  y7nt plugin reload <id> [--profile <dir>] [--hmr-url <ws://127.0.0.1:...>] [--token <bearer>] [--json]",
     "  y7nt dev --watch <pluginDir> [--profile <dir>] [--debounce-ms 250] [--hmr-url <ws://...>] [--token <bearer>]",
     "  y7nt market list [--source official|community] [--mirror direct|gh-proxy|ghfast|ghproxy-net|<url>] [--no-auto-fallback-mirror] [--registry <url>] [--category <cat>] [--json]",
-    "  y7nt link --app-dir <QQNT根目录或resources/app> --entry <entry.js> [--profile <dir>]",
-    "  y7nt unlink --app-dir <QQNT根目录或resources/app> [--force]",
+    "  y7nt link --app-dir <QQNT根目录或resources/app> --entry <entry.js> [--profile <dir>] [--mode auto|app-asar|app-launcher] [--force]",
+    "  y7nt unlink --app-dir <QQNT根目录或resources/app> [--mode auto|app-asar|app-launcher] [--force]",
     "  y7nt migrate --from <dir> [--to <dir>] [--skip-redirect-pic] [--dry-run]",
-    "  y7nt launch --zero-disk --qq <QQ.exe> [--profile <dir>] [--mode gui|headless] [--dry-run]  (实验性)",
+    "  y7nt launch [--qq <QQ.exe> | --qq-dir <dir>] [--profile <dir>] [--entry <path>] [--dry-run] [--json] [-- <QQ参数...>]",
+    "  y7nt launch --zero-disk --qq <QQ.exe> [--profile <dir>] [--mode gui|headless] [--dry-run]  (实验性，QQNT.dll 拦截 NODE_OPTIONS)",
     "  y7nt daemon start|status|stop [--profile <dir>] [--standalone[=false]] [--port <port>] [--foreground] [--json]",
     "  y7nt help",
     "",
     "说明：",
-    "  - `setup` 一键检测 QQNT、初始化配置目录并链接 app_launcher/index.js（可加 --dry-run 预览）。",
-    "  - `doctor` 默认严格只读，不输出明文 Token；`--fix` 自动补齐目录并在 QQNT 更新后重连启动器；`--strict` 在检测异常时返回退出码 1。",
+    "  - `setup` 一键检测 QQNT、初始化配置目录并优先采用签名安全的 resources/app.asar 链接（加 --persist 同时启用跨版本守护，可加 --dry-run 预览）。",
+    "  - `persist enable|status|disable` 管理零依赖自愈同步脚本（y7nt-sync.cjs）、静默启动器（y7nt-launch.vbs/.sh）、Windows 登录自启及快捷方式备份接管，绝不修改 QQNT 二进制或 package.json。",
+    "  - `doctor` 默认严格只读，不输出明文 Token；`--fix` 自动补齐目录、升级/重连启动器并同步所有有效 QQNT 版本；`--strict` 在检测异常时返回退出码 1。",
     "  - `status`、`logs`、`plugin audit` 均为只读诊断，`logs` 自动脱敏 Bearer/token/authorization 凭据。",
     "  - `plugin install official/<id>` 从官方插件仓库拉取并强制校验 SHA-256（校验失败绝不回退安装）。",
     "  - `plugin reload` 默认通过 Daemon Named Pipe / UDS 触发热重载（退出码：0 已热重载，2 待重启，1 失败）；`--hmr-url` 仅接受 loopback 并强制通过 Authorization: Bearer 头鉴权（禁止 `?token=`）。",
     "  - `dev --watch` 自动忽略 node_modules/.git/*.tmp/*.swp/*.bak，执行 250ms 防抖与构建就绪稳定探测（120ms），并对 EBUSY/EACCES 自动退避重试。",
-    "  - `link`/`unlink` 仅管理纯 JS 的 app_launcher/index.js 并保留 .bak-y7nt 备份，拒绝覆盖已被 QQNT 更新覆盖的文件（除非加 --force）。",
-    "  - `launch --zero-disk` 为实验性模式：仅设置子进程作用域 NODE_OPTIONS，不改全局环境与磁盘。",
-    "  - 零二进制补丁（永不修改 QQNT.dll / WINMM.dll 等任何二进制文件）。",
+    "  - `link`/`unlink` 默认对原版 QQNT 使用独立的 resources/app.asar 垫片（不修改 resources/app/package.json 或 application.asar）；对旧版 app_launcher 布局保留 .bak-y7nt 备份，拒绝覆盖已被 QQNT 更新覆盖的文件（除非加 --force）。",
+    "  - `launch` 默认自愈同步所有版本后启动原版签名 QQ.exe；`--zero-disk` 为实验性模式（注：新版 QQNT.dll 会拦截 NODE_OPTIONS=--require）。",
+    "  - 零二进制补丁（永不修改 QQNT.dll / WINMM.dll / application.asar 等任何二进制文件）。",
   ].join("\n");
 }
 
@@ -500,6 +563,9 @@ export async function runCli(
           qqDir,
           profile: profileDir,
           entry,
+          persist: Boolean(flags.get("persist")),
+          autostart: flags.get("autostart") !== false,
+          shortcuts: flags.get("shortcuts") !== false,
           dryRun: Boolean(flags.get("dry-run")),
         });
         if (flags.get("json")) {
@@ -508,6 +574,67 @@ export async function runCli(
           io.stdout(formatSetupReport(res));
         }
         return res.ok ? 0 : 1;
+      }
+
+      case "persist": {
+        const sub = positionals[0] ?? "status";
+        const qqDir =
+          typeof flags.get("qq-dir") === "string"
+            ? (flags.get("qq-dir") as string)
+            : undefined;
+        const profileDir =
+          typeof flags.get("profile") === "string"
+            ? (flags.get("profile") as string)
+            : undefined;
+        const entry =
+          typeof flags.get("entry") === "string"
+            ? (flags.get("entry") as string)
+            : undefined;
+        const dryRun = Boolean(flags.get("dry-run"));
+        if (sub === "enable") {
+          const res = enablePersist({
+            qqDir,
+            profile: profileDir,
+            entry,
+            autostart: flags.get("autostart") !== false,
+            shortcuts: flags.get("shortcuts") !== false,
+            dryRun,
+          });
+          if (flags.get("json")) {
+            io.stdout(JSON.stringify(res, null, 2));
+          } else {
+            io.stdout(formatPersistEnableResult(res));
+          }
+          return res.ok ? 0 : 1;
+        }
+        if (sub === "status") {
+          const res = getPersistStatus({
+            qqDir,
+            profile: profileDir,
+          });
+          if (flags.get("json")) {
+            io.stdout(JSON.stringify(res, null, 2));
+          } else {
+            io.stdout(formatPersistStatus(res));
+          }
+          return 0;
+        }
+        if (sub === "disable") {
+          const res = disablePersist({
+            profile: profileDir,
+            dryRun,
+          });
+          if (flags.get("json")) {
+            io.stdout(JSON.stringify(res, null, 2));
+          } else {
+            io.stdout(formatPersistDisableResult(res));
+          }
+          return res.ok ? 0 : 1;
+        }
+        io.stderr(
+          `Unknown persist subcommand: "${sub}". Expected enable, status, or disable.`,
+        );
+        return 1;
       }
 
       case "init": {
@@ -552,20 +679,36 @@ export async function runCli(
           for (const dir of createdDirs) {
             fixedActions.push(`已创建配置子目录：${dir}`);
           }
+          const entryPath =
+            typeof flags.get("entry") === "string"
+              ? resolve(flags.get("entry") as string)
+              : resolveDefaultLauncherEntry();
           if (report.versionAppDir && report.launcherStatus.state !== "active") {
-            const entryPath =
-              typeof flags.get("entry") === "string"
-                ? resolve(flags.get("entry") as string)
-                : resolveDefaultLauncherEntry();
             if (entryPath && existsSync(entryPath)) {
-              const linkRes = linkLauncher(report.versionAppDir, entryPath, report.profile.root);
+              const linkRes = linkLauncher(report.versionAppDir, entryPath, report.profile.root, {
+                mode: "auto",
+              });
               fixedActions.push(
-                `已重新链接启动器：${linkRes.launcherPath} -> ${linkRes.entryPath}` +
+                `已重新链接启动器（${linkRes.mode}）：${linkRes.launcherPath} -> ${linkRes.entryPath}` +
                   (linkRes.createdBackup && linkRes.backupPath ? `（已备份: ${linkRes.backupPath}）` : ""),
               );
               report = runDoctor({ qqDir: qqDir ?? report.qqInstallDir, profile: report.profile.root });
             } else {
               fixedActions.push("未找到有效的 launcher.cjs，跳过自动重连（可通过 --entry 指定）。");
+            }
+          }
+          if (
+            report.qqInstallDir &&
+            existsSync(join(report.qqInstallDir, "versions", "config.json")) &&
+            entryPath &&
+            existsSync(entryPath)
+          ) {
+            const syncRes = syncAllQqVersions(report.qqInstallDir, entryPath, report.profile.root);
+            if (syncRes.migrated.length > 0) {
+              fixedActions.push(`已同步跨版本 app.asar：${syncRes.migrated.join(", ")}`);
+            }
+            if (syncRes.permissionDenied) {
+              fixedActions.push("权限不足，无法同步部分 QQNT 版本目录（请检查目录权限或以管理员权限运行）。");
             }
           }
         }
@@ -1165,13 +1308,21 @@ export async function runCli(
           typeof flags.get("profile") === "string"
             ? (flags.get("profile") as string)
             : undefined;
+        const rawMode = flags.get("mode");
+        const mode: LinkMode | undefined =
+          rawMode === "app-asar" || rawMode === "app-launcher" || rawMode === "auto"
+            ? rawMode
+            : undefined;
         if (!appDir || !entry) {
-          io.stderr("Usage: y7nt link --app-dir <resources/app> --entry <entry.js> [--profile <dir>]");
+          io.stderr("Usage: y7nt link --app-dir <QQNT根目录或resources/app> --entry <entry.js> [--profile <dir>] [--mode auto|app-asar|app-launcher] [--force]");
           return 1;
         }
-        const res = linkLauncher(appDir, entry, profile);
+        const res = linkLauncher(appDir, entry, profile, {
+          mode,
+          force: Boolean(flags.get("force")),
+        });
         io.stdout(
-          `[${res.action}] ${res.launcherPath} -> ${res.entryPath}` +
+          `[${res.action}] (${res.mode}) ${res.launcherPath} -> ${res.entryPath}` +
             (res.createdBackup && res.backupPath ? ` (backup: ${res.backupPath})` : ""),
         );
         return 0;
@@ -1182,12 +1333,20 @@ export async function runCli(
           typeof flags.get("app-dir") === "string"
             ? (flags.get("app-dir") as string)
             : positionals[0];
+        const rawMode = flags.get("mode");
+        const mode: LinkMode | undefined =
+          rawMode === "app-asar" || rawMode === "app-launcher" || rawMode === "auto"
+            ? rawMode
+            : undefined;
         if (!appDir) {
-          io.stderr("Usage: y7nt unlink --app-dir <QQNT根目录或resources/app> [--force]");
+          io.stderr("Usage: y7nt unlink --app-dir <QQNT根目录或resources/app> [--mode auto|app-asar|app-launcher] [--force]");
           return 1;
         }
-        const res = unlinkLauncher(appDir, { force: Boolean(flags.get("force")) });
-        io.stdout(`[${res.action}] ${res.message}`);
+        const res = unlinkLauncher(appDir, {
+          mode,
+          force: Boolean(flags.get("force")),
+        });
+        io.stdout(`[${res.action}] (${res.mode}) ${res.message}`);
         return 0;
       }
 
@@ -1218,22 +1377,58 @@ export async function runCli(
         const qqPath =
           typeof flags.get("qq") === "string"
             ? (flags.get("qq") as string)
-            : positionals[0];
-        if (!flags.get("zero-disk") || !qqPath) {
-          io.stderr("Usage: y7nt launch --zero-disk --qq <QQ.exe> [--profile <dir>] [--mode gui|headless] [--dry-run] (EXPERIMENTAL)");
-          return 1;
+            : undefined;
+        const qqDir =
+          typeof flags.get("qq-dir") === "string"
+            ? (flags.get("qq-dir") as string)
+            : undefined;
+        const profileDir =
+          typeof flags.get("profile") === "string"
+            ? (flags.get("profile") as string)
+            : undefined;
+        const entryPath =
+          typeof flags.get("entry") === "string"
+            ? (flags.get("entry") as string)
+            : undefined;
+        const dryRun = Boolean(flags.get("dry-run"));
+
+        if (flags.get("zero-disk")) {
+          const targetQq = qqPath ?? positionals[0];
+          if (!targetQq) {
+            io.stderr("Usage: y7nt launch --zero-disk --qq <QQ.exe> [--profile <dir>] [--mode gui|headless] [--dry-run] (EXPERIMENTAL)");
+            return 1;
+          }
+          const rawMode = flags.get("mode");
+          const mode: LaunchMode = rawMode === "headless" ? "headless" : "gui";
+          const res = runZeroDiskLaunch({
+            zeroDisk: true,
+            qqPath: targetQq,
+            profile: profileDir,
+            mode,
+            entryPath,
+            dryRun,
+          });
+          if (flags.get("json")) {
+            io.stdout(JSON.stringify(res, null, 2));
+          } else {
+            io.stdout(formatLaunchPlan(res.plan, res.pid));
+          }
+          return 0;
         }
-        const rawMode = flags.get("mode");
-        const mode: LaunchMode = rawMode === "headless" ? "headless" : "gui";
-        const res = runZeroDiskLaunch({
-          zeroDisk: true,
+
+        const res = runSmartLaunch({
+          qqDir,
           qqPath,
-          profile: typeof flags.get("profile") === "string" ? (flags.get("profile") as string) : undefined,
-          mode,
-          entryPath: typeof flags.get("entry") === "string" ? (flags.get("entry") as string) : undefined,
-          dryRun: Boolean(flags.get("dry-run")),
+          profile: profileDir,
+          entryPath,
+          args: positionals,
+          dryRun,
         });
-        io.stdout(formatLaunchPlan(res.plan, res.pid));
+        if (flags.get("json")) {
+          io.stdout(JSON.stringify(res, null, 2));
+        } else {
+          io.stdout(formatSmartLaunchPlan(res.plan, res.pid));
+        }
         return 0;
       }
 

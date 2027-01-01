@@ -21,8 +21,14 @@ import {
   type ResolvedProfile,
   type VersionsConfigSnapshot,
 } from "@y7nt/core/boot";
+import { listConfig } from "./config";
 import { BACKUP_SUFFIX } from "./link";
 import { resolveProfileConfigFile, resolveProfileLogFile } from "./paths";
+import {
+  getPersistStatus,
+  type PersistCommandRunner,
+  type PersistStatusResult,
+} from "./persist";
 
 export type WindowsRegistryReader = (key: string) => string[];
 
@@ -39,6 +45,8 @@ export interface DoctorOptions {
   platform?: NodeJS.Platform;
   /** Optional read-only Windows registry reader override (for testing). */
   registryReader?: WindowsRegistryReader;
+  /** Optional command runner override for read-only persist status checks (for testing). */
+  commandRunner?: PersistCommandRunner;
 }
 
 export interface DetectedQqInstall {
@@ -60,7 +68,10 @@ export interface DoctorReport {
   versionsConfig?: VersionsConfigSnapshot;
   versionAppDir?: string;
   launcherStatus: BootstrapStatus;
+  launcherMode: "app-asar" | "app-launcher" | "none";
   backupPresent: boolean;
+  autoMigrateOnUpdate: boolean;
+  persist: PersistStatusResult;
   paths: {
     configPath: string;
     configSource: "configs" | "data" | "none";
@@ -215,8 +226,11 @@ export function detectQqInstall(
   for (const dir of candidates) {
     if (!existsSync(dir)) continue;
 
-    // Case 1: User passed `<ver>/resources/app` directly
-    if (existsSync(join(dir, "app_launcher"))) {
+    // Case 1: User passed `<ver>/resources/app` directly (legacy app_launcher or stock application.asar)
+    if (
+      existsSync(join(dir, "app_launcher")) ||
+      existsSync(join(dir, "application.asar"))
+    ) {
       return {
         qqInstallDir: dir,
         versionAppDir: dir,
@@ -296,15 +310,34 @@ export function runDoctor(options: DoctorOptions = {}): DoctorReport {
   const launcherStatus = adapter.inspect({
     versionAppDir: detected.versionAppDir,
   });
+  const launcherMode: "app-asar" | "app-launcher" | "none" =
+    launcherStatus.mode ??
+    (launcherStatus.adapterId === "app-asar"
+      ? "app-asar"
+      : launcherStatus.state === "active" || launcherStatus.state === "present-unconfigured"
+        ? "app-launcher"
+        : "none");
 
-  const backupPath = launcherStatus.entryPath
-    ? `${launcherStatus.entryPath}${BACKUP_SUFFIX}`
-    : undefined;
+  const cfgList = listConfig({ profile: profile.root, env });
+  const autoMigrateOnUpdate = cfgList.values.autoMigrateOnUpdate;
+  const persist = getPersistStatus({
+    profile: profile.root,
+    env,
+    platform,
+    commandRunner: options.commandRunner,
+  });
+
+  const backupPath =
+    launcherMode === "app-launcher" && launcherStatus.entryPath
+      ? `${launcherStatus.entryPath}${BACKUP_SUFFIX}`
+      : undefined;
   const backupPresent = Boolean(backupPath && existsSync(backupPath));
 
   if (detected.versionsConfig?.readyVersion) {
     warnings.push(
-      `Staged QQNT update detected (${detected.versionsConfig.readyVersion}); re-verify launcher link after update applies.`,
+      autoMigrateOnUpdate
+        ? `Staged QQNT update detected (${detected.versionsConfig.readyVersion}); autoMigrateOnUpdate is enabled (run y7nt doctor --fix or y7nt persist enable to protect immediately).`
+        : `Staged QQNT update detected (${detected.versionsConfig.readyVersion}); re-verify launcher link after update applies.`,
     );
   }
 
@@ -327,7 +360,10 @@ export function runDoctor(options: DoctorOptions = {}): DoctorReport {
     versionsConfig: detected.versionsConfig,
     versionAppDir: detected.versionAppDir,
     launcherStatus,
+    launcherMode,
     backupPresent,
+    autoMigrateOnUpdate,
+    persist,
     paths: {
       configPath: configFile.path,
       configSource:
@@ -373,10 +409,18 @@ export function formatDoctorReport(report: DoctorReport): string {
   lines.push(
     `Launcher     : ${report.launcherStatus.state} — ${report.launcherStatus.summary}`,
   );
+  lines.push(`Launcher Mode: ${report.launcherMode}`);
   if (report.launcherStatus.entryPath) {
     lines.push(`Entry Path   : ${report.launcherStatus.entryPath}`);
   }
   lines.push(`Backup       : ${report.backupPresent ? `present (${BACKUP_SUFFIX})` : "none"}`);
+  lines.push(`Auto Migrate : ${report.autoMigrateOnUpdate ? "enabled" : "disabled"}`);
+  lines.push(
+    `Persist Guard: ${report.persist.enabled ? "enabled" : "disabled"}` +
+      (report.persist.autostart.supported
+        ? ` (autostart: ${report.persist.autostart.registered ? "yes" : "no"}, shortcuts: ${report.persist.shortcuts.managedCount})`
+        : ""),
+  );
   lines.push(
     `Config Path  : ${report.paths.configPath}` +
       (report.paths.configSource === "data"

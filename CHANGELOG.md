@@ -6,6 +6,23 @@
 
 ## [Unreleased]
 
+## [1.2.0] - 2027-01-01
+
+新版 QQNT 兼容与零二进制补丁持久化版：引入签名安全 `resources/app.asar` 引导垫片与三层跨版本持久化守护，全面适配 QQNT `9.9.39-56224+`，并修复渲染进程热重载 `y7nt:` 协议 ESM 导入报错。
+
+### Added
+- **签名安全 `resources/app.asar` 引导垫片（`packages/core/src/boot/mini-asar.ts`, `packages/cli/src/link.ts`）：** 纯 JS Chromium Pickle / ASAR v1 打包与原子写入，仅写入独立的 `resources/app.asar` 垫片，**零修改** `QQ.exe`、`QQNT.dll`、`resources/app/package.json`、`application.asar`、`wrapper.node` 与 `major.node`，完全适配新版 QQNT `9.9.39-56224+` 与腾讯数字签名校验。
+- **三层零二进制补丁跨版本持久化机制：**
+  1. **运行时自动迁移（`CrossVersionMigrator`）：** 由 `autoMigrateOnUpdate`（默认 `true`）控制，监听 `versions/` 目录与 `readyVersion` 变更，在 QQ 重启前自动为新版本生成 `resources/app.asar` 垫片；
+  2. **离线更新/重装守护（`y7nt persist enable|status|disable`）：** 在 `<profile>/configs/` 维护零依赖自愈同步脚本 `y7nt-sync.cjs` 与静默启动器 `y7nt-launch.vbs` / `y7nt-launch.sh`；Windows 下注册 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Y7NTAutoSync` 登录同步并备份接管用户可写快捷方式，公共桌面不可写时保持原文件不动并回退创建用户桌面 `QQ (Y7NT).lnk`；
+  3. **一键自愈与状态诊断：** 智能 `y7nt launch` 在启动原版签名 `QQ.exe` 前自动同步全部有效版本；`y7nt doctor --fix` 自动补齐目录、重连/升级启动器并同步版本；`y7nt setup --persist` 初始化时一键启用跨版本守护。
+
+### Fixed
+- **修复渲染进程热重载 `y7nt:` 协议 ESM 导入报错（`packages/core/src/launcher/preload-bundle.ts`）：** 改由 `webFrame.executeJavaScript` 在主世界执行动态 `import()`（避免预加载隔离环境报错），同时在预加载隔离世界保留带 128-bit nonce 鉴权的 IPC 白名单桥（不暴露原始 `ipcRenderer` 或无作用域 `invoke`/`on`，epoch 推进、卸载或激活失败时立即吊销 nonce 并移除监听）；统一启动加载与热重载的 `deactivate()` / disposer / `<style data-y7nt-plugin>` 清理路径。
+
+### Verified
+- 新增 `mini-asar.test.mjs`、`cross-version.test.mjs`、`persist.test.mjs` 及 `hr-protocol-preload.test.mjs` 双世界主世界热重载与 nonce 鉴权测试。
+
 ## [1.1.4] - 2027-01-01
 
 界面排版修复版：修复约 800px 窄窗口 QQNT 设置页中的横向溢出与右侧裁切问题，并改用容器查询（`@container`）实现窄屏自适应布局。

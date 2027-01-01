@@ -22,7 +22,7 @@ import type {
 } from "@y7nt/sdk";
 import type { VersionsConfigSnapshot } from "../boot/updater-watch";
 
-export const Y7NT_VERSION = "1.1.4";
+export const Y7NT_VERSION = "1.2.0";
 export const AUTO_BOOT_SYMBOL = Symbol.for("y7nt.launcher.booted");
 export const TESTING_SYMBOL = Symbol.for("y7nt.launcher.testing");
 export const PRELOAD_GUARD_SYMBOL_KEY = "y7nt.preload.bundle.loaded";
@@ -35,6 +35,7 @@ export interface Y7NTUserConfig {
   perfBoost: boolean;
   autoThrottleSlowPlugins: boolean;
   rendererCssBoost: boolean;
+  autoMigrateOnUpdate: boolean;
 }
 
 export const DEFAULT_USER_CONFIG: Readonly<Y7NTUserConfig> = Object.freeze({
@@ -42,6 +43,7 @@ export const DEFAULT_USER_CONFIG: Readonly<Y7NTUserConfig> = Object.freeze({
   perfBoost: true,
   autoThrottleSlowPlugins: true,
   rendererCssBoost: false,
+  autoMigrateOnUpdate: true,
 });
 
 export type BootLogLevel = "INFO" | "WARN" | "ERROR";
@@ -83,6 +85,13 @@ export interface RuntimeMetadataSnapshot extends TruthfulNativeFlags {
   loadedVNextPlugins?: string[];
   skippedPlugins: string[];
   kernelGrantsActive?: boolean;
+  bootstrapMode?: "app-asar" | "app-launcher";
+  crossVersion?: {
+    enabled: boolean;
+    currentVersion?: string;
+    migratedVersions: string[];
+    lastSyncAt?: string;
+  };
   versionsConfigSnapshot?: VersionsConfigSnapshot;
 }
 
@@ -212,6 +221,9 @@ export function sanitizeUserConfigPatch(raw: unknown): Partial<Y7NTUserConfig> {
   if (typeof src.rendererCssBoost === "boolean") {
     patch.rendererCssBoost = src.rendererCssBoost;
   }
+  if (typeof src.autoMigrateOnUpdate === "boolean") {
+    patch.autoMigrateOnUpdate = src.autoMigrateOnUpdate;
+  }
   return patch;
 }
 
@@ -260,6 +272,8 @@ export function loadUserConfig(
     autoThrottleSlowPlugins:
       sanitized.autoThrottleSlowPlugins ?? DEFAULT_USER_CONFIG.autoThrottleSlowPlugins,
     rendererCssBoost: sanitized.rendererCssBoost ?? DEFAULT_USER_CONFIG.rendererCssBoost,
+    autoMigrateOnUpdate:
+      sanitized.autoMigrateOnUpdate ?? DEFAULT_USER_CONFIG.autoMigrateOnUpdate,
   };
 }
 
@@ -275,6 +289,8 @@ export function saveUserConfig(
     autoThrottleSlowPlugins:
       cleanPatch.autoThrottleSlowPlugins ?? existing.autoThrottleSlowPlugins,
     rendererCssBoost: cleanPatch.rendererCssBoost ?? existing.rendererCssBoost,
+    autoMigrateOnUpdate:
+      cleanPatch.autoMigrateOnUpdate ?? existing.autoMigrateOnUpdate,
   };
   atomicWriteFile(configPath, JSON.stringify(next, null, 2));
   return next;
@@ -292,6 +308,8 @@ export async function saveUserConfigAsync(
     autoThrottleSlowPlugins:
       cleanPatch.autoThrottleSlowPlugins ?? existing.autoThrottleSlowPlugins,
     rendererCssBoost: cleanPatch.rendererCssBoost ?? existing.rendererCssBoost,
+    autoMigrateOnUpdate:
+      cleanPatch.autoMigrateOnUpdate ?? existing.autoMigrateOnUpdate,
   };
   await atomicWriteFileAsync(configPath, JSON.stringify(next, null, 2));
   return next;

@@ -11,6 +11,7 @@ import {
   readVersionsConfig,
   resolveProfile,
   shouldActivateHost,
+  writeAppAsarShimAtomic,
 } from "../dist/boot/index.mjs";
 
 describe("boot/process-guard", () => {
@@ -259,13 +260,55 @@ describe("boot/bootstrap-adapter", () => {
       );
       const active = adapter.inspect({ versionAppDir: tempDir });
       assert.equal(active.state, "active");
+      assert.equal(active.mode, "app-launcher");
+
+      // Stock package.json pointing to application.asar masks app_launcher/index.js
+      writeFileSync(
+        join(tempDir, "package.json"),
+        JSON.stringify({
+          name: "qq",
+          version: "9.9.39-56224",
+          main: "./application.asar/app_launcher/index.js",
+        }),
+        "utf8",
+      );
+      const masked = adapter.inspect({ versionAppDir: tempDir });
+      assert.equal(masked.state, "present-unconfigured");
+      assert.equal(masked.mode, "none");
+      assert.match(masked.summary, /application\.asar/);
+
+      // Signature-safe resources/app.asar takes precedence and reports active app-asar mode
+      const nestedResources = join(tempDir, "stock-ver", "resources");
+      const nestedApp = join(nestedResources, "app");
+      mkdirSync(nestedApp, { recursive: true });
+      writeFileSync(
+        join(nestedApp, "package.json"),
+        JSON.stringify({
+          name: "qq",
+          version: "9.9.39-56224",
+          main: "./application.asar/app_launcher/index.js",
+        }),
+        "utf8",
+      );
+      writeAppAsarShimAtomic(nestedResources, {
+        versionAppDir: nestedApp,
+        entryPath: "C:\\y7nt\\launcher.cjs",
+        profilePath: "C:\\y7nt\\profile",
+      });
+      const asarActive = adapter.inspect({ versionAppDir: nestedApp });
+      assert.equal(asarActive.state, "active");
+      assert.equal(asarActive.mode, "app-asar");
+      assert.equal(asarActive.entryPath, join(nestedResources, "app.asar"));
 
       // Empty/whitespace versionAppDir falls back to appResourcesDir
+      rmSync(join(tempDir, "package.json"), { force: true });
       const fallback = adapter.inspect({ versionAppDir: "   ", appResourcesDir: tempDir });
       assert.equal(fallback.state, "active");
+      assert.equal(fallback.mode, "app-launcher");
 
       const empty = adapter.inspect({ versionAppDir: "  ", appResourcesDir: "" });
       assert.equal(empty.state, "unknown");
+      assert.equal(empty.mode, "none");
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }

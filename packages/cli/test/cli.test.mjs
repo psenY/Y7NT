@@ -70,11 +70,11 @@ describe("cli/init", () => {
       const uiManifest = JSON.parse(readFileSync(join(uiDir, "manifest.json"), "utf8"));
       assert.deepEqual(uiManifest.mode, ["gui"]);
 
-      // Version templates must track current 1.1.4 / TypeScript ^7.1.2 (not stale 0.1.0 / ^5.7.0)
-      assert.equal(botManifest.engines.y7nt, ">=1.1.4");
-      assert.equal(uiManifest.engines.y7nt, ">=1.1.4");
+      // Version templates must track current 1.2.0 / TypeScript ^7.1.2 (not stale 0.1.0 / ^5.7.0)
+      assert.equal(botManifest.engines.y7nt, ">=1.2.0");
+      assert.equal(uiManifest.engines.y7nt, ">=1.2.0");
       const botPkg = JSON.parse(readFileSync(join(botDir, "package.json"), "utf8"));
-      assert.equal(botPkg.devDependencies["@y7nt/sdk"], "^1.1.4");
+      assert.equal(botPkg.devDependencies["@y7nt/sdk"], "^1.2.0");
       assert.equal(botPkg.devDependencies.typescript, "^7.1.2");
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
@@ -335,9 +335,12 @@ describe("cli/launch", () => {
     assert.ok(joined.includes("NODE_OPTIONS"));
     assert.ok(joined.includes(profileDir));
 
-    // Must fail clearly without --zero-disk
-    const errCode = await runCli(["launch", "--qq", qqExe, "--dry-run"], io);
-    assert.equal(errCode, 1);
+    // Smart launch dry-run works without --zero-disk
+    out.length = 0;
+    const smartCode = await runCli(["launch", "--qq", qqExe, "--profile", profileDir, "--dry-run"], io);
+    assert.equal(smartCode, 0);
+    assert.ok(out.join("\n").includes("smart self-healing"));
+    assert.ok(joined.includes("QQNT.dll"));
 
     // Global process.env MUST NOT have been mutated
     assert.equal(process.env.NODE_OPTIONS, origNodeOpts);
@@ -385,10 +388,10 @@ describe("cli/version-and-flags", () => {
     const io = { stdout: (l) => out.push(l), stderr: (l) => err.push(l) };
 
     assert.equal(await runCli(["--version"], io), 0);
-    assert.equal(out[0], "1.1.4");
+    assert.equal(out[0], "1.2.0");
     out.length = 0;
     assert.equal(await runCli(["-v"], io), 0);
-    assert.equal(out[0], "1.1.4");
+    assert.equal(out[0], "1.2.0");
 
     // Invalid boolean literal on a boolean flag returns exit 1 with clear error
     err.length = 0;
@@ -479,7 +482,7 @@ describe("cli/doctor-live-and-status", () => {
       const statusRaw = out.join("\n");
       assert.equal(statusRaw.includes(secretToken), false, "status JSON must NEVER leak routerToken");
       const statusJson = JSON.parse(statusRaw);
-      assert.equal(statusJson.y7ntVersion, "1.1.4");
+      assert.equal(statusJson.y7ntVersion, "1.2.0");
       assert.equal(statusJson.securityProfile, "bot");
       assert.equal(statusJson.plugins.total, 2);
       assert.equal(statusJson.router.reachable, true);
@@ -749,6 +752,7 @@ describe("cli/config", () => {
         perfBoost: true,
         autoThrottleSlowPlugins: true,
         rendererCssBoost: false,
+        autoMigrateOnUpdate: true,
       });
       assert.equal(existsSync(join(profileDir, "configs")), false);
 
@@ -814,6 +818,7 @@ describe("cli/config", () => {
         perfBoost: true,
         autoThrottleSlowPlugins: true,
         rendererCssBoost: false,
+        autoMigrateOnUpdate: true,
       });
     } finally {
       rmSync(profileDir, { recursive: true, force: true });

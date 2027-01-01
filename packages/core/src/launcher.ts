@@ -24,14 +24,17 @@ import {
   HmrBridge,
   canAssignExports,
   compareVersionsConfig,
+  createCrossVersionMigrator,
   createDaemonBridge,
   createPerfProfiler,
   createPermissionManager,
   createY7NTHost,
+  inspectMiniAsar,
   resolveProfile,
   serializeSettingsUiSource,
   shouldActivateHost,
   validateManifest,
+  type CrossVersionMigrator,
   type DaemonBridge,
   type DlopenBinding,
   type PerfProfiler,
@@ -333,6 +336,74 @@ interface MarketModuleExports {
   };
 }
 
+function resolveElectronModule(
+  reqFn: NodeRequire | undefined,
+  allowLoad: boolean,
+): LauncherElectronModuleLike | undefined {
+  if (!reqFn) return undefined;
+  try {
+    const key = reqFn.resolve("electron");
+    const cached = reqFn.cache?.[key];
+    if (cached) {
+      return cached.exports as LauncherElectronModuleLike;
+    }
+    if (!allowLoad) return undefined;
+    return reqFn("electron") as LauncherElectronModuleLike;
+  } catch {
+    return undefined;
+  }
+}
+
+function ensureElectronAppPath(
+  rawElectron: LauncherElectronModuleLike | undefined,
+  resourcesPath: string,
+  log?: (level: "INFO" | "WARN" | "ERROR", msg: string) => void,
+): void {
+  if (!resourcesPath || !rawElectron?.app) return;
+  try {
+    const app = rawElectron.app as { setAppPath?: (p: string) => unknown };
+    if (typeof app.setAppPath === "function") {
+      app.setAppPath(join(resourcesPath, "app"));
+    }
+  } catch (err) {
+    log?.(
+      "WARN",
+      `Failed to set Electron appPath: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+}
+
+function detectBootstrapMode(
+  rawElectron: LauncherElectronModuleLike | undefined,
+  resourcesPath: string,
+  env?: Readonly<Record<string, string | undefined>>,
+): "app-asar" | "app-launcher" {
+  if (env?.Y7NT_BOOTSTRAP_MODE === "app-asar") {
+    return "app-asar";
+  }
+  try {
+    const app = rawElectron?.app as { getAppPath?: () => unknown } | undefined;
+    if (typeof app?.getAppPath === "function") {
+      const appPath = app.getAppPath();
+      if (
+        typeof appPath === "string" &&
+        appPath.trim().toLowerCase().endsWith("app.asar")
+      ) {
+        return "app-asar";
+      }
+    }
+  } catch {
+    // Ignore getAppPath failure
+  }
+  if (resourcesPath) {
+    const info = inspectMiniAsar(join(resourcesPath, "app.asar"));
+    if (info.isY7ntManaged) {
+      return "app-asar";
+    }
+  }
+  return "app-launcher";
+}
+
 function resolveVersionsConfigPath(resourcesPath: string): string | undefined {
   if (!resourcesPath) return undefined;
   const candidates = [
@@ -467,6 +538,12 @@ export function startLiveLauncher(
   });
 
   if (!host.activated) {
+    if (resourcesPath) {
+      const inactiveElectron =
+        options.electronModule ??
+        resolveElectronModule(reqFn, typeof process.versions.electron === "string");
+      ensureElectronAppPath(inactiveElectron, resourcesPath);
+    }
     chainToQQApp(qqAppEntryPath, reqFn, shouldChain);
     return {
       activated: false,
@@ -565,6 +642,9 @@ export function startLiveLauncher(
   let daemonBridge: DaemonBridge | undefined;
   let coordinator: HotReloadCoordinator | undefined;
   let hmrInfo: { host: string; port: number; url: string; token: string } | undefined;
+  let rawElectron: LauncherElectronModuleLike | undefined = options.electronModule;
+  let bootstrapMode: "app-asar" | "app-launcher" = "app-launcher";
+  let crossVersionMigrator: CrossVersionMigrator | undefined;
   let marketServiceCache:
     | (MarketIpcBridge & {
         scheduleDailyCheck?: (options?: MarketScheduleOptions) => (() => void) | void;
@@ -1153,7 +1233,6 @@ export function startLiveLauncher(
     skippedPlugins = compat.loadedSkipped.skippedPlugins;
     compatPluginsRef = compat.discovery.plugins;
 
-    let rawElectron: LauncherElectronModuleLike | undefined = options.electronModule;
     let electronCacheKey: string | undefined;
     if (!rawElectron && reqFn) {
       try {
@@ -1989,6 +2068,61 @@ export function startLiveLauncher(
     logBoot("ERROR", `Non-fatal Y7NT setup failure (continuing to chainToQQApp): ${formatErrorDetail(err)}`);
   }
 
+  const electronForBoot =
+    rawElectron ??
+    resolveElectronModule(reqFn, typeof process.versions.electron === "string");
+  bootstrapMode = detectBootstrapMode(electronForBoot, resourcesPath, env);
+  if (resourcesPath) {
+    ensureElectronAppPath(electronForBoot, resourcesPath, logBoot);
+  }
+
+  if (effectiveUserConfig.autoMigrateOnUpdate !== false && versionsConfigPath) {
+    const entryPath =
+      env.Y7NT_ENTRY_PATH || (typeof __filename === "string" ? __filename : "");
+    if (entryPath && existsSync(entryPath)) {
+      try {
+        const migrator = createCrossVersionMigrator({
+          qqVersionsDir: dirname(versionsConfigPath),
+          entryPath,
+          profilePath: host.profile.root,
+          enabled: true,
+          log: (level, msg) => logBoot(level, `[cross-version] ${msg}`),
+        });
+        crossVersionMigrator = migrator;
+        migrator.startWatching();
+        const appWithEvents = electronForBoot?.app as
+          | {
+              on?: (event: string, listener: () => void) => unknown;
+              removeListener?: (event: string, listener: () => void) => unknown;
+            }
+          | undefined;
+        const onQuitFlush = () => {
+          try {
+            migrator.flushSync();
+          } catch {
+            // Never block Electron shutdown
+          }
+        };
+        if (typeof appWithEvents?.on === "function") {
+          appWithEvents.on("before-quit", onQuitFlush);
+          appWithEvents.on("will-quit", onQuitFlush);
+          addCleanup(() => {
+            appWithEvents.removeListener?.("before-quit", onQuitFlush);
+            appWithEvents.removeListener?.("will-quit", onQuitFlush);
+          });
+        }
+        addCleanup(() => {
+          migrator.dispose();
+        });
+      } catch (err) {
+        logBoot(
+          "WARN",
+          `[cross-version] Failed to initialize migrator: ${formatErrorDetail(err)}`,
+        );
+      }
+    }
+  }
+
   chainToQQApp(qqAppEntryPath, reqFn, shouldChain, logBoot);
 
   let disposed = false;
@@ -2130,6 +2264,8 @@ export function startLiveLauncher(
             })
           : false;
 
+      const lastSync = crossVersionMigrator?.getLastResult();
+      const currentVer = lastSync?.curVersion ?? host.versionsConfig?.curVersion;
       const runtimeSnapshot = runtimeState.writeSnapshot({
         pid: process.pid,
         startedAt,
@@ -2148,6 +2284,13 @@ export function startLiveLauncher(
         loadedVNextPlugins: [...loadedVNextPlugins],
         skippedPlugins: [...skippedPlugins],
         kernelGrantsActive,
+        bootstrapMode,
+        crossVersion: {
+          enabled: Boolean(crossVersionMigrator),
+          ...(currentVer ? { currentVersion: currentVer } : {}),
+          migratedVersions: lastSync ? [...lastSync.migrated] : [],
+          ...(lastSync?.lastSyncAt ? { lastSyncAt: lastSync.lastSyncAt } : {}),
+        },
         ...(host.versionsConfig
           ? { versionsConfigSnapshot: host.versionsConfig }
           : prevVersionsConfig

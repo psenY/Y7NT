@@ -885,3 +885,486 @@ describe("Phase 1: Renderer HMR lifecycle, epoch coalescing, timeout & hydration
     assert.equal(manualHits, 1);
   });
 });
+
+function createDualWorldPreloadSandbox({
+  location = { href: "app://./main", hash: "#/main", pathname: "/main", search: "" },
+  mainModules = {},
+  bootPlugins = [],
+  manifest = [],
+  onInvoke,
+  deactivateTimeoutMs,
+} = {}) {
+  const exposed = {};
+  const ipcListeners = new Map();
+  const invoked = [];
+  const acks = [];
+  const styleNodes = [];
+  const executedScripts = [];
+  const preloadImportAttempts = [];
+  const mainImportAttempts = [];
+
+  const ipcRenderer = {
+    invoke: async (ch, ...args) => {
+      invoked.push({ ch, args });
+      if (ch === "y7nt:vnext:renderer-manifest") return manifest;
+      if (ch === "y7nt:vnext:renderer-ack") {
+        acks.push(args[0]);
+        return { ok: true };
+      }
+      if (onInvoke) return onInvoke(ch, ...args);
+      return { ok: true, ch, args };
+    },
+    on: (ch, fn) => {
+      if (!ipcListeners.has(ch)) ipcListeners.set(ch, []);
+      ipcListeners.get(ch).push(fn);
+    },
+    removeListener: (ch, fn) => {
+      const list = ipcListeners.get(ch);
+      if (list) ipcListeners.set(ch, list.filter((x) => x !== fn));
+    },
+  };
+
+  function makeStyleNode(attrs = {}) {
+    const node = {
+      tagName: "STYLE",
+      attrs,
+      removed: false,
+      remove() {
+        this.removed = true;
+        const idx = styleNodes.indexOf(this);
+        if (idx >= 0) styleNodes.splice(idx, 1);
+      },
+      parentNode: { removeChild(child) { child.remove(); } },
+    };
+    styleNodes.push(node);
+    return node;
+  }
+
+  function querySelectorAll(selector) {
+    const pluginMatch = /^style\[data-y7nt-plugin="([^"]+)"\]$/.exec(selector);
+    if (pluginMatch) {
+      const id = pluginMatch[1].replace(/\\(["\\])/g, "$1");
+      return styleNodes.filter((n) => !n.removed && n.attrs["data-y7nt-plugin"] === id);
+    }
+    return styleNodes.filter(
+      (n) => !n.removed && (n.attrs.selector === selector || n.attrs.id === selector.replace(/^#/, "")),
+    );
+  }
+
+  const mainSandbox = {
+    console,
+    Symbol,
+    Object,
+    Array,
+    Set,
+    Map,
+    Promise,
+    Error,
+    JSON,
+    Date,
+    RegExp,
+    String,
+    Number,
+    Boolean,
+    AbortController,
+    setTimeout,
+    clearTimeout,
+    location,
+    document: {
+      readyState: "complete",
+      title: "QQ",
+      head: { appendChild() {} },
+      createElement: (tag) => ({ tag }),
+      addEventListener() {},
+      querySelectorAll,
+    },
+  };
+  mainSandbox.globalThis = mainSandbox;
+  mainSandbox.window = mainSandbox;
+  const mainCtx = vm.createContext(mainSandbox);
+
+  const webFrame = {
+    executeJavaScript: async (scriptCode) => {
+      executedScripts.push(scriptCode);
+      const s = new vm.Script(scriptCode, {
+        filename: "y7nt-main-world.js",
+        importModuleDynamically: async (specifier) => {
+          mainImportAttempts.push(specifier);
+          const factory = mainModules[specifier];
+          if (!factory) {
+            throw new Error(`Main-world module not found: ${specifier}`);
+          }
+          const modExports = typeof factory === "function" ? await factory() : factory;
+          const keys = Object.keys(modExports);
+          const synth = new vm.SyntheticModule(
+            keys,
+            function () {
+              for (const k of keys) this.setExport(k, modExports[k]);
+            },
+            { context: mainCtx },
+          );
+          await synth.link(() => {
+            throw new Error("Unexpected nested import");
+          });
+          await synth.evaluate();
+          return synth;
+        },
+      });
+      return s.runInContext(mainCtx);
+    },
+  };
+
+  const preloadSandbox = {
+    console,
+    Symbol,
+    Object,
+    Array,
+    Set,
+    Map,
+    Promise,
+    Error,
+    JSON,
+    Date,
+    RegExp,
+    String,
+    Number,
+    Boolean,
+    Uint32Array,
+    Math,
+    crypto: {
+      getRandomValues: (arr) => {
+        for (let i = 0; i < arr.length; i++) arr[i] = (Date.now() + i * 2654435761) >>> 0;
+        return arr;
+      },
+    },
+    AbortController,
+    setTimeout,
+    clearTimeout,
+    location,
+    addEventListener() {},
+    removeEventListener() {},
+    require: (id) => {
+      if (id === "electron") {
+        return {
+          contextBridge: {
+            exposeInMainWorld: (k, v) => {
+              exposed[k] = v;
+              Object.defineProperty(mainSandbox, k, {
+                value: v,
+                writable: false,
+                configurable: false,
+                enumerable: true,
+              });
+            },
+          },
+          ipcRenderer,
+          webUtils: { getPathForFile: (f) => f?.path ?? "" },
+          webFrame,
+        };
+      }
+      throw new Error(`Unexpected require: ${id}`);
+    },
+    document: {
+      readyState: "complete",
+      title: "QQ",
+      head: { appendChild() {} },
+      createElement: (tag) => ({ tag }),
+      addEventListener() {},
+      querySelectorAll,
+    },
+  };
+  preloadSandbox.globalThis = preloadSandbox;
+  preloadSandbox.window = preloadSandbox;
+
+  const code = buildLivePreloadBundleCode({
+    liteLoaderData: baseLiteLoaderData(),
+    mode: "safe",
+    plugins: bootPlugins,
+    installVueHelper: false,
+    settingsUiUrl: "y7nt://internal/settings-ui.js",
+    perfBoost: true,
+    deactivateTimeoutMs,
+  });
+
+  const preloadCtx = vm.createContext(preloadSandbox);
+  const preloadScript = new vm.Script(code, {
+    filename: "y7nt-preload-bundle.js",
+    importModuleDynamically: async (specifier) => {
+      preloadImportAttempts.push(specifier);
+      throw new Error(`A dynamic import callback was not specified in preload: ${specifier}`);
+    },
+  });
+  preloadScript.runInContext(preloadCtx);
+
+  const emitIpc = (ch, ...args) => {
+    const list = [...(ipcListeners.get(ch) ?? [])];
+    for (const fn of list) fn({}, ...args);
+  };
+
+  return {
+    code,
+    exposed,
+    preloadSandbox,
+    mainSandbox,
+    invoked,
+    acks,
+    ipcListeners,
+    styleNodes,
+    executedScripts,
+    preloadImportAttempts,
+    mainImportAttempts,
+    makeStyleNode,
+    emitIpc,
+  };
+}
+
+describe("Phase 1.1: Main-world hot-reload via webFrame.executeJavaScript & nonce-gated IPC", () => {
+  it("dispatches y7nt: import() through webFrame.executeJavaScript (never preload import()) and unifies boot __y7ntRenderers deactivate()", async () => {
+    const events = [];
+    const env = createDualWorldPreloadSandbox({
+      bootPlugins: [
+        { slug: "y7nt-style-studio", rendererUrl: "y7nt://plugins/y7nt-style-studio/renderer.mjs" },
+      ],
+      mainModules: {
+        "y7nt://plugins/y7nt-style-studio/renderer.mjs": {
+          activate() {
+            events.push("boot-activate");
+            return () => events.push("boot-dispose");
+          },
+          deactivate() {
+            events.push("boot-deactivate-fallback");
+          },
+        },
+        "y7nt://plugins/y7nt-style-studio/renderer.mjs?hmr=3": {
+          activate(tk, opts) {
+            events.push(`hmr-3-activate:aborted=${opts.signal.aborted}`);
+            tk.on("style:update", (v) => events.push(`evt:${v}`));
+            return () => events.push("hmr-3-dispose");
+          },
+        },
+      },
+    });
+    await waitTicks(40);
+    assert.deepEqual(events, ["boot-activate"]);
+    assert.ok(env.mainSandbox.__y7ntRenderers?.has("y7nt-style-studio"));
+    assert.equal(env.mainSandbox.ipcRenderer, undefined);
+
+    const bootStyle = env.makeStyleNode({ "data-y7nt-plugin": "y7nt-style-studio" });
+    const legacyStyle = env.makeStyleNode({ id: "ss-legacy" });
+    const otherStyle = env.makeStyleNode({ "data-y7nt-plugin": "other-plugin" });
+
+    env.emitIpc("y7nt:vnext:renderer-lifecycle", {
+      action: "reload",
+      pluginId: "y7nt-style-studio",
+      url: "y7nt://plugins/y7nt-style-studio/renderer.mjs?hmr=3",
+      epoch: 3,
+      ipcChannels: { invoke: ["style:save"], events: ["style:update"] },
+      legacyStyleSelectors: ["#ss-legacy"],
+    });
+    await waitTicks(50);
+
+    assert.deepEqual(env.preloadImportAttempts, []);
+    assert.ok(env.mainImportAttempts.includes("y7nt://plugins/y7nt-style-studio/renderer.mjs?hmr=3"));
+    assert.equal(bootStyle.removed, true);
+    assert.equal(legacyStyle.removed, true);
+    assert.equal(otherStyle.removed, false);
+    assert.deepEqual(events, ["boot-activate", "boot-dispose", "hmr-3-activate:aborted=false"]);
+    assert.ok(env.acks.some((a) => a.pluginId === "y7nt-style-studio" && a.epoch === 3 && a.ok === true));
+
+    env.emitIpc("style:update", "dark");
+    assert.ok(events.includes("evt:dark"));
+
+    env.emitIpc("y7nt:vnext:renderer-lifecycle", {
+      action: "unload",
+      pluginId: "y7nt-style-studio",
+      epoch: 4,
+    });
+    await waitTicks(40);
+    assert.ok(events.includes("hmr-3-dispose"));
+    assert.equal(env.mainSandbox.__y7ntRenderers.has("y7nt-style-studio"), false);
+    env.emitIpc("style:update", "after-unload");
+    assert.equal(events.includes("evt:after-unload"), false);
+    assert.ok(env.acks.some((a) => a.pluginId === "y7nt-style-studio" && a.epoch === 4 && a.ok === true));
+  });
+
+  it("enforces preload-side allowlist + blocked prefixes via nonce-gated bridge and revokes old nonce on epoch advance, unload, and activate() failure", async () => {
+    let tk1;
+    let tk2;
+    let failTk;
+    const seen = [];
+    const env = createDualWorldPreloadSandbox({
+      mainModules: {
+        "y7nt://plugins/sec/r.mjs?hmr=1": {
+          activate(tk) {
+            tk1 = tk;
+            tk.on("sec:evt", (v) => seen.push(`ep1:${v}`));
+            tk.on("y7nt:settings:leak", () => seen.push("FORBIDDEN"));
+            tk.on("other:evt", () => seen.push("UNDECLARED"));
+          },
+        },
+        "y7nt://plugins/sec/r.mjs?hmr=2": {
+          activate(tk) {
+            tk2 = tk;
+            tk.on("sec:evt", (v) => seen.push(`ep2:${v}`));
+          },
+        },
+        "y7nt://plugins/bad/r.mjs?hmr=1": {
+          activate(tk) {
+            failTk = tk;
+            tk.on("bad:evt", () => seen.push("BAD-LEAK"));
+            throw new Error("main-world activate boom");
+          },
+        },
+      },
+    });
+
+    // Bridge exposes only frozen { i, o } and never raw ipcRenderer or unscoped invoke
+    const bridge = env.mainSandbox.__y7ntHR;
+    assert.ok(bridge);
+    assert.equal(Object.isFrozen(bridge), true);
+    assert.deepEqual(Object.keys(bridge).sort(), ["i", "o"]);
+    assert.equal(env.mainSandbox.ipcRenderer, undefined);
+    await assert.rejects(() => bridge.i("forged-nonce", "sec:ping"), /IPC denied/);
+    await assert.rejects(() => bridge.i("__proto__", "sec:ping"), /IPC denied/);
+
+    // Epoch 1
+    env.emitIpc("y7nt:vnext:renderer-lifecycle", {
+      action: "load",
+      pluginId: "sec",
+      url: "y7nt://plugins/sec/r.mjs?hmr=1",
+      epoch: 1,
+      ipcChannels: {
+        invoke: [
+          "sec:ping",
+          "y7nt:settings:getState",
+          "Y7NT:MARKET:install",
+          "y7nt:ll:config:get",
+          "y7nt:plugin:reload",
+          "y7nt:vnext:renderer-ack",
+        ],
+        events: ["sec:evt", "y7nt:settings:leak"],
+      },
+    });
+    await waitTicks(40);
+    assert.equal((await tk1.invoke("sec:ping", 123)).ch, "sec:ping");
+    assert.equal((await tk1.ipc.invoke("sec:ping", 456)).ch, "sec:ping");
+    for (const ch of [
+      "undeclared:ch",
+      "y7nt:settings:getState",
+      "Y7NT:MARKET:install",
+      "y7nt:ll:config:get",
+      "y7nt:plugin:reload",
+      "y7nt:vnext:renderer-ack",
+      Symbol("sym"),
+    ]) {
+      await assert.rejects(() => tk1.invoke(ch), /IPC denied/);
+    }
+    env.emitIpc("y7nt:settings:leak", "x");
+    env.emitIpc("other:evt", "y");
+    env.emitIpc("sec:evt", "ok1");
+    assert.deepEqual(seen, ["ep1:ok1"]);
+
+    // Epoch 2 immediately revokes tk1 nonce & detaches ep1 listeners
+    env.emitIpc("y7nt:vnext:renderer-lifecycle", {
+      action: "reload",
+      pluginId: "sec",
+      url: "y7nt://plugins/sec/r.mjs?hmr=2",
+      epoch: 2,
+      ipcChannels: { invoke: ["sec:ping"], events: ["sec:evt"] },
+    });
+    await waitTicks(40);
+    await assert.rejects(() => tk1.invoke("sec:ping"), /IPC denied/);
+    tk1.on("sec:evt", () => seen.push("REVOKED-EP1"));
+    assert.equal((await tk2.invoke("sec:ping")).ch, "sec:ping");
+    env.emitIpc("sec:evt", "ok2");
+    assert.deepEqual(seen, ["ep1:ok1", "ep2:ok2"]);
+
+    // Unload revokes tk2 nonce & detaches ep2 listeners
+    env.emitIpc("y7nt:vnext:renderer-lifecycle", {
+      action: "unload",
+      pluginId: "sec",
+      epoch: 3,
+    });
+    await waitTicks(40);
+    await assert.rejects(() => tk2.invoke("sec:ping"), /IPC denied/);
+    env.emitIpc("sec:evt", "after-unload");
+    assert.deepEqual(seen, ["ep1:ok1", "ep2:ok2"]);
+
+    // Failed activate() revokes nonce, removes listener, sweeps styles, and ACKs ok: false
+    env.makeStyleNode({ "data-y7nt-plugin": "bad" });
+    env.emitIpc("y7nt:vnext:renderer-lifecycle", {
+      action: "load",
+      pluginId: "bad",
+      url: "y7nt://plugins/bad/r.mjs?hmr=1",
+      epoch: 1,
+      ipcChannels: { invoke: ["bad:ping"], events: ["bad:evt"] },
+    });
+    await waitTicks(40);
+    await assert.rejects(() => failTk.invoke("bad:ping"), /IPC denied/);
+    env.emitIpc("bad:evt", "nope");
+    assert.equal(env.styleNodes.length, 0);
+    assert.deepEqual(seen, ["ep1:ok1", "ep2:ok2"]);
+    assert.ok(env.acks.some((a) => a.pluginId === "bad" && a.epoch === 1 && a.ok === false && /boom/.test(a.error)));
+    assert.deepEqual(env.preloadImportAttempts, []);
+  });
+
+  it("handles main-world async supersede races (epoch 2 during import, epoch 3 during async activate)", async () => {
+    const events = [];
+    let releaseImport1;
+    let releaseActivate2;
+    const import1Gate = new Promise((r) => { releaseImport1 = r; });
+    const activate2Gate = new Promise((r) => { releaseActivate2 = r; });
+
+    const env = createDualWorldPreloadSandbox({
+      mainModules: {
+        "y7nt://plugins/race/r.mjs?hmr=1": async () => {
+          await import1Gate;
+          return { activate: () => events.push("mw-race-1-should-not-run") };
+        },
+        "y7nt://plugins/race/r.mjs?hmr=2": {
+          async activate(_tk, opts) {
+            events.push("mw-race-2-start");
+            await activate2Gate;
+            events.push(`mw-race-2-end-aborted=${opts.signal.aborted}`);
+            return () => events.push("mw-race-2-dispose");
+          },
+        },
+        "y7nt://plugins/race/r.mjs?hmr=3": {
+          activate() {
+            events.push("mw-race-3");
+          },
+        },
+      },
+    });
+
+    env.emitIpc("y7nt:vnext:renderer-lifecycle", {
+      action: "load",
+      pluginId: "race",
+      url: "y7nt://plugins/race/r.mjs?hmr=1",
+      epoch: 1,
+    });
+    env.emitIpc("y7nt:vnext:renderer-lifecycle", {
+      action: "reload",
+      pluginId: "race",
+      url: "y7nt://plugins/race/r.mjs?hmr=2",
+      epoch: 2,
+    });
+    releaseImport1();
+    await waitTicks(40);
+    assert.equal(events.includes("mw-race-1-should-not-run"), false);
+    assert.ok(events.includes("mw-race-2-start"));
+
+    env.emitIpc("y7nt:vnext:renderer-lifecycle", {
+      action: "reload",
+      pluginId: "race",
+      url: "y7nt://plugins/race/r.mjs?hmr=3",
+      epoch: 3,
+    });
+    releaseActivate2();
+    await waitTicks(60);
+    assert.ok(events.includes("mw-race-2-end-aborted=true"));
+    assert.ok(events.includes("mw-race-2-dispose"));
+    assert.ok(events.includes("mw-race-3"));
+    assert.deepEqual(env.preloadImportAttempts, []);
+  });
+});

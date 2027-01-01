@@ -4,11 +4,11 @@
 
 Y7NT 以单一、零外部运行时依赖的宿主架构取代脆弱的猴子补丁与相互冲突的多重加载器，在同一宿主下安全并行运行 **GUI 桌面扩展**、**官方插件仓库 Manifest vNext 插件**、**传统 LiteLoaderQQNT manifest v4 插件**以及**原生协议 Bot（主力首选 `y7nt-bot-onebot11` OneBot v11，同时保留可选兼容协议 `@y7nt/bot-milky` Milky v1.3.0）**，避免预加载脚本相互覆盖、IPC 监听器泄漏或争抢原生 `wrapper.node` 单例。
 
-> **当前版本：`v1.1.0`（插件热重载正式版）**（详见 [CHANGELOG.md](CHANGELOG.md)）—— 在 `v1.0.0` 完整能力之上，正式上线 **`HotReloadCoordinator` 宿主热重载协调器**、**零预加载（Zero-Preload）Manifest vNext 架构**（以 `manifest.json` 的 `ipcChannels` + 隔离世界能力注入 + `y7nt://plugins/<id>/` 显式路由取代官方 5 款 GUI 插件的 `preload.cjs`，共精简 **`26,857 B` / `26.23 KiB`**）、**4 码 `待重启` 分类与逐卡片「热重载」交互**、`[立即重启 QQ]`（`relaunchQQ`）、以及开发者命令 **`y7nt plugin reload <id>`** 与 **`y7nt dev --watch <pluginDir>`**。继续维持默认严格 **`safe` 安全模式**（0 TCP 端口 / 0 `wrapper.node`）、**三级权限管理器**、**Manifest vNext + LLQQNT v4 双轨加载器**与**零外部运行时依赖**；经 **301/301** Y7NT 测试、**91/91** `Y7NT-Plugins` 测试、**9/9** 50 周期浸泡泄漏门禁及 **39.1 ms** 6 插件批量热重载实测验证。
+> **当前版本：`v1.2.0`（新版 QQNT 兼容与零二进制补丁持久化版）**（详见 [CHANGELOG.md](CHANGELOG.md)）—— 正式上线**签名安全 `resources/app.asar` 引导垫片**与**三层跨版本持久化守护**（适配 QQNT `9.9.39-56224+`，零修改 `QQ.exe` / `QQNT.dll` / `application.asar` / `package.json`），支持 `y7nt setup --persist`、`y7nt persist enable|status|disable`、智能 `y7nt launch` 与 `y7nt doctor --fix`，并修复渲染进程热重载 `y7nt:` 协议主世界 ESM `import()`（保留隔离世界 nonce 鉴权 IPC 白名单）。继续保持 `v1.1.x` 的 **`HotReloadCoordinator`**、**零预加载（Zero-Preload）Manifest vNext 架构**、默认严格 **`safe` 安全模式**（0 TCP 端口 / 0 `wrapper.node`）、**三级权限管理器**与**零外部运行时依赖**。
 
 ---
 
-## 一键安装（便携发布包 `v1.1.0`）
+## 一键安装（便携发布包 `v1.2.0`）
 
 > 零专有二进制文件，安装脚本会**先下载 `checksums.txt` 并执行严格 SHA-256 校验（失败关闭）**，校验通过后才解压并自动运行 `y7nt setup`。前置要求：**Node.js `>= 22.0.0`**。
 
@@ -16,20 +16,20 @@ Y7NT 以单一、零外部运行时依赖的宿主架构取代脆弱的猴子补
 
 ```powershell
 # 直连 GitHub（下载失败时自动按序尝试加速镜像，仍强制 SHA-256 校验）
-iex "& { $(irm https://raw.githubusercontent.com/psenY/Y7NT/v1.1.0/scripts/install.ps1) } -Version v1.1.0"
+iex "& { $(irm https://raw.githubusercontent.com/psenY/Y7NT/v1.2.0/scripts/install.ps1) } -Version v1.2.0"
 
 # 国内网络推荐使用 gh-proxy 加速镜像
-iex "& { $(irm https://gh-proxy.com/https://raw.githubusercontent.com/psenY/Y7NT/v1.1.0/scripts/install.ps1) } -Version v1.1.0 -Mirror gh-proxy"
+iex "& { $(irm https://gh-proxy.com/https://raw.githubusercontent.com/psenY/Y7NT/v1.2.0/scripts/install.ps1) } -Version v1.2.0 -Mirror gh-proxy"
 ```
 
 ### Linux / macOS（POSIX `sh` / `bash`）
 
 ```bash
 # 直连 GitHub（下载失败时自动按序尝试加速镜像，仍强制 SHA-256 校验）
-curl -fsSL https://raw.githubusercontent.com/psenY/Y7NT/v1.1.0/scripts/install.sh | sh -s -- --version v1.1.0
+curl -fsSL https://raw.githubusercontent.com/psenY/Y7NT/v1.2.0/scripts/install.sh | sh -s -- --version v1.2.0
 
 # 国内网络推荐使用 gh-proxy 加速镜像
-curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/psenY/Y7NT/v1.1.0/scripts/install.sh | sh -s -- --version v1.1.0 --mirror gh-proxy
+curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/psenY/Y7NT/v1.2.0/scripts/install.sh | sh -s -- --version v1.2.0 --mirror gh-proxy
 ```
 
 > 也支持手动传入 `-InstallDir` / `--install-dir`、`-Profile` / `--profile`、`-QqDir` / `--qq-dir` 或 `-SkipSetup` / `--skip-setup`，以及自定义 HTTPS 镜像前缀（`-Mirror https://your-proxy.example/` 或 `--mirror https://your-proxy.example/`）。
@@ -55,20 +55,41 @@ npm run audit:compliance
 
 ```bash
 # 1. 一键初始化：自动探测 QQNT（Windows 注册表/常见目录、Linux、macOS）、
-#    创建 <profile>/{plugins,data,configs,logs} 并链接纯 JS app_launcher/index.js（保留 .bak-y7nt 备份）
+#    创建 <profile>/{plugins,data,configs,logs}，优先链接签名安全的 resources/app.asar 垫片
 y7nt setup --dry-run          # 先预览（不写盘）
-y7nt setup                    # 正式初始化（如未自动识别 QQNT 可加 --qq-dir <目录>）
+y7nt setup --persist          # 正式初始化并同时启用跨版本持久化守护（如未自动识别可加 --qq-dir <目录>）
 
-# 2. 诊断与自动修复：QQNT 自动更新 versions/config.json 后可一键重连启动器
+# 2. 诊断与自动修复：QQNT 自动更新 versions/config.json 后可一键重连并同步全部有效版本
 y7nt doctor                   # 只读体检（不输出明文 Token）
-y7nt doctor --fix             # 自动补齐缺失目录并在 QQNT 更新后重连 app_launcher/index.js
+y7nt doctor --fix             # 自动补齐缺失目录、升级/重连启动器并同步所有有效 QQNT 版本
 y7nt doctor --strict          # 异常时返回退出码 1，适合脚本/CI 检查
 
 # 3. 查看运行总览：宿主模式、Profile、已加载 vNext 插件、内核授权激活状态与权限统计
 y7nt status
 ```
 
-如需回滚，执行 `y7nt unlink --app-dir <QQNT根目录或resources/app>` 即可还原 `.bak-y7nt` 备份（若当前 `app_launcher/index.js` 已被 QQNT 更新覆盖且不含 Y7NT 标记，默认会拒绝覆盖以保护新版本，除非显式传入 `--force`）。
+如需回滚，执行 `y7nt unlink --app-dir <QQNT根目录或resources/app>` 即可移除 Y7NT 管理的 `resources/app.asar` 垫片（或对旧版 `app_launcher` 布局还原 `.bak-y7nt` 备份；若目标已被 QQNT 更新覆盖且不含 Y7NT 标记，默认会拒绝覆盖以保护新版本，除非显式传入 `--force`）。
+
+---
+
+## 跨版本持久化与新版 QQNT（`9.9.39+`）兼容
+
+新版 QQNT（`9.9.39-56224+`）收紧了程序签名校验并拦截 `NODE_OPTIONS=--require`，传统的二进制补丁或 DLL 劫持容易触发签名校验失败、被安全软件拦截并在每次 QQ 更新后失效。Y7NT 全程采用**零二进制补丁、零 DLL 劫持**方案，通过纯 JS 打包的独立 **`resources/app.asar` 引导垫片**接入宿主，**从不修改** `QQ.exe`、`QQNT.dll`、`resources/app/package.json`、`application.asar`、`wrapper.node` 或 `major.node`。
+
+为避免 QQNT 后台更新或重装后丢失加载入口，Y7NT 提供三层零二进制补丁持久化守护：
+
+1. **运行时自动迁移（`CrossVersionMigrator`）：** 由配置项 **`autoMigrateOnUpdate`**（默认 `true`，可通过 `y7nt config set autoMigrateOnUpdate true|false` 调整）控制，在 QQ 运行期间监听 `versions/` 与 `readyVersion`，于重启前自动为新版本原子写入 `resources/app.asar` 垫片。
+2. **离线更新/重装守护（`y7nt persist`）：** 在 `<profile>/configs/` 写入零依赖同步脚本 `y7nt-sync.cjs` 与静默启动器 `y7nt-launch.vbs`（Windows）/ `y7nt-launch.sh`（Linux/macOS）；Windows 下默认注册 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Y7NTAutoSync` 登录同步并备份接管用户可写快捷方式（若公共桌面 `QQ.lnk` 无写权限则保持原文件不动，回退创建用户桌面 `QQ (Y7NT).lnk`）。
+3. **自愈启动与一键修复：** **`y7nt launch`** 每次启动原版签名 `QQ.exe` 前自动同步全部有效版本；**`y7nt doctor --fix`** 可一键补齐目录、升级/重连启动器并同步版本。
+
+```bash
+y7nt setup --persist                                # 初始化并一键启用跨版本守护
+y7nt persist enable [--no-autostart] [--no-shortcuts] [--dry-run]
+y7nt persist status                                 # 查看守护、登录自启与快捷方式接管状态
+y7nt persist disable                                # 移除登录自启并按备份还原快捷方式
+y7nt launch                                         # 自愈同步所有版本后启动原版签名 QQ.exe
+y7nt doctor --fix                                   # 异常或离线大版本更新后一键修复
+```
 
 ---
 
@@ -195,8 +216,9 @@ y7nt plugin update --all --mirror direct
 
 ```bash
 y7nt --version                                      # 查看当前版本
-y7nt setup [--qq-dir <dir>] [--dry-run]             # 一键初始化 Profile 并链接启动器
-y7nt doctor [--fix] [--strict] [--profile <dir>]    # 体检 / 自动修复重连 / 严格退出码检查
+y7nt setup [--qq-dir <dir>] [--persist] [--dry-run] # 一键初始化 Profile 并链接签名安全 app.asar 垫片（可选启用守护）
+y7nt persist enable|status|disable [--dry-run]      # 管理跨版本持久化守护（同步脚本、自启与快捷方式包装）
+y7nt doctor [--fix] [--strict] [--profile <dir>]    # 体检 / 自动修复并同步版本 / 严格退出码检查
 y7nt status [--qq-dir <dir>] [--profile <dir>]      # 汇总宿主、vNext 插件、内核授权状态与权限统计
 y7nt init [dir] [--bot | --ui]                      # 创建目标版本 >=1.0.0 的插件脚手架
 y7nt config list|get|set|reset [--profile <dir>]    # 管理 configs/y7nt-config.json
@@ -210,10 +232,11 @@ y7nt plugin revoke <id> [--all | --perm <p>]        # 撤销已授予权限
 y7nt plugin install <zip|manifest|dir|official/id>  # 安装本地包或 SHA-256 校验的官方仓库插件
 y7nt plugin update [<id>|--all] [--mirror <preset>] # 检查并更新已安装的官方仓库插件
 y7nt market list [--source official|community]      # 浏览官方仓库或社区插件列表
-y7nt link --app-dir <dir> --entry <js>              # 链接 app_launcher/index.js（保留 .bak-y7nt 备份）
-y7nt unlink --app-dir <dir> [--force]               # 还原原始 app_launcher/index.js
+y7nt link --app-dir <dir> --entry <js> [--mode auto|app-asar|app-launcher]  # 默认写入签名安全 app.asar 垫片
+y7nt unlink --app-dir <dir> [--force]               # 移除垫片或还原原始 app_launcher/index.js
 y7nt migrate --from <dir> [--to <dir>] [--dry-run]  # 非破坏性迁移 LiteLoaderQQNT Profile
-y7nt launch --zero-disk --qq <QQ.exe> [--dry-run]   # 实验性：仅对子进程注入 NODE_OPTIONS 启动
+y7nt launch [--qq <QQ.exe> | --qq-dir <dir>]        # 默认自愈同步所有版本后启动原版签名 QQ.exe
+y7nt launch --zero-disk --qq <QQ.exe> [--dry-run]   # 实验性（QQNT.dll 拦截 NODE_OPTIONS）
 y7nt daemon start|status|stop [--profile <dir>]     # 分进程守护进程控制
 ```
 

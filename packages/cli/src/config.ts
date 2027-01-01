@@ -2,7 +2,7 @@
  * `y7nt config list|get|set|reset`: safe management of `configs/y7nt-config.json`.
  *
  * Guarantees:
- * - Strict key allowlist (`securityProfile`, `perfBoost`, `autoThrottleSlowPlugins`, `rendererCssBoost`)
+ * - Strict key allowlist (`securityProfile`, `perfBoost`, `autoThrottleSlowPlugins`, `rendererCssBoost`, `autoMigrateOnUpdate`)
  * - Strict value type validation (rejects unknown keys & invalid literals)
  * - Prefers `<profile>/configs/y7nt-config.json` with read fallback to `<profile>/data/y7nt-config.json`
  * - Atomic temp-file + rename writes to `<profile>/configs/y7nt-config.json`
@@ -27,13 +27,15 @@ export type Y7NTConfigKey =
   | "securityProfile"
   | "perfBoost"
   | "autoThrottleSlowPlugins"
-  | "rendererCssBoost";
+  | "rendererCssBoost"
+  | "autoMigrateOnUpdate";
 
 export interface Y7NTConfigValues {
   securityProfile: "safe" | "bot";
   perfBoost: boolean;
   autoThrottleSlowPlugins: boolean;
   rendererCssBoost: boolean;
+  autoMigrateOnUpdate: boolean;
 }
 
 export const Y7NT_CONFIG_FILENAME = "y7nt-config.json";
@@ -43,6 +45,7 @@ export const Y7NT_CONFIG_DEFAULTS: Readonly<Y7NTConfigValues> = Object.freeze({
   perfBoost: true,
   autoThrottleSlowPlugins: true,
   rendererCssBoost: false,
+  autoMigrateOnUpdate: true,
 });
 
 export const Y7NT_CONFIG_KEYS: readonly Y7NTConfigKey[] = Object.freeze([
@@ -50,6 +53,7 @@ export const Y7NT_CONFIG_KEYS: readonly Y7NTConfigKey[] = Object.freeze([
   "perfBoost",
   "autoThrottleSlowPlugins",
   "rendererCssBoost",
+  "autoMigrateOnUpdate",
 ]);
 
 const CONFIG_KEY_SET: ReadonlySet<string> = new Set<string>(Y7NT_CONFIG_KEYS);
@@ -184,6 +188,9 @@ function readRawConfigObject(filePath: string): Partial<Y7NTConfigValues> {
     if (typeof src.rendererCssBoost === "boolean") {
       clean.rendererCssBoost = src.rendererCssBoost;
     }
+    if (typeof src.autoMigrateOnUpdate === "boolean") {
+      clean.autoMigrateOnUpdate = src.autoMigrateOnUpdate;
+    }
     return clean;
   } catch {
     return {};
@@ -200,6 +207,8 @@ function buildEffectiveConfig(raw: Partial<Y7NTConfigValues>): {
     autoThrottleSlowPlugins:
       raw.autoThrottleSlowPlugins ?? Y7NT_CONFIG_DEFAULTS.autoThrottleSlowPlugins,
     rendererCssBoost: raw.rendererCssBoost ?? Y7NT_CONFIG_DEFAULTS.rendererCssBoost,
+    autoMigrateOnUpdate:
+      raw.autoMigrateOnUpdate ?? Y7NT_CONFIG_DEFAULTS.autoMigrateOnUpdate,
   };
   const entries: ConfigEntryInfo[] = Y7NT_CONFIG_KEYS.map((key) => ({
     key,

@@ -1,6 +1,6 @@
 {
   "name": "y7nt-monorepo",
-  "version": "1.1.4",
+  "version": "1.2.0",
   "private": true,
   "description": "Y7NT - Modular Electron 40+ & NTQQ Kernel-native plugin and Bot framework for QQNT",
   "license": "MIT",

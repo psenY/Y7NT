@@ -60,9 +60,20 @@ export interface StatusReport {
   };
   launcher: {
     state: string;
+    mode: "app-asar" | "app-launcher" | "none";
     summary: string;
     entryPath?: string;
     backupPresent: boolean;
+  };
+  autoMigrateOnUpdate: boolean;
+  persist: {
+    enabled: boolean;
+    syncScriptPresent: boolean;
+    launcherScriptPresent: boolean;
+    autostartRegistered: boolean;
+    shortcutsManaged: number;
+    shortcutsCreated: number;
+    lastSyncAt?: string;
   };
   runtime: RuntimeSnapshotCheck;
   daemon: {
@@ -357,9 +368,22 @@ export async function collectStatus(options: {
     },
     launcher: {
       state: doctor.launcherStatus.state,
+      mode: doctor.launcherMode,
       summary: doctor.launcherStatus.summary,
       ...(doctor.launcherStatus.entryPath ? { entryPath: doctor.launcherStatus.entryPath } : {}),
       backupPresent: doctor.backupPresent,
+    },
+    autoMigrateOnUpdate: doctor.autoMigrateOnUpdate,
+    persist: {
+      enabled: doctor.persist.enabled,
+      syncScriptPresent: doctor.persist.syncScriptPresent,
+      launcherScriptPresent: doctor.persist.launcherScriptPresent,
+      autostartRegistered: doctor.persist.autostart.registered,
+      shortcutsManaged: doctor.persist.shortcuts.managedCount,
+      shortcutsCreated: doctor.persist.shortcuts.createdCount,
+      ...(doctor.persist.state?.lastSyncAt
+        ? { lastSyncAt: doctor.persist.state.lastSyncAt }
+        : {}),
     },
     runtime,
     daemon: daemonStatus.running
@@ -403,6 +427,9 @@ export function formatStatusReport(status: StatusReport): string {
     `Security Prof  : ${status.securityProfile}`,
     `QQNT           : ${status.qqnt.installed ? `${status.qqnt.dir}${status.qqnt.version ? ` (v${status.qqnt.version})` : ""}` : "not detected"}`,
     `Launcher       : ${status.launcher.state} — ${status.launcher.summary}`,
+    `Launcher Mode  : ${status.launcher.mode}`,
+    `Auto Migrate   : ${status.autoMigrateOnUpdate ? "enabled" : "disabled"}`,
+    `Persist Guard  : ${status.persist.enabled ? "enabled" : "disabled"} (autostart: ${status.persist.autostartRegistered ? "yes" : "no"}, shortcuts: ${status.persist.shortcutsManaged})`,
     `Runtime State  : ${status.runtime.present ? (status.runtime.stale ? `stale (pid ${status.runtime.pid} not running)` : `present${status.runtime.pid ? ` (pid ${status.runtime.pid})` : ""}`) : "not found"}`,
     `Daemon         : ${status.daemon.running ? `running (pid=${status.daemon.pid}, ${status.daemon.instances.length} instances)` : `stopped (${status.daemon.reason ?? "inactive"})`}`,
     `Router         : ${status.router.configured ? `${status.router.url} (${status.router.reachable ? `reachable HTTP ${status.router.statusCode}` : `unreachable: ${status.router.error ?? "error"}`}, token: ${status.router.hasToken ? "redacted" : "none"})` : "disabled"}`,
