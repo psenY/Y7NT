@@ -1,6 +1,6 @@
 {
   "name": "@y7nt/compat-liteloader-v4",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Compatibility adapter for LiteLoaderQQNT manifest v4 plugins running on Y7NT",
   "license": "MIT",
   "type": "module",
@@ -9,7 +9,7 @@
   "types": "./dist/index.d.ts",
   "files": ["dist", "LICENSE"],
   "dependencies": {
-    "@y7nt/sdk": "1.2.0"
+    "@y7nt/sdk": "1.2.1"
   },
   "exports": {
     ".": {

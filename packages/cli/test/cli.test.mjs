@@ -70,11 +70,11 @@ describe("cli/init", () => {
       const uiManifest = JSON.parse(readFileSync(join(uiDir, "manifest.json"), "utf8"));
       assert.deepEqual(uiManifest.mode, ["gui"]);
 
-      // Version templates must track current 1.2.0 / TypeScript ^7.1.2 (not stale 0.1.0 / ^5.7.0)
-      assert.equal(botManifest.engines.y7nt, ">=1.2.0");
-      assert.equal(uiManifest.engines.y7nt, ">=1.2.0");
+      // Version templates must track current 1.2.1 / TypeScript ^7.1.2 (not stale 0.1.0 / ^5.7.0)
+      assert.equal(botManifest.engines.y7nt, ">=1.2.1");
+      assert.equal(uiManifest.engines.y7nt, ">=1.2.1");
       const botPkg = JSON.parse(readFileSync(join(botDir, "package.json"), "utf8"));
-      assert.equal(botPkg.devDependencies["@y7nt/sdk"], "^1.2.0");
+      assert.equal(botPkg.devDependencies["@y7nt/sdk"], "^1.2.1");
       assert.equal(botPkg.devDependencies.typescript, "^7.1.2");
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
@@ -388,10 +388,10 @@ describe("cli/version-and-flags", () => {
     const io = { stdout: (l) => out.push(l), stderr: (l) => err.push(l) };
 
     assert.equal(await runCli(["--version"], io), 0);
-    assert.equal(out[0], "1.2.0");
+    assert.equal(out[0], "1.2.1");
     out.length = 0;
     assert.equal(await runCli(["-v"], io), 0);
-    assert.equal(out[0], "1.2.0");
+    assert.equal(out[0], "1.2.1");
 
     // Invalid boolean literal on a boolean flag returns exit 1 with clear error
     err.length = 0;
@@ -482,7 +482,7 @@ describe("cli/doctor-live-and-status", () => {
       const statusRaw = out.join("\n");
       assert.equal(statusRaw.includes(secretToken), false, "status JSON must NEVER leak routerToken");
       const statusJson = JSON.parse(statusRaw);
-      assert.equal(statusJson.y7ntVersion, "1.2.0");
+      assert.equal(statusJson.y7ntVersion, "1.2.1");
       assert.equal(statusJson.securityProfile, "bot");
       assert.equal(statusJson.plugins.total, 2);
       assert.equal(statusJson.router.reachable, true);

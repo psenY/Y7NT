@@ -2673,6 +2673,7 @@ export function installCompatLoaderBridge(
         perfBoost: activeConfig.perfBoost,
         autoThrottleSlowPlugins: activeConfig.autoThrottleSlowPlugins,
         rendererCssBoost: activeConfig.rendererCssBoost,
+        autoMigrateOnUpdate: activeConfig.autoMigrateOnUpdate,
         config: { ...activeConfig },
         perf: perfSnapshot,
         versions: {

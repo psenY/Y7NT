@@ -351,19 +351,21 @@ describe("w3-ui/features-and-a11y", () => {
     env.run();
     await env.flush();
 
-    // Y7NT info summaries & quick jump buttons
+    // Y7NT granted permissions section & no status pill when kernelGrantsActive is false
     env.document.querySelector('[data-slug="y7nt"]').click();
     await env.flush();
-    const infoText = env.document.querySelector(".y7nt_config_view").textContent;
-    assert.ok(infoText.includes("Tier 1 扩展 1 · Tier 2 内核 1"));
-    assert.ok(infoText.includes("1 个（VNext A）"));
+    const infoView = env.document.querySelector(".y7nt_config_view");
+    assert.equal(infoView.querySelector(".y7nt-hero .y7nt-badge").style.display, "none");
+    assert.ok(infoView.textContent.includes("已授权权限"));
+    assert.ok(infoView.textContent.includes("Elev"));
+    assert.ok(infoView.textContent.includes("Kern"));
 
     // Navigate to 插件管理
     env.document.querySelector('[data-slug="y7nt-plugins"]').click();
     await env.flush();
     const pv = env.document.querySelector(".y7nt_plugins_view");
     assert.ok(pv.textContent.includes("待重启 1"));
-    assert.ok(pv.textContent.includes("替代: old-plugin"));
+    assert.equal(pv.textContent.includes("替代:"), false);
     assert.ok(pv.textContent.includes("冲突: old-plugin"));
 
     // Clickable 待重启 chip filters
@@ -419,6 +421,7 @@ describe("w3-ui/features-and-a11y", () => {
 
     // Diagnostics export includes pluginFormat, permissionTier, pendingRestart
     env.document.querySelector('[data-slug="y7nt"]').click();
+    env.document.querySelector('.y7nt_config_view [data-section="diagnostics"] .y7nt-page-head').click();
     const diagBtn = [...env.document.querySelectorAll(".y7nt_config_view button")].find((b) => b.textContent.includes("复制诊断信息"));
     diagBtn.click();
     await env.flush();
@@ -484,10 +487,12 @@ describe("w3-ui/features-and-a11y", () => {
     assert.equal(delBtn.disabled, true);
     assert.equal(delBtn.textContent, "待删除");
 
-    // Offline warning banner + switch mirror & retry preserves entries on failure
+    // Offline warning banner + drawer auto-opens + switch mirror & retry preserves entries on failure
+    assert.equal(mv.querySelector('[data-market-settings-toggle="1"]').getAttribute("aria-expanded"), "true");
+    assert.equal(mv.querySelector(".y7nt-market-drawer").style.display, "block");
     assert.equal(mv.querySelector('[data-banner="market-offline"]').classList.contains("is-visible"), true);
     failMode = true;
-    const refreshBtn = [...mv.querySelectorAll("button")].find((b) => b.textContent.includes("刷新列表"));
+    const refreshBtn = [...mv.querySelectorAll("button")].find((b) => b.textContent === "刷新");
     refreshBtn.click();
     await env.flush();
     assert.ok(mv.querySelectorAll(".y7nt-plugin-card").length > 0, "entries must be preserved on refresh failure");
@@ -669,9 +674,7 @@ describe("w3-ui/features-and-a11y", () => {
     assert.ok(pv.textContent.includes("待重启 · 内核"));
     assert.ok(pv.textContent.includes("待重启 · 回退"));
     assert.ok(pv.textContent.includes("待重启 · v4"));
-    const v4ReloadBtn = pv.querySelector('[data-reload-plugin="v4-leg"]');
-    assert.equal(v4ReloadBtn.disabled, true);
-    assert.equal(v4ReloadBtn.getAttribute("title"), "LLQQNT v4 插件需重启 QQ");
+    assert.equal(pv.querySelector('[data-reload-plugin="v4-leg"]'), null, "v4 plugin card must not render reload button");
 
     // 3. Per-card manual 热重载 button: idle -> 重载中... -> ok toast
     const vnReloadBtn = pv.querySelector('[data-reload-plugin="vn-ok"]');

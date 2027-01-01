@@ -971,7 +971,7 @@ describe("launcher/settings-ipc-and-bundle", () => {
       const state = await getState({});
       const stateJson = JSON.stringify(state);
       assert.equal(stateJson.includes(readyState.router.token), false, "getState must NEVER leak raw Bearer token");
-      assert.equal(state.y7ntVersion, "1.2.0");
+      assert.equal(state.y7ntVersion, "1.2.1");
       assert.equal(state.wrapperLoaded, false);
       assert.equal(state.engineAttached, false);
       assert.equal(state.sessionAttached, false);
@@ -1145,7 +1145,7 @@ describe("launcher/v02-truthful-flags-and-vue-gating", () => {
       const bundleCode = readFileSync(handle.bundlePath, "utf8");
       assert.ok(bundleCode.includes("__y7ntBootMeta"));
       assert.ok(bundleCode.includes('"installVueHelper":false'));
-      assert.ok(bundleCode.includes('"version":"1.2.0"'));
+      assert.ok(bundleCode.includes('"version":"1.2.1"'));
       assert.equal(bundleCode.includes("__y7ntVueMountRegistry"), false);
       assert.equal(bundleCode.includes("y7nt.vue.hook.installed"), false, "vueHookSource must be omitted when installVueHelper is false");
       const bundleWithoutVueBytes = Buffer.byteLength(bundleCode, "utf8");
@@ -1478,7 +1478,7 @@ describe("launcher/v06-safe-mode-and-perf", () => {
       // y7nt:settings:getState includes securityProfile, config, perf, and zero raw token
       const getState = mock.ipcHandlers.get("y7nt:settings:getState");
       const state = await getState({});
-      assert.equal(state.y7ntVersion, "1.2.0");
+      assert.equal(state.y7ntVersion, "1.2.1");
       assert.equal(state.securityProfile, "safe");
       assert.equal(state.hasRouterToken, false);
       assert.deepEqual(state.config, {
@@ -2668,6 +2668,90 @@ describe("launcher/m1-dual-track-permissions-and-market", () => {
       } finally {
         await handle.dispose();
       }
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("exposes autoMigrateOnUpdate in getState and live-stops/restarts CrossVersionMigrator via updateConfig", async () => {
+    const tempDir = makeTempDir("y7nt-xv-toggle-");
+    const { packMiniAsar, writeAppAsarShimAtomic, inspectMiniAsar } = require("../dist/boot/index.cjs");
+    const stageVersion = (versionsDir, ver) => {
+      const resDir = join(versionsDir, ver, "resources");
+      const appDir = join(resDir, "app");
+      mkdirSync(appDir, { recursive: true });
+      writeFileSync(
+        join(appDir, "package.json"),
+        JSON.stringify({ name: "qq", version: ver, main: "./application.asar/app_launcher/index.js" }),
+        "utf8",
+      );
+      writeFileSync(
+        join(appDir, "application.asar"),
+        packMiniAsar({ "app_launcher/index.js": "module.exports = {};\n" }),
+      );
+      return resDir;
+    };
+    try {
+      const profileDir = join(tempDir, "profile");
+      const versionsDir = join(tempDir, "versions");
+      const curResources = stageVersion(versionsDir, "9.9.33-51728");
+      const curApp = join(curResources, "app");
+      const fakeEntry = join(tempDir, "fake-launcher.cjs");
+      writeFileSync(fakeEntry, "// entry\n", "utf8");
+      writeFileSync(
+        join(versionsDir, "config.json"),
+        JSON.stringify({ curVersion: "9.9.33-51728" }),
+        "utf8",
+      );
+      writeAppAsarShimAtomic(curResources, {
+        versionAppDir: curApp,
+        entryPath: fakeEntry,
+        profilePath: profileDir,
+      });
+
+      const mock = createMockElectron();
+      mock.electronModule.app.getAppPath = () => curApp;
+      mock.electronModule.app.setAppPath = () => {};
+      const handle = startLiveLauncher({
+        profileOverride: profileDir,
+        resourcesPath: curResources,
+        mode: "gui",
+        securityProfile: "safe",
+        env: { Y7NT_ENTRY_PATH: fakeEntry },
+        chainToQQ: false,
+        electronModule: mock.electronModule,
+        process: { execPath: "C:\\QQ\\QQ.exe", argv: ["QQ.exe"], processType: "browser" },
+      });
+      try {
+        await handle.ready;
+        const getState = mock.ipcHandlers.get("y7nt:settings:getState");
+        const updateConfig = mock.ipcHandlers.get("y7nt:settings:updateConfig");
+
+        assert.equal(getState({}).autoMigrateOnUpdate, true);
+
+        const offRes = await updateConfig({}, { autoMigrateOnUpdate: false });
+        assert.equal(offRes.ok, true);
+        assert.equal(offRes.restartRequired, false);
+        assert.equal(getState({}).autoMigrateOnUpdate, false);
+
+        // Newly staged version must NOT migrate while paused
+        const pausedResDir = stageVersion(versionsDir, "9.9.41-58000");
+        mock.electronModule.app.emit("before-quit");
+        assert.equal(inspectMiniAsar(join(pausedResDir, "app.asar")).isY7ntManaged, false);
+
+        // Re-enable live -> migrates staged version without restart
+        const onRes = await updateConfig({}, { autoMigrateOnUpdate: true });
+        assert.equal(onRes.ok, true);
+        assert.equal(onRes.restartRequired, false);
+        assert.equal(getState({}).autoMigrateOnUpdate, true);
+        mock.electronModule.app.emit("before-quit");
+        assert.equal(inspectMiniAsar(join(pausedResDir, "app.asar")).isY7ntManaged, true);
+      } finally {
+        await handle.dispose();
+      }
+      const bootLog = readFileSync(handle.bootLogPath, "utf8");
+      assert.ok(bootLog.includes("Auto-migrate disabled; stopped watching QQNT versions"));
+      assert.ok(bootLog.includes("Auto-migrate enabled; watching QQNT versions"));
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }

@@ -767,12 +767,12 @@ describe("settings-ui/injector-and-hooks", () => {
       assert.equal(dom.settingTab.querySelectorAll(".y7nt-nav-bar").length, 1);
       assert.equal(dom.settingTab.querySelectorAll(".y7nt-nav-bar .nav-item").length, 4);
 
-      // Click Y7NT 信息 tab -> hides native, shows y7nt info view, updates title & active class
+      // Click Y7NT tab -> hides native, shows y7nt info view, updates title & active class
       navItems[0].click();
       const y7ntView = dom.mainContent.querySelector(".y7nt-setting-view");
       assert.equal(dom.nativeView.style.display, "none");
       assert.equal(y7ntView.style.display, "block");
-      assert.equal(dom.titleText.textContent, "Y7NT 信息");
+      assert.equal(dom.titleText.textContent, "Y7NT");
       assert.equal(navItems[0].classList.contains("nav-item-active"), true);
       assert.equal(dom.nativeItem.classList.contains("nav-item-active"), false);
 
@@ -811,9 +811,9 @@ describe("settings-ui/injector-and-hooks", () => {
       await new Promise((r) => setImmediate(r));
       assert.deepEqual(env.installCalls, ["resolved:demo.zip"]);
 
-      // Switching back to Y7NT 信息 shows synced restart banner
+      // Switching back to Y7NT shows synced restart banner
       navItems[0].click();
-      assert.equal(dom.titleText.textContent, "Y7NT 信息");
+      assert.equal(dom.titleText.textContent, "Y7NT");
       assert.equal(y7ntView.querySelector(".y7nt-banner").classList.contains("is-visible"), true);
 
       // Switch to lite-tools tab
@@ -846,8 +846,8 @@ describe("settings-ui/injector-and-hooks", () => {
     });
   }
 
-  it("uses Y7NT_UI_VERSION = 1.1.4 and reads dynamic bootMeta.version", async () => {
-    assert.equal(Y7NT_UI_VERSION, "1.1.4");
+  it("uses Y7NT_UI_VERSION = 1.2.1 and reads dynamic bootMeta.version", async () => {
+    assert.equal(Y7NT_UI_VERSION, "1.2.1");
 
     const env = createMockDomEnv({
       hash: "",
@@ -892,7 +892,7 @@ describe("settings-ui/injector-and-hooks", () => {
       assert.ok(pluginsTab);
 
       y7ntTab.click();
-      assert.equal(dom.settingTitle.textContent, "Y7NT 信息");
+      assert.equal(dom.settingTitle.textContent, "Y7NT");
 
       pluginsTab.click();
       assert.equal(dom.settingTitle.textContent, "插件管理");
@@ -901,7 +901,7 @@ describe("settings-ui/injector-and-hooks", () => {
       assert.equal(dom.settingTitle.textContent, "通用");
 
       y7ntTab.click();
-      assert.equal(dom.settingTitle.textContent, "Y7NT 信息");
+      assert.equal(dom.settingTitle.textContent, "Y7NT");
     });
   }
 
@@ -923,7 +923,7 @@ describe("settings-ui/injector-and-hooks", () => {
     assert.equal(envFalse.sandbox[Symbol.for("y7nt.vue.proxy.hooked")], undefined);
   });
 
-  it("renders green 安全模式 · 零内核触碰 badge in safe mode (no wrapper: 未挂钩) and 内核/Bot 模式 + wrapper badge in bot mode", async () => {
+  it("shows 0 status pills and hides router row in safe mode, and shows Bot 模式 + router row in bot mode", async () => {
     const safeEnv = createMockDomEnv({ hash: "", pathname: "/setting/settings/common" });
     safeEnv.sandbox.y7nt.settings.getState = async () => ({
       y7ntVersion: Y7NT_UI_VERSION,
@@ -941,9 +941,12 @@ describe("settings-ui/injector-and-hooks", () => {
     await new Promise((r) => setImmediate(r));
     safeDom.settingTab.querySelector('.y7nt-nav-bar .nav-item[data-slug="y7nt"]').click();
     const safeView = safeDom.mainContent.querySelector(".y7nt-setting-view");
-    assert.equal(safeView.textContent.includes("安全模式 · 零内核触碰"), true);
+    const safePill = safeView.querySelector(".y7nt-hero .y7nt-badge");
+    assert.ok(safePill);
+    assert.equal(safePill.style.display, "none");
+    assert.equal(safeView.textContent.includes("安全模式 · 零内核触碰"), false);
     assert.equal(safeView.textContent.includes("wrapper: 未挂钩"), false);
-    assert.ok(safeView.querySelector(".y7nt-badge-ok.y7nt-badge-shield"));
+    assert.equal(safeView.querySelector('[data-row="router"]').style.display, "none");
 
     const botEnv = createMockDomEnv({ hash: "", pathname: "/setting/settings/common" });
     botEnv.sandbox.y7nt.settings.getState = async () => ({
@@ -964,11 +967,15 @@ describe("settings-ui/injector-and-hooks", () => {
     await new Promise((r) => setImmediate(r));
     botDom.settingTab.querySelector('.y7nt-nav-bar .nav-item[data-slug="y7nt"]').click();
     const botView = botDom.mainContent.querySelector(".y7nt-setting-view");
-    assert.equal(botView.textContent.includes("内核/Bot 模式"), true);
-    assert.equal(botView.textContent.includes("wrapper: 未挂钩"), true);
+    const botPill = botView.querySelector(".y7nt-hero .y7nt-badge");
+    assert.equal(botPill.style.display, "inline-flex");
+    assert.equal(botPill.classList.contains("y7nt-badge-brand"), true);
+    assert.equal(botView.textContent.includes("Bot 模式"), true);
+    assert.equal(botView.textContent.includes("wrapper: 未挂钩"), false);
+    assert.equal(botView.querySelector('[data-row="router"]').style.display, "flex");
   });
 
-  it("renders 性能与安全策略 toggles calling updateConfig and 实时性能监控 card with graceful empty state", async () => {
+  it("renders 设置 toggles calling updateConfig and collapsible 高级与诊断 card with graceful empty state", async () => {
     const configPatches = [];
     const env = createMockDomEnv({
       hash: "",
@@ -983,6 +990,7 @@ describe("settings-ui/injector-and-hooks", () => {
       y7ntVersion: Y7NT_UI_VERSION,
       mode: "gui",
       securityProfile: "safe",
+      autoMigrateOnUpdate: true,
       perfBoost: true,
       autoThrottleSlowPlugins: true,
       rendererCssBoost: false,
@@ -1007,22 +1015,41 @@ describe("settings-ui/injector-and-hooks", () => {
     dom.settingTab.querySelector('.y7nt-nav-bar .nav-item[data-slug="y7nt"]').click();
     const view = dom.mainContent.querySelector(".y7nt-setting-view");
 
-    // Verify policy card sections and labels
-    assert.equal(view.textContent.includes("性能与安全策略"), true);
-    assert.equal(view.textContent.includes("插件延迟排行"), true);
+    // Verify diagnostics card starts collapsed and expands cleanly
+    const diagCard = view.querySelector('[data-section="diagnostics"]');
+    assert.ok(diagCard);
+    const diagHead = diagCard.querySelector(".y7nt-page-head");
+    const diagBody = diagCard.querySelector(".y7nt-diag-body");
+    assert.equal(diagHead.getAttribute("aria-expanded"), "false");
+    assert.equal(diagBody.style.display, "none");
+    diagHead.click();
+    assert.equal(diagHead.getAttribute("aria-expanded"), "true");
+    assert.equal(diagBody.style.display, "block");
+
+    // Verify settings and diagnostics labels
+    assert.equal(view.textContent.includes("设置"), true);
+    assert.equal(view.textContent.includes("高级与诊断"), true);
+    assert.equal(view.textContent.includes("主线程延迟"), true);
+    assert.equal(view.textContent.includes("预加载脚本体积"), true);
+    assert.equal(view.textContent.includes("插件耗时"), true);
     assert.equal(view.textContent.includes("1.2 / 4.5 / 18.9 ms"), true);
     assert.equal(view.textContent.includes("9.0 KB"), true);
     assert.equal(view.textContent.includes("lite-tools"), true);
     assert.equal(view.textContent.includes("heavy-plugin"), true);
-    assert.equal(view.textContent.includes("已熔断"), true);
+    assert.equal(view.textContent.includes("已暂停"), true);
+    assert.equal(view.textContent.includes("已熔断"), false);
 
-    // Toggle all 4 switches and verify updateConfig patches
-    const safeSw = view.querySelector('setting-switch[data-config-key="securityProfile"]');
+    // Toggle all 5 switches and verify defaults + updateConfig patches
+    const migrateSw = view.querySelector('setting-switch[data-config-key="autoMigrateOnUpdate"]');
+    const botSw = view.querySelector('setting-switch[data-config-key="securityProfile"]');
     const perfSw = view.querySelector('setting-switch[data-config-key="perfBoost"]');
     const throttleSw = view.querySelector('setting-switch[data-config-key="autoThrottleSlowPlugins"]');
     const cssSw = view.querySelector('setting-switch[data-config-key="rendererCssBoost"]');
-    assert.ok(safeSw && perfSw && throttleSw && cssSw);
-    safeSw.click();
+    assert.ok(migrateSw && botSw && perfSw && throttleSw && cssSw);
+    assert.equal(migrateSw.hasAttribute("is-active"), true);
+    assert.equal(botSw.hasAttribute("is-active"), false);
+    migrateSw.click();
+    botSw.click();
     perfSw.click();
     throttleSw.click();
     cssSw.click();
@@ -1030,6 +1057,7 @@ describe("settings-ui/injector-and-hooks", () => {
     assert.deepEqual(
       configPatches.map((p) => ({ ...p })),
       [
+        { autoMigrateOnUpdate: false },
         { securityProfile: "bot" },
         { perfBoost: false },
         { autoThrottleSlowPlugins: false },
@@ -1884,6 +1912,7 @@ describe("preload-bundle/v061-blank-pool-and-pending-registry", () => {
     const pluginsTab = dom.settingTab.querySelector('.y7nt-nav-bar .nav-item[data-slug="y7nt-plugins"]');
     infoTab.click();
     const view = dom.mainContent.querySelector(".y7nt-setting-view");
+    view.querySelector('[data-section="diagnostics"] .y7nt-page-head').click();
     const diagBtn = [...view.querySelectorAll("button")].find((b) => b.textContent.includes("复制诊断信息"));
     assert.ok(diagBtn, "复制诊断信息 button must exist");
     diagBtn.click();
@@ -1903,7 +1932,7 @@ describe("preload-bundle/v061-blank-pool-and-pending-registry", () => {
     assert.equal(richCard.textContent.includes("Bob, Carol"), true);
     assert.equal(richCard.textContent.includes("dep-a"), true);
     assert.equal(richCard.textContent.includes("dep-b"), true);
-    assert.equal(richCard.textContent.includes("慢调用 3/5"), true);
+    assert.equal(richCard.textContent.includes("卡顿 3/5"), true);
     const repoLink = richCard.querySelector("a.y7nt-repo-link");
     assert.ok(repoLink && repoLink.getAttribute("href") === "https://github.com/example/rich-plugin");
     const unsafeCard = view.querySelector('.y7nt-plugin-card[data-slug="unsafe-repo"]');
@@ -2233,13 +2262,12 @@ describe("settings-ui/m1-3tab-permissions-and-market", () => {
     const marketTab = dom.settingTab.querySelector('.y7nt-nav-bar .nav-item[data-slug="y7nt-market"]');
     assert.ok(infoTab && pluginsTab && marketTab);
 
-    // 1. Y7NT 信息: OneBot v11 copy + kernel warning pill + ledger revoke
+    // 1. Y7NT: OneBot v11 copy + kernel warning pill + ledger revoke
     infoTab.click();
     const view = dom.mainContent.querySelector(".y7nt-setting-view");
     assert.ok(view.textContent.includes("OneBot v11"));
-    assert.ok(view.textContent.includes("y7nt-bot-onebot11"));
-    assert.ok(view.textContent.includes("内核权限已授权"));
-    assert.ok(view.textContent.includes("权限管理"));
+    assert.ok(view.textContent.includes("内核权限已启用"));
+    assert.ok(view.textContent.includes("已授权权限"));
     const revokeBtn = [...view.querySelectorAll("button")].find((b) => b.textContent.includes("撤销"));
     assert.ok(revokeBtn);
     revokeBtn.click();
@@ -2249,8 +2277,12 @@ describe("settings-ui/m1-3tab-permissions-and-market", () => {
     // 2. 插件管理: badges, XSS safety, conflict banner, approval modal, configSchema
     pluginsTab.click();
     const pluginText = view.textContent;
-    assert.ok(pluginText.includes("vNext"));
-    assert.ok(pluginText.includes("LLQQNT v4"));
+    assert.equal(
+      [...view.querySelectorAll(".y7nt-plugin-card .y7nt-badge")].some((b) => b.textContent === "vNext"),
+      false,
+      "vNext badge must be removed",
+    );
+    assert.ok(pluginText.includes("兼容 v4"));
     assert.ok(pluginText.includes("待授权"));
     assert.ok(pluginText.includes("需重审"));
     assert.ok(pluginText.includes("内核权限"));
@@ -2322,6 +2354,13 @@ describe("settings-ui/m1-3tab-permissions-and-market", () => {
     assert.ok(view.textContent.includes("Y7NT Anti-Recall"));
 
     // GitHub access preset selector, custom mirror prefix & autoFallbackMirror / auto-update toggles
+    const drawerToggle = view.querySelector('[data-market-settings-toggle="1"]');
+    assert.ok(drawerToggle, "market settings toggle must exist");
+    assert.equal(drawerToggle.getAttribute("aria-expanded"), "false");
+    assert.equal(view.querySelector(".y7nt-market-drawer").style.display, "none");
+    drawerToggle.click();
+    assert.equal(drawerToggle.getAttribute("aria-expanded"), "true");
+    assert.equal(view.querySelector(".y7nt-market-drawer").style.display, "block");
     const presetSel = view.querySelector('[data-market-preset="1"]');
     assert.ok(presetSel, "GitHub access preset <select> should exist");
     const presetValues = [...presetSel.children].map((o) => o.value);
@@ -2376,7 +2415,9 @@ describe("settings-ui/m1-3tab-permissions-and-market", () => {
     assert.equal(src.includes("Y7NT官方"), false, "source must not contain 'Y7NT官方'");
     assert.equal(src.includes("全部插件运行在安全沙箱"), false, "source must not claim v4 plugins are sandboxed");
     assert.ok(src.includes("官方仓库"));
-    assert.ok(src.includes("LLQQNT v4 第三方插件不受 Manifest vNext 权限沙箱限制"));
+    assert.ok(src.includes("兼容插件不支持热卸载，重启 QQ 后生效"));
+    assert.ok(src.includes("兼容 v4"));
+    assert.ok(src.includes("来自 LLQQNT 社区，未经 SHA-256 校验。"));
 
     const calls = [];
     const statePayload = {
@@ -2549,12 +2590,13 @@ describe("settings-ui/m1-3tab-permissions-and-market", () => {
     assert.ok(calls.some((c) => c.ch === "y7nt:settings:setPluginConfig" && c.args[1] === "retryCount" && c.args[2] === 5));
     assert.ok(calls.some((c) => c.ch === "y7nt:settings:setPluginConfig" && c.args[1] === "level" && c.args[2] === 3));
 
-    // Store cards: "官方仓库" badge, fallback mirror status, zero "安全" badge on official Tier 0 or community-v4
+    // Store tab keeps "官方仓库" label; card drops redundant badge, shows fallback mirror status, zero "安全" badge
     const marketTab = dom.settingTab.querySelector('.y7nt-nav-bar .nav-item[data-slug="y7nt-market"]');
     marketTab.click();
     await new Promise((r) => setImmediate(r));
     await new Promise((r) => setImmediate(r));
     assert.ok(view.textContent.includes("官方仓库"));
+    assert.equal(view.querySelector('[data-market-id="y7nt-tier0"]').textContent.includes("官方仓库"), false, "official store card must not repeat 官方仓库 badge");
     assert.equal(view.textContent.includes("Y7NT 官方"), false);
     assert.equal(view.querySelectorAll(".y7nt-badge-ok").length, 0, "store Tier 0 card must not have green '安全' badge");
     const statusEl = view.querySelector('[data-market-status="1"]');
@@ -2839,7 +2881,7 @@ describe("settings-ui/wave1-overhaul", () => {
     assert.equal(pendingRestartBtn.textContent, "待重启");
     assert.equal(pendingRestartBtn.disabled, true);
     assert.equal(pendingRestartBtn.classList.contains("y7nt-btn-warn-outline"), true);
-    assert.equal(pendingRestartBtn.getAttribute("title"), "首次启用或变更内核级权限 (Tier 2)，需重启 QQ 完成挂载");
+    assert.equal(pendingRestartBtn.getAttribute("title"), "首次启用或变更内核权限，需重启 QQ 后生效");
   });
 });
 
@@ -3051,20 +3093,20 @@ describe("settings-ui/wave2-refinements", () => {
     infoTab.click();
     const heroText = view.querySelector(".y7nt-hero").textContent;
     assert.equal(heroText.includes("零内核触碰"), false, "hero must not contradict kernelGrantsActive with 零内核触碰");
-    assert.ok(heroText.includes("内核权限已授权 · 重启后生效"));
+    assert.ok(heroText.includes("内核权限已启用"));
 
-    // 2. Copy Token button disabled when !hasRouterToken
+    // 2. Copy Token button disabled when !hasRouterToken (row visible because kernelGrantsActive is true)
     const copyBtn = [...view.querySelectorAll("button")].find((b) => b.textContent.includes("复制 Token"));
     assert.ok(copyBtn);
     assert.equal(copyBtn.disabled, true, "复制 Token must be disabled when !hasRouterToken");
-    assert.equal(copyBtn.getAttribute("title"), "当前处于安全模式，无本地 Router Token");
+    assert.equal(copyBtn.getAttribute("title"), "本地接口尚未启动");
 
-    // Switch to kernelHooked state and verify pill switches to 内核模式 · 已授权插件
+    // Switch to kernelHooked + hasRouterToken state and verify copy token re-enables
     mockState = { ...mockState, securityProfile: "bot", wrapperHooked: true, hasRouterToken: true };
     const refreshBtn = [...view.querySelectorAll("button")].find((b) => b.textContent.includes("刷新"));
     refreshBtn.click();
     await new Promise((r) => setImmediate(r));
-    assert.ok(view.querySelector(".y7nt-hero").textContent.includes("内核模式 · 已授权插件"));
+    assert.ok(view.querySelector(".y7nt-hero").textContent.includes("内核权限已启用"));
     assert.equal(copyBtn.disabled, false, "复制 Token must re-enable when hasRouterToken is true");
 
     // 3. Scroll reset on tab switch
@@ -3113,5 +3155,289 @@ describe("settings-ui/wave2-refinements", () => {
     view.scrollTop = 310;
     marketTab.click();
     assert.equal(view.scrollTop, 0, "switching to 插件商店 must reset settingView.scrollTop");
+  });
+});
+
+describe("settings-ui/v121-de-ai-and-native-qqnt", () => {
+  it("contains zero AI-slop/jargon strings and bumps Y7NT_UI_VERSION to 1.2.1", () => {
+    assert.equal(Y7NT_UI_VERSION, "1.2.1");
+    const src = serializeSettingsUiSource();
+    const forbidden = [
+      "零二进制补丁",
+      "零内核触碰",
+      "遥测概览",
+      "推荐 Bot 协议",
+      "OneBot v11: 推荐",
+      "Settings UI Lazy",
+      "Preload Bundle Size",
+      "Event-Loop Lag",
+      "Profile 路径",
+      "Tier 1",
+      "Tier 2",
+      "Y7NT Clean-Room",
+      "Y7NT 官方",
+      "Y7NT官方",
+    ];
+    for (const phrase of forbidden) {
+      assert.equal(src.includes(phrase), false, `settings-ui source must NOT contain "${phrase}"`);
+    }
+  });
+
+  it("enforces Tab 1 (Y7NT) layout, 5-col version strip, conditional router/grants, toggles, and collapsible diagnostics", async () => {
+    const patches = [];
+    let state = {
+      y7ntVersion: "1.2.1",
+      mode: "gui",
+      securityProfile: "safe",
+      autoMigrateOnUpdate: true,
+      perfBoost: true,
+      autoThrottleSlowPlugins: true,
+      rendererCssBoost: false,
+      versions: { qqnt: "9.9.39-56224", electron: "40.2.0", chrome: "144.0.0", node: "24.0.0" },
+      profile: "C:\\mock\\profile",
+      hasRouterToken: false,
+      routerUrl: "",
+      permissions: { kernelGrantsActive: false, grants: [] },
+      perf: {
+        eventLoopLag: { p50: 0.8, p95: 2.1, max: 6.4 },
+        preloadBundleBytes: 10240,
+        plugins: [{ slug: "alpha-ext", calls: 3, avgMs: 1.5, maxMs: 2.2, throttled: false }],
+      },
+      plugins: [],
+    };
+    const env = createMockDomEnv({ hash: "", pathname: "/setting/settings/common" });
+    env.sandbox.y7nt.settings.getState = async () => state;
+    env.sandbox.y7nt.settings.updateConfig = async (patch) => {
+      patches.push({ ...patch });
+      state = { ...state, ...patch };
+      return { ok: true, restartRequired: Boolean(patch.securityProfile || patch.perfBoost !== undefined) };
+    };
+    vm.runInNewContext(serializeSettingsUiSource(), env.sandbox);
+    const dom = env.buildSettingsDom();
+    env.sandbox.__y7ntRendererRegistry.mountSettingsNow();
+    await new Promise((r) => setImmediate(r));
+
+    assert.equal(dom.settingTab.querySelector(".y7nt-nav-group-label"), null);
+    dom.settingTab.querySelector('.y7nt-nav-bar .nav-item[data-slug="y7nt"]').click();
+    const view = dom.mainContent.querySelector(".y7nt-setting-view");
+
+    // 0 status pills in default GUI safe mode
+    const heroPill = view.querySelector(".y7nt-hero .y7nt-badge");
+    assert.equal(heroPill.style.display, "none");
+
+    // 5-col version strip
+    const cells = view.querySelectorAll(".y7nt-version-grid .y7nt-version-cell");
+    assert.equal(cells.length, 5);
+    assert.deepEqual(
+      cells.map((c) => [
+        c.querySelector(".y7nt-version-name").textContent,
+        c.querySelector(".y7nt-version-val").textContent,
+      ]),
+      [
+        ["Y7NT", "1.2.1"],
+        ["QQNT", "9.9.39-56224"],
+        ["Electron", "40.2.0"],
+        ["Chromium", "144.0.0"],
+        ["Node.js", "24.0.0"],
+      ],
+    );
+
+    // Router row hidden when !hasRouterToken && securityProfile === "safe" && !kernelGrantsActive
+    const routerRow = view.querySelector('[data-row="router"]');
+    assert.equal(routerRow.style.display, "none");
+
+    // 已授权权限 hidden when grants.length === 0
+    const permSec = [...view.querySelectorAll(".y7nt-section")].find((s) => s.textContent.includes("已授权权限"));
+    assert.ok(permSec);
+    assert.equal(permSec.style.display, "none");
+
+    // autoMigrateOnUpdate defaults ON -> toggles false; securityProfile defaults OFF -> toggles "bot"
+    const autoMigrateSw = view.querySelector('setting-switch[data-config-key="autoMigrateOnUpdate"]');
+    const botSw = view.querySelector('setting-switch[data-config-key="securityProfile"]');
+    assert.equal(autoMigrateSw.hasAttribute("is-active"), true);
+    assert.equal(botSw.hasAttribute("is-active"), false);
+    autoMigrateSw.click();
+    botSw.click();
+    await new Promise((r) => setImmediate(r));
+    assert.deepEqual(patches, [{ autoMigrateOnUpdate: false }, { securityProfile: "bot" }]);
+
+    // After toggling securityProfile to "bot", router row becomes visible
+    assert.equal(routerRow.style.display, "flex");
+
+    // Also visible when safe + hasRouterToken: true
+    state = { ...state, securityProfile: "safe", hasRouterToken: true, routerUrl: "http://127.0.0.1:43210" };
+    [...view.querySelectorAll("button")].find((b) => b.textContent === "刷新").click();
+    await new Promise((r) => setImmediate(r));
+    assert.equal(routerRow.style.display, "flex");
+
+    // 高级与诊断 starts collapsed and expands cleanly
+    const diagCard = view.querySelector('[data-section="diagnostics"]');
+    const diagHead = diagCard.querySelector(".y7nt-page-head");
+    const diagBody = diagCard.querySelector(".y7nt-diag-body");
+    assert.equal(diagHead.getAttribute("aria-expanded"), "false");
+    assert.equal(diagBody.style.display, "none");
+    diagHead.click();
+    assert.equal(diagHead.getAttribute("aria-expanded"), "true");
+    assert.equal(diagBody.style.display, "block");
+    assert.equal(diagBody.textContent.includes("主线程延迟"), true);
+    assert.equal(diagBody.textContent.includes("预加载脚本体积"), true);
+    assert.equal(diagBody.textContent.includes("插件耗时"), true);
+    assert.ok(diagBody.querySelector('setting-switch[data-config-key="rendererCssBoost"]'));
+    assert.ok([...diagBody.querySelectorAll("button")].some((b) => b.textContent.includes("复制诊断信息")));
+  });
+
+  it("enforces Tab 2 (插件管理) badge cleanup, v4 reload removal, localized category meta, and conflict badge", async () => {
+    const env = createMockDomEnv({ hash: "", pathname: "/setting/settings/common" });
+    env.sandbox.y7nt.settings.getState = async () => ({
+      y7ntVersion: "1.2.1",
+      mode: "gui",
+      securityProfile: "safe",
+      versions: { qqnt: "9.9.39-56224", electron: "40.2.0", chrome: "144.0.0", node: "24.0.0" },
+      profile: "C:\\mock\\profile",
+      plugins: [
+        {
+          slug: "vn-privacy",
+          name: "防撤回",
+          version: "1.0.0",
+          pluginFormat: "vnext",
+          category: "privacy",
+          permissionTier: "safe",
+          permissionStatus: "approved",
+          disabled: false,
+          conflicts: ["legacy-old"],
+          replaces: ["legacy-old"],
+        },
+        {
+          slug: "legacy-old",
+          name: "旧插件",
+          version: "0.9.0",
+          pluginFormat: "v4",
+          type: "extension",
+          disabled: false,
+        },
+      ],
+    });
+    vm.runInNewContext(serializeSettingsUiSource(), env.sandbox);
+    const dom = env.buildSettingsDom();
+    env.sandbox.__y7ntRendererRegistry.mountSettingsNow();
+    await new Promise((r) => setImmediate(r));
+
+    dom.settingTab.querySelector('.y7nt-nav-bar .nav-item[data-slug="y7nt-plugins"]').click();
+    const view = dom.mainContent.querySelector(".y7nt-setting-view");
+
+    // No [vNext] badge, no green [已启用] spam on cards
+    assert.equal(
+      view.querySelectorAll(".y7nt-plugin-card .y7nt-badge").some((b) => b.textContent === "vNext"),
+      false,
+    );
+    assert.equal(
+      view.querySelectorAll(".y7nt-plugin-card .y7nt-badge-ok").some((b) => b.textContent === "已启用"),
+      false,
+    );
+    assert.equal(
+      view.querySelectorAll(".y7nt-plugin-card .y7nt-plugin-head").some((h) => h.textContent.includes("已启用")),
+      false,
+    );
+
+    // No [data-reload-plugin] on v4; active vnext keeps it
+    assert.equal(view.querySelector('[data-reload-plugin="legacy-old"]'), null);
+    assert.ok(view.querySelector('[data-reload-plugin="vn-privacy"]'));
+
+    // Localized category meta without slug: prefix
+    const vnMeta = view.querySelector('.y7nt-plugin-card[data-slug="vn-privacy"] .y7nt-plugin-meta').textContent;
+    assert.equal(vnMeta.includes("slug:"), false);
+    assert.equal(vnMeta.includes("隐私"), true);
+    const v4Meta = view.querySelector('.y7nt-plugin-card[data-slug="legacy-old"] .y7nt-plugin-meta').textContent;
+    assert.equal(v4Meta.includes("slug:"), false);
+    assert.equal(v4Meta.includes("扩展"), true);
+
+    // 兼容 v4 badge kept on legacy plugins; 冲突: ... kept when non-empty; 待重启 hidden at 0
+    assert.ok(view.querySelector('.y7nt-plugin-card[data-slug="legacy-old"]').textContent.includes("兼容 v4"));
+    const vnCardText = view.querySelector('.y7nt-plugin-card[data-slug="vn-privacy"]').textContent;
+    assert.ok(vnCardText.includes("冲突: legacy-old"));
+    assert.equal(vnCardText.includes("替代:"), false);
+    assert.equal(view.querySelector(".y7nt-stat-btn").style.display, "none");
+  });
+
+  it("enforces Tab 3 (插件商店) collapsible drawer, auto-open on error/offline, and no redundant 官方仓库 card badge", async () => {
+    let mode = "ok";
+    const env = createMockDomEnv({ hash: "", pathname: "/setting/settings/common" });
+    env.sandbox.y7nt.settings.getState = async () => ({
+      y7ntVersion: "1.2.1",
+      mode: "gui",
+      securityProfile: "safe",
+      versions: { qqnt: "9.9.39-56224", electron: "40.2.0", chrome: "144.0.0", node: "24.0.0" },
+      profile: "C:\\mock\\profile",
+      plugins: [],
+    });
+    env.sandbox.y7nt.invoke = async (ch) => {
+      if (ch === "y7nt:market:getSettings") {
+        return { ok: true, settings: { autoCheckUpdates: true, mirrorPreset: "direct", mirrorPrefix: "", autoFallbackMirror: true } };
+      }
+      if (ch === "y7nt:market:checkUpdates") return { ok: true, updates: [] };
+      if (ch === "y7nt:market:list" || ch === "y7nt:market:refresh") {
+        if (mode === "error") return { ok: false, error: "fetch failed" };
+        if (mode === "offline") {
+          return {
+            ok: true,
+            offlineFallback: true,
+            entries: [{ id: "off-demo", name: "Off Demo", version: "1.0.0", source: "official", category: "utility" }],
+          };
+        }
+        return {
+          ok: true,
+          entries: [
+            { id: "off-demo", name: "Off Demo", version: "1.0.0", source: "official", category: "utility" },
+            { id: "comm-demo", name: "Comm Demo", version: "1.0.0", source: "community-v4", category: "utility" },
+          ],
+        };
+      }
+      return { ok: true };
+    };
+    vm.runInNewContext(serializeSettingsUiSource(), env.sandbox);
+    const dom = env.buildSettingsDom();
+    env.sandbox.__y7ntRendererRegistry.mountSettingsNow();
+    await new Promise((r) => setImmediate(r));
+
+    dom.settingTab.querySelector('.y7nt-nav-bar .nav-item[data-slug="y7nt-market"]').click();
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+    const view = dom.mainContent.querySelector(".y7nt-setting-view");
+
+    // Drawer starts collapsed and toggles cleanly
+    const toggle = view.querySelector('[data-market-settings-toggle="1"]');
+    const drawer = view.querySelector(".y7nt-market-drawer");
+    assert.equal(toggle.getAttribute("aria-expanded"), "false");
+    assert.equal(drawer.style.display, "none");
+    toggle.click();
+    assert.equal(toggle.getAttribute("aria-expanded"), "true");
+    assert.equal(drawer.style.display, "block");
+    toggle.click();
+    assert.equal(toggle.getAttribute("aria-expanded"), "false");
+    assert.equal(drawer.style.display, "none");
+
+    // No redundant [官方仓库] badge inside official card; no id: prefix in meta
+    const offCard = view.querySelector('[data-market-id="off-demo"]');
+    assert.equal(offCard.textContent.includes("官方仓库"), false);
+    assert.equal(offCard.querySelector(".y7nt-plugin-meta").textContent.includes("id:"), false);
+    assert.equal(offCard.querySelector(".y7nt-plugin-meta").textContent.includes("工具"), true);
+
+    // Auto-opens on network error
+    mode = "error";
+    view.querySelectorAll("button").find((b) => b.textContent === "刷新").click();
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+    assert.equal(toggle.getAttribute("aria-expanded"), "true");
+    assert.equal(drawer.style.display, "block");
+
+    // Collapse manually, then trigger offline fallback -> auto-opens again
+    toggle.click();
+    assert.equal(drawer.style.display, "none");
+    mode = "offline";
+    view.querySelectorAll("button").find((b) => b.textContent === "刷新").click();
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+    assert.equal(toggle.getAttribute("aria-expanded"), "true");
+    assert.equal(drawer.style.display, "block");
   });
 });

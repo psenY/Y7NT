@@ -1,6 +1,6 @@
 {
   "name": "@y7nt/plugin-market",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Dual-source plugin market, ETag registry cache, daily official updater, and safe ZIP installer for Y7NT",
   "license": "MIT",
   "type": "module",
@@ -9,7 +9,7 @@
   "types": "./dist/index.d.ts",
   "files": ["dist", "LICENSE"],
   "dependencies": {
-    "@y7nt/sdk": "1.2.0"
+    "@y7nt/sdk": "1.2.1"
   },
   "exports": {
     ".": {

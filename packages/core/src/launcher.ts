@@ -645,6 +645,115 @@ export function startLiveLauncher(
   let rawElectron: LauncherElectronModuleLike | undefined = options.electronModule;
   let bootstrapMode: "app-asar" | "app-launcher" = "app-launcher";
   let crossVersionMigrator: CrossVersionMigrator | undefined;
+  let migratorElectronRef: LauncherElectronModuleLike | undefined;
+  let migratorQuitListenersBound = false;
+  let migratorDisposed = false;
+  const stopCrossVersionMigrator = (logDisabled: boolean): void => {
+    if (!crossVersionMigrator) return;
+    const migrator = crossVersionMigrator;
+    crossVersionMigrator = undefined;
+    try {
+      migrator.dispose();
+    } catch {
+      // Ignore teardown error
+    }
+    if (logDisabled) {
+      logBoot("INFO", "[cross-version] Auto-migrate disabled; stopped watching QQNT versions");
+    }
+  };
+  const bindCrossVersionQuitListeners = (
+    electronMod: LauncherElectronModuleLike | undefined,
+  ): void => {
+    if (migratorQuitListenersBound) return;
+    const appWithEvents = electronMod?.app as
+      | {
+          on?: (event: string, listener: () => void) => unknown;
+          removeListener?: (event: string, listener: () => void) => unknown;
+        }
+      | undefined;
+    if (typeof appWithEvents?.on !== "function") return;
+    migratorQuitListenersBound = true;
+    const onQuitFlush = () => {
+      try {
+        crossVersionMigrator?.flushSync();
+      } catch {
+        // Never block Electron shutdown
+      }
+    };
+    appWithEvents.on("before-quit", onQuitFlush);
+    appWithEvents.on("will-quit", onQuitFlush);
+    addCleanup(() => {
+      appWithEvents.removeListener?.("before-quit", onQuitFlush);
+      appWithEvents.removeListener?.("will-quit", onQuitFlush);
+    });
+  };
+  const syncCrossVersionMigrator = (
+    enabled: boolean,
+    electronMod?: LauncherElectronModuleLike,
+    isToggle = false,
+  ): void => {
+    if (migratorDisposed) return;
+    if (electronMod) {
+      migratorElectronRef = electronMod;
+    }
+    if (!enabled) {
+      stopCrossVersionMigrator(isToggle);
+      return;
+    }
+    if (crossVersionMigrator) return;
+    if (!versionsConfigPath) {
+      if (isToggle) {
+        logBoot("WARN", "[cross-version] Cannot enable auto-migrate: versions/config.json not found");
+      }
+      return;
+    }
+    const entryPath =
+      env.Y7NT_ENTRY_PATH || (typeof __filename === "string" ? __filename : "");
+    if (!entryPath || !existsSync(entryPath)) {
+      if (isToggle) {
+        logBoot("WARN", "[cross-version] Cannot enable auto-migrate: launcher entryPath missing");
+      }
+      return;
+    }
+    let created: CrossVersionMigrator | undefined;
+    try {
+      created = createCrossVersionMigrator({
+        qqVersionsDir: dirname(versionsConfigPath),
+        entryPath,
+        profilePath: host.profile.root,
+        enabled: true,
+        log: (level, msg) => logBoot(level, `[cross-version] ${msg}`),
+      });
+      created.startWatching();
+      crossVersionMigrator = created;
+      bindCrossVersionQuitListeners(
+        electronMod ??
+          migratorElectronRef ??
+          rawElectron ??
+          resolveElectronModule(reqFn, typeof process.versions.electron === "string"),
+      );
+      if (isToggle) {
+        logBoot("INFO", "[cross-version] Auto-migrate enabled; watching QQNT versions");
+      }
+    } catch (err) {
+      if (created) {
+        try {
+          created.dispose();
+        } catch {
+          // Ignore teardown error
+        }
+      }
+      crossVersionMigrator = undefined;
+      logBoot(
+        "WARN",
+        `[cross-version] Failed to initialize migrator: ${formatErrorDetail(err)}`,
+      );
+    }
+  };
+  addCleanup(() => {
+    migratorDisposed = true;
+    stopCrossVersionMigrator(false);
+  });
   let marketServiceCache:
     | (MarketIpcBridge & {
         scheduleDailyCheck?: (options?: MarketScheduleOptions) => (() => void) | void;
@@ -1590,6 +1699,7 @@ export function startLiveLauncher(
       initialUserConfig: effectiveUserConfig,
       onUserConfigUpdated: (nextCfg) => {
         perfProfiler.setAutoThrottle(nextCfg.autoThrottleSlowPlugins);
+        syncCrossVersionMigrator(nextCfg.autoMigrateOnUpdate !== false, undefined, true);
       },
       getPerfSnapshot: () =>
         perfProfiler.getSnapshot({
@@ -2072,56 +2182,16 @@ export function startLiveLauncher(
     rawElectron ??
     resolveElectronModule(reqFn, typeof process.versions.electron === "string");
   bootstrapMode = detectBootstrapMode(electronForBoot, resourcesPath, env);
+  migratorElectronRef = electronForBoot;
   if (resourcesPath) {
     ensureElectronAppPath(electronForBoot, resourcesPath, logBoot);
   }
 
-  if (effectiveUserConfig.autoMigrateOnUpdate !== false && versionsConfigPath) {
-    const entryPath =
-      env.Y7NT_ENTRY_PATH || (typeof __filename === "string" ? __filename : "");
-    if (entryPath && existsSync(entryPath)) {
-      try {
-        const migrator = createCrossVersionMigrator({
-          qqVersionsDir: dirname(versionsConfigPath),
-          entryPath,
-          profilePath: host.profile.root,
-          enabled: true,
-          log: (level, msg) => logBoot(level, `[cross-version] ${msg}`),
-        });
-        crossVersionMigrator = migrator;
-        migrator.startWatching();
-        const appWithEvents = electronForBoot?.app as
-          | {
-              on?: (event: string, listener: () => void) => unknown;
-              removeListener?: (event: string, listener: () => void) => unknown;
-            }
-          | undefined;
-        const onQuitFlush = () => {
-          try {
-            migrator.flushSync();
-          } catch {
-            // Never block Electron shutdown
-          }
-        };
-        if (typeof appWithEvents?.on === "function") {
-          appWithEvents.on("before-quit", onQuitFlush);
-          appWithEvents.on("will-quit", onQuitFlush);
-          addCleanup(() => {
-            appWithEvents.removeListener?.("before-quit", onQuitFlush);
-            appWithEvents.removeListener?.("will-quit", onQuitFlush);
-          });
-        }
-        addCleanup(() => {
-          migrator.dispose();
-        });
-      } catch (err) {
-        logBoot(
-          "WARN",
-          `[cross-version] Failed to initialize migrator: ${formatErrorDetail(err)}`,
-        );
-      }
-    }
-  }
+  syncCrossVersionMigrator(
+    effectiveUserConfig.autoMigrateOnUpdate !== false,
+    electronForBoot,
+    false,
+  );
 
   chainToQQApp(qqAppEntryPath, reqFn, shouldChain, logBoot);
 
